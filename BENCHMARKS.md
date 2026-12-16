@@ -74,12 +74,15 @@ backend works there too (Firecracker v1.18.0 nested inside Cloudflare's VM, 16-f
 ### 16 × 1-vCPU Cloudflare Containers (fan-out, `isolation: "cloudflare"`)
 
 Each shard runs in its own warm `standard-2` (1 vCPU) container, pinned by slot
-(`TESTFAF_CF_INSTANCE=standard-2`), driven from a desktop client. 16-file Bun suite:
+(`TESTFAF_CF_INSTANCE=standard-2`, `TESTFAF_CF_IMAGE=sandbox|bun`), driven from a desktop
+client (~150 ms round trip included). Each shard is one container exec: files go in on
+stdin, then the test runs. 16-file Bun suite, serial ≈ 2.8 s on one container:
 
-| Run | Serial (1 container) | 16 containers | Speedup |
-|---|---:|---:|---:|
-| Cold (16 containers boot) | 10,234 ms | 45,685 ms | 0.2x |
-| Warm (median of 3) | 3,610 ms | **1,376 ms** | **2.6x** |
+| Image | Cold start (16 containers) | Warm, 5 runs | Warm median | Speedup |
+|---|---:|---|---:|---:|
+| `sandbox` (all toolchains, ~4 GB) | ~45 s | 730 / 461 / 475 / 476 / 626 ms | **476 ms** | **~5.9x** |
+| `bun` (Bun only, 241 MB) | ~9 s | 716 / 577 / 501 / 845 / 550 ms | **577 ms** | ~4.9x |
 
-Warm shards spend ~1.1 s on plumbing (Worker → Durable Object → container exec calls,
-file writes) versus ~0.15 s of test work; cold starts take ~45 s with the 4 GB image.
+Before the one-exec change, warm shards spent ~1.1 s on plumbing (1,376 ms total).
+Now the in-Worker overhead is ~15–90 ms per shard. Runs right after a deploy are noisy
+while containers roll over (occasional 1–3 s outliers).

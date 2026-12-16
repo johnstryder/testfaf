@@ -13,6 +13,7 @@ export interface CloudflareSandboxPayload {
   /** Warm worker slot (one container per slot+instance); omitted = fresh container. */
   readonly slot?: number;
   readonly instance?: string;
+  readonly image?: string;
   readonly cmd: ReadonlyArray<string>;
   readonly env: Record<string, string>;
   readonly timeoutMs: number;
@@ -101,6 +102,7 @@ export const executeInCloudflareSandbox = async (
     shardId: crypto.randomUUID(),
     ...(req.shardIndex !== undefined ? { slot: req.shardIndex } : {}),
     instance: cfg.cloudflareInstance,
+    image: cfg.cloudflareImage,
     cmd: req.cmd,
     env: req.env,
     timeoutMs: req.timeoutMs,

@@ -11,12 +11,14 @@
  * Deploy:
  *   cd deploy/cloudflare && bun install && bun run deploy
  */
-import { Files } from "@cloudflare/sandbox";
 import { DurableObject } from "cloudflare:workers";
 
 const INACTIVITY_TIMEOUT_MS = 20 * 60 * 1000;
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
-const INSTANCES = new Set(["lite", "basic", "standard-1", "standard-2", "standard-3", "standard-4"]);
+const SHARD_PATH =
+  "/usr/local/go/bin:/root/.cargo/bin:/root/.bun/bin:/usr/local/zig:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+type Instance = "lite" | "basic" | "standard-1" | "standard-2" | "standard-3" | "standard-4";
+const INSTANCES = new Set<string>(["lite", "basic", "standard-1", "standard-2", "standard-3", "standard-4"]);
 
 interface Env {
   SANDBOX: DurableObjectNamespace<Sandbox>;
@@ -27,6 +29,8 @@ interface ExecPayload {
   shardId?: string;
   slot?: number;
   instance?: string;
+  /** Container image key from wrangler.jsonc ("sandbox" = all toolchains, "bun" = small). */
+  image?: string;
   cmd: Array<string>;
   env?: Record<string, string>;
   timeoutMs?: number;
@@ -44,20 +48,32 @@ const json = (body: unknown, status = 200) => Response.json(body, { status });
 const decoder = new TextDecoder();
 
 export class Sandbox extends DurableObject<Env> {
-  private instance: string = "standard-4";
+  private instance: Instance = "standard-4";
+  private image: string = "sandbox";
 
-  private ensureRunning(): Container {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    // The inactivity timeout is per Durable Object instance and is not inherited:
+    // re-arm it whenever this object wakes up, or a warm container gets stopped.
+    const c = ctx.container;
+    if (c?.running) {
+      void ctx.blockConcurrencyWhile(() => c.setInactivityTimeout(INACTIVITY_TIMEOUT_MS));
+    }
+  }
+
+  private async ensureRunning(): Promise<Container> {
     const c = this.ctx.container;
     if (!c) throw new Error("Container attachment is unavailable");
     if (!c.running) {
-      c.start({ image: c.images.sandbox, instance: this.instance, enableInternet: true });
+      const image = c.images[this.image] ?? c.images.sandbox;
+      c.start({ image, instance: this.instance, enableInternet: true });
+      await c.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
     }
     return c;
   }
 
   private async sh(script: string, cwd = "/workspace") {
-    const c = this.ensureRunning();
-    await c.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+    const c = await this.ensureRunning();
     const p = await c.exec(["/bin/bash", "-lc", script], { cwd });
     const out = await p.output();
     return {
@@ -67,33 +83,40 @@ export class Sandbox extends DurableObject<Env> {
     };
   }
 
+  /** One container exec per shard: files arrive on stdin, then the test command runs. */
   async runShard(payload: ExecPayload) {
     const startedAt = Date.now();
-    if (payload.instance && INSTANCES.has(payload.instance)) this.instance = payload.instance;
+    if (payload.instance && INSTANCES.has(payload.instance)) this.instance = payload.instance as Instance;
+    if (payload.image && NAME.test(payload.image)) this.image = payload.image;
     const workDir = `/workspace/shard`;
     try {
-      const c = this.ensureRunning();
-      await this.sh(`rm -rf ${q(workDir)} && mkdir -p ${q(workDir)}`);
-      const files = new Files(c);
-      const safe = (payload.files ?? []).filter(
-        (f) => f.path && !f.path.startsWith("/") && !f.path.includes(".."),
-      );
-      const dirs = [...new Set(safe.map((f) => `${workDir}/${f.path}`.replace(/\/[^/]*$/, "")))];
-      if (dirs.length > 0) await this.sh(`mkdir -p ${dirs.map(q).join(" ")}`);
-      for (const f of safe) {
-        const abs = `${workDir}/${f.path}`;
-        const bytes = Uint8Array.from(atob(f.contentBase64), (ch) => ch.charCodeAt(0));
-        await files.writeFile(abs, new Blob([bytes]).stream());
-      }
-      const envPrefix = Object.entries(payload.env ?? {})
-        .map(([k, v]) => `${k}=${q(v)}`)
-        .join(" ");
+      const c = await this.ensureRunning();
+      const manifest = (payload.files ?? [])
+        .filter((f) => f.path && !f.path.startsWith("/") && !f.path.includes("..") && !/[\t\n]/.test(f.path))
+        .map((f) => `${f.path}\t${f.contentBase64}\n`)
+        .join("");
+      const envExports = Object.entries(payload.env ?? {})
+        .filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
+        .map(([k, v]) => `export ${k}=${q(v)}; `)
+        .join("");
       const secs = Math.ceil((payload.timeoutMs ?? 60000) / 1000);
-      const r = await this.sh(
-        `${envPrefix ? `export ${envPrefix}; ` : ""}timeout ${secs} ${payload.cmd.map(q).join(" ")}`,
-        workDir,
-      );
-      return { ...r, durationMs: Date.now() - startedAt, timedOut: r.exitCode === 124 };
+      const script =
+        `rm -rf ${q(workDir)} && mkdir -p ${q(workDir)} && cd ${q(workDir)} || exit 97; ` +
+        `while IFS=$'\\t' read -r p b; do mkdir -p "$(dirname "$p")" && printf %s "$b" | base64 -d > "$p" || exit 98; done; ` +
+        `${envExports}exec timeout ${secs} ${payload.cmd.map(q).join(" ")}`;
+      const p = await c.exec(["/bin/bash", "-c", script], {
+        cwd: "/workspace",
+        env: { PATH: SHARD_PATH },
+        stdin: new Blob([manifest]).stream(),
+      });
+      const out = await p.output();
+      return {
+        exitCode: out.exitCode,
+        stdout: decoder.decode(out.stdout),
+        stderr: decoder.decode(out.stderr),
+        durationMs: Date.now() - startedAt,
+        timedOut: out.exitCode === 124,
+      };
     } catch (err) {
       return {
         exitCode: 1,
@@ -163,7 +186,7 @@ export default {
       // A slot pins the shard to a warm container (one per slot + instance type).
       const id =
         typeof payload.slot === "number" && Number.isInteger(payload.slot) && payload.slot >= 0
-          ? `pool-${INSTANCES.has(payload.instance ?? "") ? payload.instance : "standard-4"}-${payload.slot}`
+          ? `pool-${payload.image && NAME.test(payload.image) ? payload.image : "sandbox"}-${INSTANCES.has(payload.instance ?? "") ? payload.instance : "standard-4"}-${payload.slot}`.slice(0, 63)
           : `shard-${(payload.shardId ?? crypto.randomUUID()).toLowerCase()}`.slice(0, 63);
       return json(await env.SANDBOX.getByName(id).runShard(payload));
     }
