@@ -248,6 +248,7 @@ export const TestOrchestratorLive = Layer.effect(
                   isolation,
                   timeoutMs,
                   shardFiles,
+                  shardIndex,
                 });
 
                 const counts = detector.parseOutput(

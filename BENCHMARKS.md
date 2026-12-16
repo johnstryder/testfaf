@@ -70,3 +70,16 @@ backend works there too (Firecracker v1.18.0 nested inside Cloudflare's VM, 16-f
 | 16 | 4,922 ms | 2,168 ms | 2.3x | 1 ms |
 
 4 VMs (one per vCPU) is the sweet spot; more VMs than vCPUs just contend.
+
+### 16 × 1-vCPU Cloudflare Containers (fan-out, `isolation: "cloudflare"`)
+
+Each shard runs in its own warm `standard-2` (1 vCPU) container, pinned by slot
+(`TESTFAF_CF_INSTANCE=standard-2`), driven from a desktop client. 16-file Bun suite:
+
+| Run | Serial (1 container) | 16 containers | Speedup |
+|---|---:|---:|---:|
+| Cold (16 containers boot) | 10,234 ms | 45,685 ms | 0.2x |
+| Warm (median of 3) | 3,610 ms | **1,376 ms** | **2.6x** |
+
+Warm shards spend ~1.1 s on plumbing (Worker → Durable Object → container exec calls,
+file writes) versus ~0.15 s of test work; cold starts take ~45 s with the 4 GB image.

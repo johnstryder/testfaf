@@ -19,6 +19,8 @@ export interface TestfafConfigData {
   readonly firecrackerRootfsPath: string;
   readonly cloudflareSandboxUrl: string;
   readonly cloudflareSandboxToken: string;
+  /** Cloudflare Container instance type per shard (e.g. standard-2 = 1 vCPU). */
+  readonly cloudflareInstance: string;
   readonly s3Endpoint: string;
   readonly s3Bucket: string;
 }
@@ -100,6 +102,10 @@ export const defaultTestfafConfig = (
       overrides?.cloudflareSandboxToken ??
       process.env.TESTFAF_CF_SANDBOX_TOKEN ??
       "",
+    cloudflareInstance:
+      overrides?.cloudflareInstance ??
+      process.env.TESTFAF_CF_INSTANCE ??
+      "standard-2",
     s3Endpoint: overrides?.s3Endpoint ?? process.env.TESTFAF_S3_ENDPOINT ?? "",
     s3Bucket: overrides?.s3Bucket ?? process.env.TESTFAF_S3_BUCKET ?? "",
   };

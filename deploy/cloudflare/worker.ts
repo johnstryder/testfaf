@@ -16,6 +16,7 @@ import { DurableObject } from "cloudflare:workers";
 
 const INACTIVITY_TIMEOUT_MS = 20 * 60 * 1000;
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const INSTANCES = new Set(["lite", "basic", "standard-1", "standard-2", "standard-3", "standard-4"]);
 
 interface Env {
   SANDBOX: DurableObjectNamespace<Sandbox>;
@@ -24,6 +25,8 @@ interface Env {
 
 interface ExecPayload {
   shardId?: string;
+  slot?: number;
+  instance?: string;
   cmd: Array<string>;
   env?: Record<string, string>;
   timeoutMs?: number;
@@ -41,11 +44,13 @@ const json = (body: unknown, status = 200) => Response.json(body, { status });
 const decoder = new TextDecoder();
 
 export class Sandbox extends DurableObject<Env> {
+  private instance: string = "standard-4";
+
   private ensureRunning(): Container {
     const c = this.ctx.container;
     if (!c) throw new Error("Container attachment is unavailable");
     if (!c.running) {
-      c.start({ image: c.images.sandbox, instance: "standard-4", enableInternet: true });
+      c.start({ image: c.images.sandbox, instance: this.instance, enableInternet: true });
     }
     return c;
   }
@@ -64,15 +69,19 @@ export class Sandbox extends DurableObject<Env> {
 
   async runShard(payload: ExecPayload) {
     const startedAt = Date.now();
+    if (payload.instance && INSTANCES.has(payload.instance)) this.instance = payload.instance;
     const workDir = `/workspace/shard`;
     try {
       const c = this.ensureRunning();
       await this.sh(`rm -rf ${q(workDir)} && mkdir -p ${q(workDir)}`);
       const files = new Files(c);
-      for (const f of payload.files ?? []) {
-        if (!f.path || f.path.startsWith("/") || f.path.includes("..")) continue;
+      const safe = (payload.files ?? []).filter(
+        (f) => f.path && !f.path.startsWith("/") && !f.path.includes(".."),
+      );
+      const dirs = [...new Set(safe.map((f) => `${workDir}/${f.path}`.replace(/\/[^/]*$/, "")))];
+      if (dirs.length > 0) await this.sh(`mkdir -p ${dirs.map(q).join(" ")}`);
+      for (const f of safe) {
         const abs = `${workDir}/${f.path}`;
-        await this.sh(`mkdir -p ${q(abs.slice(0, abs.lastIndexOf("/")))}`);
         const bytes = Uint8Array.from(atob(f.contentBase64), (ch) => ch.charCodeAt(0));
         await files.writeFile(abs, new Blob([bytes]).stream());
       }
@@ -151,7 +160,11 @@ export default {
       if (!payload || !Array.isArray(payload.cmd) || payload.cmd.length === 0) {
         return json({ error: "`cmd` must be a non-empty string array" }, 400);
       }
-      const id = `shard-${(payload.shardId ?? crypto.randomUUID()).toLowerCase()}`.slice(0, 63);
+      // A slot pins the shard to a warm container (one per slot + instance type).
+      const id =
+        typeof payload.slot === "number" && Number.isInteger(payload.slot) && payload.slot >= 0
+          ? `pool-${INSTANCES.has(payload.instance ?? "") ? payload.instance : "standard-4"}-${payload.slot}`
+          : `shard-${(payload.shardId ?? crypto.randomUUID()).toLowerCase()}`.slice(0, 63);
       return json(await env.SANDBOX.getByName(id).runShard(payload));
     }
 

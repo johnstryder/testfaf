@@ -10,6 +10,9 @@ const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 
 export interface CloudflareSandboxPayload {
   readonly shardId: string;
+  /** Warm worker slot (one container per slot+instance); omitted = fresh container. */
+  readonly slot?: number;
+  readonly instance?: string;
   readonly cmd: ReadonlyArray<string>;
   readonly env: Record<string, string>;
   readonly timeoutMs: number;
@@ -96,6 +99,8 @@ export const executeInCloudflareSandbox = async (
 
   const payload: CloudflareSandboxPayload = {
     shardId: crypto.randomUUID(),
+    ...(req.shardIndex !== undefined ? { slot: req.shardIndex } : {}),
+    instance: cfg.cloudflareInstance,
     cmd: req.cmd,
     env: req.env,
     timeoutMs: req.timeoutMs,

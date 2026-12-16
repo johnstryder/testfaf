@@ -23,6 +23,8 @@ export interface SandboxExecRequest {
   readonly timeoutMs: number;
   /** Optional shard test files so microVM backends can stream only their import closure on giant monorepos. */
   readonly shardFiles?: ReadonlyArray<string>;
+  /** Shard position, so remote backends can pin each shard to a warm worker slot. */
+  readonly shardIndex?: number;
 }
 
 export interface SandboxExecResult {
