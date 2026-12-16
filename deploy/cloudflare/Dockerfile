@@ -12,7 +12,7 @@ COPY --from=sandbox-tools /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shi
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git unzip xz-utils zstd build-essential cmake \
-      python3 python3-pytest openjdk-21-jdk-headless maven && \
+      python3 python3-pytest openjdk-21-jdk-headless maven e2fsprogs && \
     rm -rf /var/lib/apt/lists/*
 
 # Bun, Go, Rust + cargo-nextest, Zig
@@ -33,6 +33,9 @@ RUN bun install --frozen-lockfile && \
 # Warm toolchain caches (maven repo, bun cache, go/cargo builds) with a tiny bench pass.
 RUN bun run bench/run-language-benchmarks.ts --files 2 --shards 2 --work-dir /tmp/warm > /tmp/warm.json; \
     cat /tmp/warm.json | head -c 4000; rm -rf /tmp/warm
+
+# Firecracker guest rootfs (Alpine + bun + vsock init), built against this image's bun.
+RUN bash scripts/build-firecracker-rootfs.sh
 
 RUN mkdir -p /workspace
 CMD ["sleep", "infinity"]

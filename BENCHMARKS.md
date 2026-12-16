@@ -39,7 +39,7 @@ Real numbers measured on bare-metal **Dell PowerEdge R630** (`rmeh-r630`, 56 vCP
 ## Cloudflare Containers (2026-12-16)
 
 Same 11-language suite (16 files, 4 shards, `process` isolation) run inside one Cloudflare Container
-(4 vCPU) via `deploy/cloudflare` (`POST /v0/bench`). Firecracker is not available on Cloudflare (no KVM).
+(4 vCPU) via `deploy/cloudflare` (`POST /v0/bench`).
 
 | Suite | Serial | 4-shard | Speedup | Warm cache |
 |---|---|---|---|---|
@@ -57,3 +57,16 @@ Same 11-language suite (16 files, 4 shards, `process` isolation) run inside one 
 
 \* Zig's serial run includes a cold compile, so its speedup is not comparable.
 11 / 11 passing. Java is slower sharded on 4 vCPU (one JVM per shard).
+
+### Firecracker inside a Cloudflare Container (nested KVM)
+
+Cloudflare Containers run in their own microVM and expose `/dev/kvm`, so testfaf's Firecracker
+backend works there too (Firecracker v1.18.0 nested inside Cloudflare's VM, 16-file Bun suite):
+
+| microVMs | Serial | Sharded | Speedup | Cached |
+|---:|---:|---:|---:|---:|
+| **4** | 5,547 ms | **1,244 ms** | **4.5x** | 0 ms |
+| 8 | 5,055 ms | 1,320 ms | 3.8x | 0 ms |
+| 16 | 4,922 ms | 2,168 ms | 2.3x | 1 ms |
+
+4 VMs (one per vCPU) is the sweet spot; more VMs than vCPUs just contend.

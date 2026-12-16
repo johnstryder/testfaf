@@ -13,7 +13,7 @@
       "scheduling_policy": "durable_object",
       // Built from ./Dockerfile with podman and pushed digest-pinned (see push-image.sh);
       // wrangler's own build step can't read podman's pushed digest.
-      "images": { "sandbox": { "image": "registry.cloudflare.com/467186dcf513faef7afa1e4223c556d9/testfaf-sandbox@sha256:77fe88586bef686a191f4220299dbd8a3f07f28efe6d19b16e081a3efa0b02c8" } }
+      "images": { "sandbox": { "image": "registry.cloudflare.com/467186dcf513faef7afa1e4223c556d9/testfaf-sandbox@sha256:618ca5e8412a162011fa9808683dde3b647bba878b2ee7581f7dbaf49e5a843e" } }
     }
   ],
   "exports": {
