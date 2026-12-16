@@ -2,28 +2,22 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "testfaf-sandbox",
   "main": "worker.ts",
-  "compatibility_date": "2026-01-01",
+  "compatibility_date": "2026-09-02",
   "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "SANDBOX", "class_name": "Sandbox" }]
+  },
   "containers": [
     {
       "class_name": "Sandbox",
-      "image": "./Dockerfile",
-      "instance_type": "standard-2",
-      "max_instances": 200
+      "scheduling_policy": "durable_object",
+      // Built from ./Dockerfile with podman and pushed digest-pinned (see push-image.sh);
+      // wrangler's own build step can't read podman's pushed digest.
+      "images": { "sandbox": { "image": "registry.cloudflare.com/467186dcf513faef7afa1e4223c556d9/testfaf-sandbox@sha256:77fe88586bef686a191f4220299dbd8a3f07f28efe6d19b16e081a3efa0b02c8" } }
     }
   ],
-  "durable_objects": {
-    "bindings": [
-      {
-        "name": "Sandbox",
-        "class_name": "Sandbox"
-      }
-    ]
+  "exports": {
+    "Sandbox": { "type": "durable-object", "storage": "sqlite" }
   },
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_sqlite_classes": ["Sandbox"]
-    }
-  ]
+  "observability": { "enabled": true }
 }

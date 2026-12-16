@@ -35,3 +35,25 @@ Real numbers measured on bare-metal **Dell PowerEdge R630** (`rmeh-r630`, 56 vCP
 | `posthog` 16-file sample | Firecracker KVM (`6.1.155+`) | **8 VMs** | **125 ms** | **3.7x** | **1 ms** |
 
 *(Note: to run Firecracker KVM on `rmeh-r630` as `jhs`, grant `/dev/kvm` access via `sudo usermod -aG kvm jhs`.)*
+
+## Cloudflare Containers (2026-12-16)
+
+Same 11-language suite (16 files, 4 shards, `process` isolation) run inside one Cloudflare Container
+(4 vCPU) via `deploy/cloudflare` (`POST /v0/bench`). Firecracker is not available on Cloudflare (no KVM).
+
+| Suite | Serial | 4-shard | Speedup | Warm cache |
+|---|---|---|---|---|
+| Go (`go test`) | 1,750 ms | **194 ms** | 9.0x | 0 ms |
+| C / C++ (CTest) | 2,470 ms | **630 ms** | 3.9x | 0 ms |
+| JS / TS (`bun test`) | 2,468 ms | **625 ms** | 3.95x | 0 ms |
+| Python (`pytest`) | 2,763 ms | **802 ms** | 3.45x | 0 ms |
+| TypeScript (`vitest`) | 5,983 ms | **2,531 ms** | 2.4x | 1 ms |
+| JavaScript (`jest`) | 3,693 ms | **1,493 ms** | 2.5x | 1 ms |
+| Node.js (`node --test`) | 1,438 ms | **586 ms** | 2.45x | 0 ms |
+| Java (Maven JUnit 5) | 3,748 ms | 6,356 ms | 0.6x | 0 ms |
+| Browser E2E (Playwright) | 3,782 ms | **3,060 ms** | 1.2x | 0 ms |
+| Rust (`cargo-nextest`) | 1,170 ms | 1,234 ms | 0.95x | 0 ms |
+| Zig (`zig build test`) | 9,948 ms* | **125 ms** | — | 0 ms |
+
+\* Zig's serial run includes a cold compile, so its speedup is not comparable.
+11 / 11 passing. Java is slower sharded on 4 vCPU (one JVM per shard).
