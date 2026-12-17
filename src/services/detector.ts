@@ -3,6 +3,7 @@ import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { cppCommand } from "./cpp.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
 export interface ShardCommand {
@@ -28,6 +29,10 @@ export interface RunnerDetectorService {
     readonly filter?: string;
     readonly shardIndex: number;
     readonly shardCount: number;
+    /** False when `files` is only a part the caller picked. Default: true. */
+    readonly allFiles?: boolean;
+    /** How many tests may run at once inside one shard. Default: 1. */
+    readonly jobs?: number;
   }) => ShardCommand;
   readonly parseOutput: (
     runner: RunnerKind,
@@ -224,7 +229,11 @@ const localBin = (rootDir: string, bin: string): string => {
 };
 
 const supportsShardingFor = (kind: RunnerKind): boolean =>
-  kind !== "cargo-test" && kind !== "zig-test";
+  kind !== "cargo-test" &&
+  kind !== "zig-test" &&
+  // One build, and ctest runs the tests side by side itself.
+  kind !== "ctest" &&
+  kind !== "gtest";
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -251,9 +260,9 @@ const previewCommand = (kind: RunnerKind): string => {
     case "maven":
       return "./mvnw test -Dtest=<shard-classes>";
     case "ctest":
-      return "ctest --output-on-failure -R <shard-regex>";
+      return "cmake --build && ctest --output-on-failure";
     case "gtest":
-      return "<gtest-bin> --gtest_filter=<shard-filter>";
+      return "cmake --build && <gtest-bin>";
     case "zig-test":
       return "zig build test";
     case "dotnet-test":
@@ -622,6 +631,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
   filter,
   shardIndex,
   shardCount,
+  allFiles = true,
+  jobs = 1,
 }) => {
   const env: Record<string, string> = {
     CI: "1",
@@ -713,32 +724,14 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       }
       return { cmd, env };
     }
-    case "ctest": {
-      const buildDir = Fs.existsSync(Path.join(rootDir, "build"))
-        ? "build"
-        : ".";
-      const cmd = ["ctest", "--test-dir", buildDir, "--output-on-failure"];
-      if (filter) {
-        cmd.push("-R", filter);
-      } else if (files.length > 0) {
-        const regex = files.map(cppStemName).join("|");
-        cmd.push("-R", regex);
-      }
-      return { cmd, env };
-    }
+    case "ctest":
     case "gtest": {
-      const candidateBin = ["build/tests", "build/unit_tests", "tests"].find(
-        (b) => Fs.existsSync(Path.join(rootDir, b)),
-      );
-      const bin = candidateBin ? `./${candidateBin}` : "./build/tests";
-      const cmd = [bin];
-      if (filter) {
-        cmd.push(`--gtest_filter=${filter}`);
-      } else if (files.length > 0) {
-        const pat = files.map((f) => `*${cppStemName(f)}*`).join(":");
-        cmd.push(`--gtest_filter=${pat}`);
-      }
-      return { cmd, env };
+      const stems = files.map(cppStemName);
+      const picked = runner === "ctest" ? stems.join("|") : stems.map((s) => `*${s}*`).join(":");
+      return {
+        cmd: cppCommand({ runner, filter: filter ?? (allFiles ? undefined : picked), jobs }),
+        env,
+      };
     }
     case "zig-test": {
       const cmd = Fs.existsSync(Path.join(rootDir, "build.zig"))
@@ -840,6 +833,9 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
 
   if (runner === "ctest") {
     // e.g. "100% tests passed, 0 tests failed out of 12"
+    // Newer versions drop the middle when nothing failed: "100% tests passed out of 12"
+    const clean = combined.match(/100% tests passed out of (\d+)/i);
+    if (clean) return { passed: Number(clean[1]), failed: 0, skipped: 0 };
     const m = combined.match(/(\d+)\s+tests?\s+failed\s+out\s+of\s+(\d+)/i);
     if (m) {
       const failed = Number(m[1]);
@@ -849,10 +845,15 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "gtest") {
-    // e.g. "[  PASSED  ] 8 tests." / "[  FAILED  ] 1 test"
-    const passed = Number(combined.match(/\[\s*PASSED\s*\]\s*(\d+)\s+tests?/i)?.[1] ?? 0);
-    const failed = Number(combined.match(/\[\s*FAILED\s*\]\s*(\d+)\s+tests?/i)?.[1] ?? 0);
-    const skipped = Number(combined.match(/\[\s*SKIPPED\s*\]\s*(\d+)\s+tests?/i)?.[1] ?? 0);
+    // e.g. "[  PASSED  ] 8 tests." / "[  FAILED  ] 1 test", once for every test program.
+    const sum = (word: string) =>
+      [...combined.matchAll(new RegExp(`\\[\\s*${word}\\s*\\]\\s*(\\d+)\\s+tests?`, "gi"))].reduce(
+        (total, m) => total + Number(m[1]),
+        0,
+      );
+    const passed = sum("PASSED");
+    const failed = sum("FAILED");
+    const skipped = sum("SKIPPED");
     if (passed || failed || skipped) {
       return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
     }

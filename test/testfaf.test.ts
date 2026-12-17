@@ -183,22 +183,29 @@ describe("RunnerDetector auto-detection", () => {
           rootDir: "/tmp",
           runner: "ctest",
           files: ["tests/parser_test.cpp", "tests/lexer_test.cpp"],
+          allFiles: false,
           shardIndex: 0,
-          shardCount: 2,
+          shardCount: 1,
         });
-        expect(ctestCmd.cmd).toContain("parser_test|lexer_test");
+        expect(ctestCmd.cmd.at(-1)).toContain("-R 'parser_test|lexer_test'");
         expect(
           d.parseOutput("ctest", "100% tests passed, 0 tests failed out of 12", "", 0),
         ).toEqual({ passed: 12, failed: 0, skipped: 0 });
+        expect(d.parseOutput("ctest", "100% tests passed out of 12", "", 0)).toEqual({
+          passed: 12,
+          failed: 0,
+          skipped: 0,
+        });
 
         const gtestCmd = d.buildShardCommand({
           rootDir: "/tmp",
           runner: "gtest",
           files: ["tests/parser_test.cpp"],
+          allFiles: false,
           shardIndex: 0,
           shardCount: 1,
         });
-        expect(gtestCmd.cmd).toContain("--gtest_filter=*parser_test*");
+        expect(gtestCmd.cmd.at(-1)).toContain("'--gtest_filter=*parser_test*'");
         expect(
           d.parseOutput("gtest", "[  PASSED  ] 8 tests.\n[  FAILED  ] 1 test", "", 1),
         ).toEqual({ passed: 8, failed: 1, skipped: 0 });

@@ -113,6 +113,7 @@ export const linkedFingerprint = (rootDir: string): string => {
   };
   const findLinks = (dir: string) => {
     for (const entry of sorted(dir)) {
+      if (entry.name === ".testfaf") continue; // What testfaf built itself.
       const abs = Path.join(dir, entry.name);
       if (entry.isSymbolicLink()) {
         add(hasher, Path.relative(rootDir, abs));
