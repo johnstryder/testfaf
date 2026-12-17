@@ -14,14 +14,9 @@
  * generated project: each module adds its own number to the module it uses, and each
  * test expects the total it had at the start.
  */
-import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
 import { differs, type Observation, oracleProperty, pass } from "@tanstack/oracles";
 import fc from "fast-check";
-import { afterAll, beforeAll } from "vitest";
+import { useServer } from "./server.ts";
 
 const MODULES = 4;
 const TESTS = 3;
@@ -124,40 +119,7 @@ const moduleSource = (plan: Plan, i: number, own: number): string => {
   return `${to === null ? "const d = 0;" : use(link, to)}\nconst own = ${own};\nexport const v = own + d;\n`;
 };
 
-let server: ChildProcess;
-let base: string;
-let dataDir: string;
-beforeAll(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), "testfaf-affected-oracle-"));
-  const port = await new Promise<number>((done) => {
-    const probe = createServer().listen(0, "127.0.0.1", () => {
-      const { port } = probe.address() as { port: number };
-      probe.close(() => done(port));
-    });
-  });
-  base = `http://127.0.0.1:${port}`;
-  const cli = resolvePath(import.meta.dirname, "../src/cli.ts");
-  server = spawn("bun", ["run", cli, "serve", "--port", String(port), "--data-dir", dataDir], { stdio: "ignore" });
-  for (let i = 0; i < 100; i++) {
-    if (await fetch(`${base}/health`).then((r) => r.ok, () => false)) return;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error("testfaf server did not start");
-}, 20_000);
-afterAll(() => {
-  server.kill();
-  rmSync(dataDir, { recursive: true, force: true });
-});
-
-const post = async (path: string, body: unknown) => {
-  const res = await fetch(base + path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(`${path} answered ${res.status}`);
-  return (await res.json()) as Record<string, unknown>;
-};
+const { post, remove } = useServer();
 
 const driver = async (plan: Plan, observe: (checkpoint: string, value: unknown) => void) => {
   const totals = plan.modules.map(() => 0);
@@ -189,7 +151,7 @@ const driver = async (plan: Plan, observe: (checkpoint: string, value: unknown) 
       }
     }
   } finally {
-    await fetch(`${base}/v0/workspaces/${String(workspaceId)}`, { method: "DELETE" });
+    await remove(workspaceId);
   }
 };
 

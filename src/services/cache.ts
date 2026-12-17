@@ -8,10 +8,14 @@ import { TestfafDb } from "./snapshot-store.ts";
 export interface ResultCacheService {
   readonly computeKey: (opts: {
     readonly snapshotHash: string;
+    /** State of installed packages and other linked folders; see `linkedFingerprint`. */
+    readonly linked: string;
     readonly runner: RunnerKind;
     readonly files: ReadonlyArray<string>;
     readonly filter?: string;
     readonly isolation: IsolationMode;
+    /** Which part this shard runs, when every shard is given the same files. */
+    readonly partition?: string;
   }) => string;
   readonly get: (cacheKey: string) => Effect.Effect<ShardResult | null>;
   readonly put: (cacheKey: string, result: ShardResult) => Effect.Effect<void>;
@@ -29,16 +33,18 @@ export const SqliteResultCacheLive = Layer.effect(
     const db = yield* TestfafDb;
 
     return {
-      computeKey: ({ snapshotHash, runner, files, filter, isolation }) => {
+      computeKey: ({ snapshotHash, linked, runner, files, filter, isolation, partition }) => {
         const hasher = Crypto.createHash("sha256");
         hasher.update(
           JSON.stringify({
-            v: 1,
+            v: 2,
             snapshotHash,
+            linked,
             runner,
             files: [...files].sort(),
             filter: filter ?? "",
             isolation,
+            partition: partition ?? "",
           }),
         );
         return hasher.digest("hex");
