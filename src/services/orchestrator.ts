@@ -62,6 +62,9 @@ export class TestOrchestrator extends Context.Service<
   TestOrchestratorService
 >()("TestOrchestrator") {}
 
+/** Longest a hosted shard may run. */
+const MAX_HOSTED_TIMEOUT_MS = 10 * 60 * 1000;
+
 const partitionIntoShards = (
   items: ReadonlyArray<string>,
   requestedShards: number,
@@ -149,10 +152,14 @@ export const TestOrchestratorLive = Layer.effect(
               : rev.detected;
 
           const runner = detected.kind;
-          const isolation: IsolationMode =
-            req.isolation ?? cfg.defaultIsolation;
+          const isolation: IsolationMode = cfg.tenant
+            ? "cloudflare"
+            : (req.isolation ?? cfg.defaultIsolation);
           const mode: RunMode = req.mode ?? "all";
-          const timeoutMs = req.timeoutMs ?? cfg.defaultTimeoutMs;
+          const requestedTimeoutMs = req.timeoutMs ?? cfg.defaultTimeoutMs;
+          const timeoutMs = cfg.tenant
+            ? Math.max(1000, Math.min(requestedTimeoutMs, MAX_HOSTED_TIMEOUT_MS))
+            : requestedTimeoutMs;
           const allTests = detected.testFiles;
 
           let selectedTests: Array<string>;
@@ -249,6 +256,7 @@ export const TestOrchestratorLive = Layer.effect(
                   timeoutMs,
                   shardFiles,
                   shardIndex,
+                  runner,
                 });
 
                 const counts = detector.parseOutput(
@@ -275,7 +283,7 @@ export const TestOrchestratorLive = Layer.effect(
                   stderr: exec.stderr,
                 };
 
-                if (!req.noCache && !exec.timedOut) {
+                if (!req.noCache && !exec.timedOut && !exec.infraError) {
                   yield* cache.put(cacheKey, result);
                 }
 

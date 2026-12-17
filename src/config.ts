@@ -3,6 +3,7 @@ import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
+import type { TenantPool } from "./hosted/tenant-pool.ts";
 import type { IsolationMode } from "./schema.ts";
 
 export interface TestfafConfigData {
@@ -25,6 +26,11 @@ export interface TestfafConfigData {
   readonly cloudflareImage: string;
   readonly s3Endpoint: string;
   readonly s3Bucket: string;
+  /**
+   * Set only by the hosted server. Its presence means requests come from a paying
+   * stranger: no host paths, https clones only, and tests run only on Cloudflare.
+   */
+  readonly tenant: TenantPool | null;
 }
 
 /** Backwards-compatible alias. */
@@ -112,6 +118,7 @@ export const defaultTestfafConfig = (
       overrides?.cloudflareImage ?? process.env.TESTFAF_CF_IMAGE ?? "sandbox",
     s3Endpoint: overrides?.s3Endpoint ?? process.env.TESTFAF_S3_ENDPOINT ?? "",
     s3Bucket: overrides?.s3Bucket ?? process.env.TESTFAF_S3_BUCKET ?? "",
+    tenant: overrides?.tenant ?? null,
   };
 };
 

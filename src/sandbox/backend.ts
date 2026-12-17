@@ -10,7 +10,7 @@ import {
   type TestfafConfigData,
 } from "../config.ts";
 import { SandboxError } from "../errors.ts";
-import type { IsolationMode } from "../schema.ts";
+import type { IsolationMode, RunnerKind } from "../schema.ts";
 import { cloneDirFast } from "../services/snapshot-store.ts";
 import { executeInCloudflareSandbox } from "./cloudflare.ts";
 import { executeInFirecrackerSnapshot } from "./firecracker.ts";
@@ -25,6 +25,8 @@ export interface SandboxExecRequest {
   readonly shardFiles?: ReadonlyArray<string>;
   /** Shard position, so remote backends can pin each shard to a warm worker slot. */
   readonly shardIndex?: number;
+  /** Lets remote backends install the right dependencies first. */
+  readonly runner?: RunnerKind;
 }
 
 export interface SandboxExecResult {
@@ -33,6 +35,8 @@ export interface SandboxExecResult {
   readonly stderr: string;
   readonly durationMs: number;
   readonly timedOut: boolean;
+  /** The sandbox broke, not the tests: never cache this result. */
+  readonly infraError?: boolean;
 }
 
 export interface SandboxBackendService {
@@ -170,6 +174,14 @@ export const SandboxBackendLive = Layer.effect(
 
     return {
       execute: (req) => {
+        if (cfg.tenant && req.isolation !== "cloudflare") {
+          return Effect.fail(
+            new SandboxError({
+              isolation: req.isolation,
+              message: "Hosted runs only execute on Cloudflare",
+            }),
+          );
+        }
         if (req.isolation === "firecracker") {
           return executeFirecracker(cfg, req);
         }

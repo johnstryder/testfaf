@@ -121,7 +121,11 @@ const SYMLINK_HEAVY_DIRS = new Set(["node_modules", ".venv", "venv", "target", "
  * dependency dirs (`node_modules`, `.venv`, `target`) to avoid duplicating tens of
  * thousands of files on every snapshot/revision.
  */
-export const cloneDirFast = (srcDir: string, dstDir: string): void => {
+export const cloneDirFast = (
+  srcDir: string,
+  dstDir: string,
+  allowSymlinks = true,
+): void => {
   Fs.mkdirSync(dstDir, { recursive: true });
   const entries = Fs.readdirSync(srcDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -130,6 +134,7 @@ export const cloneDirFast = (srcDir: string, dstDir: string): void => {
     const dst = Path.join(dstDir, entry.name);
 
     if (entry.isSymbolicLink()) {
+      if (!allowSymlinks) continue;
       const target = Fs.readlinkSync(src);
       const resolved = Path.isAbsolute(target)
         ? target
@@ -139,10 +144,10 @@ export const cloneDirFast = (srcDir: string, dstDir: string): void => {
     }
 
     if (entry.isDirectory()) {
-      if (SYMLINK_HEAVY_DIRS.has(entry.name)) {
+      if (allowSymlinks && SYMLINK_HEAVY_DIRS.has(entry.name)) {
         Fs.symlinkSync(Path.resolve(src), dst);
       } else {
-        cloneDirFast(src, dst);
+        cloneDirFast(src, dst, allowSymlinks);
       }
       continue;
     }
@@ -175,12 +180,43 @@ export const computeSnapshotHash = (
   return { hash: hasher.digest("hex"), fileCount: files.length };
 };
 
+/** Removes every symlink, so later reads and writes cannot leave the workspace. */
+const removeSymlinks = (dir: string): void => {
+  for (const entry of Fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = Path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) Fs.unlinkSync(abs);
+    else if (entry.isDirectory()) removeSymlinks(abs);
+  }
+};
+
+const HOSTED_GIT_URL =
+  /^https:\/\/(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\/?$/;
+const HOSTED_GIT_REF = /^[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}$/;
+const HOSTED_MAX_WORKSPACES = 100;
+const HOSTED_CLONE_TIMEOUT_MS = 2 * 60 * 1000;
+
+/** Keeps the server's own git config, credentials and other protocols away from customer repos. */
+const gitEnv = (hosted: boolean): Record<string, string | undefined> =>
+  hosted
+    ? {
+        PATH: process.env.PATH,
+        HOME: "/nonexistent",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_ALLOW_PROTOCOL: "https",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_LFS_SKIP_SMUDGE: "1",
+      }
+    : process.env;
+
 const runCmdSync = (
   cmd: ReadonlyArray<string>,
   cwd?: string,
   stdinText?: string,
+  env: Record<string, string | undefined> = process.env,
 ): { exitCode: number; stdout: string; stderr: string } => {
   const proc = Bun.spawnSync([...cmd], {
+    env,
     ...(cwd !== undefined ? { cwd } : {}),
     ...(stdinText !== undefined ? { stdin: Buffer.from(stdinText, "utf-8") } : {}),
     stdout: "pipe",
@@ -296,6 +332,20 @@ export const LocalSnapshotStoreLive = Layer.effect(
             });
           }
 
+          if (cfg.tenant) {
+            const reject =
+              opts.sourceDir !== undefined
+                ? "`sourceDir` only works when you self-host testfaf; use `files` or `gitUrl`"
+                : opts.gitUrl !== undefined && !HOSTED_GIT_URL.test(opts.gitUrl)
+                  ? "`gitUrl` must be a public https repo on github.com, gitlab.com, bitbucket.org or codeberg.org"
+                  : opts.ref !== undefined && !HOSTED_GIT_REF.test(opts.ref)
+                    ? "`ref` is not a valid branch or tag name"
+                    : (yield* service.countWorkspaces()) >= HOSTED_MAX_WORKSPACES
+                      ? `Workspace limit reached (${HOSTED_MAX_WORKSPACES}); delete old workspaces first`
+                      : null;
+            if (reject) return yield* new InvalidInputError({ message: reject });
+          }
+
           const workspaceId = `ws_${Crypto.randomBytes(6).toString("hex")}`;
           const revisionId = `rev_${Crypto.randomBytes(6).toString("hex")}`;
           const revDir = Path.join(workspacesRoot, workspaceId, revisionId);
@@ -333,17 +383,31 @@ export const LocalSnapshotStoreLive = Layer.effect(
               "--depth",
               "1",
               ...(opts.ref ? ["--branch", opts.ref] : []),
+              ...(cfg.tenant ? ["-c", "http.followRedirects=false"] : []),
+              "--",
               opts.gitUrl,
               revDir,
             ];
-            const res = runCmdSync(cloneArgs);
+            // Async: a slow clone must not freeze every other customer's requests.
+            const res = yield* Effect.promise(async () => {
+              const proc = Bun.spawn(cloneArgs, {
+                env: gitEnv(Boolean(cfg.tenant)),
+                stdout: "ignore",
+                stderr: "pipe",
+                ...(cfg.tenant ? { timeout: HOSTED_CLONE_TIMEOUT_MS, killSignal: "SIGKILL" } : {}),
+              });
+              const stderr = await new Response(proc.stderr).text();
+              return { exitCode: await proc.exited, stderr };
+            });
             if (res.exitCode !== 0) {
+              Fs.rmSync(Path.dirname(revDir), { recursive: true, force: true });
               return yield* new SnapshotStoreError({
                 operation: "git clone",
                 message: res.stderr.trim() || `git clone failed (${res.exitCode})`,
               });
             }
             Fs.rmSync(Path.join(revDir, ".git"), { recursive: true, force: true });
+            if (cfg.tenant) removeSymlinks(revDir);
           }
 
           if (opts.files) {
@@ -421,7 +485,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           const revDir = Path.join(workspacesRoot, opts.workspaceId, revisionId);
 
           yield* Effect.try({
-            try: () => cloneDirFast(base.rootDir, revDir),
+            try: () => cloneDirFast(base.rootDir, revDir, !cfg.tenant),
             catch: (e) =>
               new SnapshotStoreError({
                 operation: "forkRevision",
@@ -437,7 +501,9 @@ export const LocalSnapshotStoreLive = Layer.effect(
               ["git", "apply", "--whitespace=nowarn", "-"],
               revDir,
               opts.patch,
+              gitEnv(Boolean(cfg.tenant)),
             );
+            if (cfg.tenant) removeSymlinks(revDir);
             if (patchRes.exitCode !== 0) {
               Fs.rmSync(revDir, { recursive: true, force: true });
               return yield* new PatchApplyError({

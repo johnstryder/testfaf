@@ -1,0 +1,35 @@
+# Hosted runner behind testfaf-web. Install: see deploy/hosted/README.md
+[Unit]
+Description=testfaf hosted runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=testfaf
+WorkingDirectory=/opt/testfaf
+Environment=PORT=8621
+Environment=TESTFAF_DATA_DIR=/var/lib/testfaf
+# TESTFAF_RUNNER_TOKEN, TESTFAF_CF_SANDBOX_URL, TESTFAF_CF_SANDBOX_TOKEN,
+# and optionally TESTFAF_PRO_HOURS / TESTFAF_TEAM_HOURS
+EnvironmentFile=/etc/testfaf/runner.env
+ExecStart=/usr/local/bin/bun run /opt/testfaf/src/hosted/server.ts
+Restart=on-failure
+RestartSec=3
+
+# This box hosts other sites: the runner must not be able to read or reach them.
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10
+MemoryMax=4G
+CPUQuota=400%
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

@@ -12,8 +12,16 @@
  *   cd deploy/cloudflare && bun install && bun run deploy
  */
 import { DurableObject } from "cloudflare:workers";
+import { buildShardScript, SETUP_FAILED, shellQuote as q, type ShardSetup } from "../../src/sandbox/shard-script.ts";
 
 const INACTIVITY_TIMEOUT_MS = 20 * 60 * 1000;
+/** Customer containers stop sooner; must match TENANT_IDLE_MS in src/hosted/tenant-pool.ts. */
+const TENANT_IDLE_MS = 2 * 60 * 1000;
+const TENANT = /^[a-z0-9_]{1,40}$/;
+const TENANT_PREFIX = "tenant-";
+const MAX_OUTPUT_CHARS = 128 * 1024;
+const clip = (s: string) =>
+  s.length <= MAX_OUTPUT_CHARS ? s : `[truncated]\n${s.slice(-MAX_OUTPUT_CHARS)}`;
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const SHARD_PATH =
   "/usr/local/go/bin:/root/.cargo/bin:/root/.bun/bin:/usr/local/zig:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -27,6 +35,9 @@ interface Env {
 
 interface ExecPayload {
   shardId?: string;
+  /** Customer account: gets containers nobody else can use. */
+  tenant?: string;
+  setup?: ShardSetup;
   slot?: number;
   instance?: string;
   /** Container image key from wrangler.jsonc ("sandbox" = all toolchains, "bun" = small). */
@@ -51,13 +62,17 @@ export class Sandbox extends DurableObject<Env> {
   private instance: Instance = "standard-4";
   private image: string = "sandbox";
 
+  private idleMs(): number {
+    return this.ctx.id.name?.startsWith(TENANT_PREFIX) ? TENANT_IDLE_MS : INACTIVITY_TIMEOUT_MS;
+  }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     // The inactivity timeout is per Durable Object instance and is not inherited:
     // re-arm it whenever this object wakes up, or a warm container gets stopped.
     const c = ctx.container;
     if (c?.running) {
-      void ctx.blockConcurrencyWhile(() => c.setInactivityTimeout(INACTIVITY_TIMEOUT_MS));
+      void ctx.blockConcurrencyWhile(() => c.setInactivityTimeout(this.idleMs()));
     }
   }
 
@@ -67,7 +82,7 @@ export class Sandbox extends DurableObject<Env> {
     if (!c.running) {
       const image = c.images[this.image] ?? c.images.sandbox;
       c.start({ image, instance: this.instance, enableInternet: true });
-      await c.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+      await c.setInactivityTimeout(this.idleMs());
     }
     return c;
   }
@@ -95,15 +110,7 @@ export class Sandbox extends DurableObject<Env> {
         .filter((f) => f.path && !f.path.startsWith("/") && !f.path.includes("..") && !/[\t\n]/.test(f.path))
         .map((f) => `${f.path}\t${f.contentBase64}\n`)
         .join("");
-      const envExports = Object.entries(payload.env ?? {})
-        .filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
-        .map(([k, v]) => `export ${k}=${q(v)}; `)
-        .join("");
-      const secs = Math.ceil((payload.timeoutMs ?? 60000) / 1000);
-      const script =
-        `rm -rf ${q(workDir)} && mkdir -p ${q(workDir)} && cd ${q(workDir)} || exit 97; ` +
-        `while IFS=$'\\t' read -r p b; do mkdir -p "$(dirname "$p")" && printf %s "$b" | base64 -d > "$p" || exit 98; done; ` +
-        `${envExports}exec timeout ${secs} ${payload.cmd.map(q).join(" ")}`;
+      const script = buildShardScript({ ...payload, workDir });
       const p = await c.exec(["/bin/bash", "-c", script], {
         cwd: "/workspace",
         env: { PATH: SHARD_PATH },
@@ -112,10 +119,11 @@ export class Sandbox extends DurableObject<Env> {
       const out = await p.output();
       return {
         exitCode: out.exitCode,
-        stdout: decoder.decode(out.stdout),
-        stderr: decoder.decode(out.stderr),
+        stdout: clip(decoder.decode(out.stdout)),
+        stderr: clip(decoder.decode(out.stderr)),
         durationMs: Date.now() - startedAt,
         timedOut: out.exitCode === 124,
+        infraError: out.exitCode === SETUP_FAILED,
       };
     } catch (err) {
       return {
@@ -124,6 +132,7 @@ export class Sandbox extends DurableObject<Env> {
         stderr: err instanceof Error ? err.message : String(err),
         durationMs: Date.now() - startedAt,
         timedOut: false,
+        infraError: true,
       };
     }
   }
@@ -165,8 +174,6 @@ export class Sandbox extends DurableObject<Env> {
   }
 }
 
-const q = (arg: string): string => `'${arg.replace(/'/g, "'\\''")}'`;
-
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
@@ -183,11 +190,19 @@ export default {
       if (!payload || !Array.isArray(payload.cmd) || payload.cmd.length === 0) {
         return json({ error: "`cmd` must be a non-empty string array" }, 400);
       }
+      if (payload.tenant !== undefined && !TENANT.test(payload.tenant)) {
+        return json({ error: "bad tenant" }, 400);
+      }
       // A slot pins the shard to a warm container (one per slot + instance type).
-      const id =
-        typeof payload.slot === "number" && Number.isInteger(payload.slot) && payload.slot >= 0
-          ? `pool-${payload.image && NAME.test(payload.image) ? payload.image : "sandbox"}-${INSTANCES.has(payload.instance ?? "") ? payload.instance : "standard-4"}-${payload.slot}`.slice(0, 63)
-          : `shard-${(payload.shardId ?? crypto.randomUUID()).toLowerCase()}`.slice(0, 63);
+      const hasSlot = Number.isInteger(payload.slot) && (payload.slot as number) >= 0;
+      if (payload.tenant !== undefined && !hasSlot) return json({ error: "`slot` is required" }, 400);
+      const image = payload.image && NAME.test(payload.image) ? payload.image : "sandbox";
+      const instance = INSTANCES.has(payload.instance ?? "") ? payload.instance : "standard-4";
+      const pool = payload.tenant !== undefined ? `${TENANT_PREFIX}${payload.tenant}` : "pool";
+      // Not truncated: cutting a tenant name could make two customers share a container.
+      const id = hasSlot
+        ? `${pool}-${image}-${instance}-${payload.slot}`
+        : `shard-${(payload.shardId ?? crypto.randomUUID()).toLowerCase()}`.slice(0, 63);
       return json(await env.SANDBOX.getByName(id).runShard(payload));
     }
 
