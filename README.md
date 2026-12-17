@@ -21,6 +21,33 @@ bun test
 bun run serve
 ```
 
+## CI & GitHub Actions
+
+Attach `testfaf` to any public or private repository in GitHub Actions with `action.yml`:
+
+```yaml
+name: Tests
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: johnstryder/testfaf@main
+        with:
+          api-key: ${{ secrets.TESTFAF_API_KEY }}
+          shards: 16
+```
+
+Or run the remote CI client directly from any CI provider (GitLab CI, Buildkite, CircleCI, local terminal):
+
+```bash
+TESTFAF_API_KEY=tfaf_live_... bun run src/cli.ts ci . --url https://testfaf.dev --shards 16
+```
+
+`testfaf ci` uploads the checked-out working tree (respecting `.gitignore`, skipping binaries/symlinks — so private repos need no git tokens on the server), runs tests across parallel shards, writes GitHub Actions Job Summaries & failure annotations automatically, and deletes the temporary workspace while keeping the shard cache warm.
+
 ## Isolation Backends
 
 `testfaf` supports 4 pluggable `isolation` backends via a single Effect service (`SandboxBackend`):
