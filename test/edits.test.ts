@@ -1,0 +1,88 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as Fs from "node:fs";
+import * as Os from "node:os";
+import * as Path from "node:path";
+import { makeWebHandler } from "../src/server.ts";
+import { cloneDirFast } from "../src/services/snapshot-store.ts";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+const tempDir = () => {
+  const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-edits-"));
+  cleanups.push(() => Fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+const write = (root: string, files: Record<string, string>) => {
+  for (const [path, content] of Object.entries(files)) {
+    Fs.mkdirSync(Path.dirname(Path.join(root, path)), { recursive: true });
+    Fs.writeFileSync(Path.join(root, path), content);
+  }
+};
+const start = () => {
+  const web = makeWebHandler({ dataDir: tempDir() });
+  cleanups.push(() => web.dispose());
+  return async (path: string, body: unknown) =>
+    (await (
+      await web.handler(
+        new Request(`http://localhost${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      )
+    ).json()) as any;
+};
+
+describe("a run tests your edit", () => {
+  test("Python loads the edited package, not the folder it was installed from", async () => {
+    const root = tempDir();
+    write(root, {
+      "pyproject.toml": "",
+      "src/pkg/__init__.py": "v = 1\n",
+      "tests/test_a.py": "",
+      ".venv/lib/python3.12/site-packages/_editable_impl_pkg.pth": `${root}/src\n`,
+    });
+    // Stands in for pytest: passes while the package holds 1. The .pth folder comes last, as in Python.
+    const bin = tempDir();
+    Fs.writeFileSync(
+      Path.join(bin, "pytest"),
+      `#!/bin/sh\nif grep -q "v = 1" "\${PYTHONPATH:-${root}/src}/pkg/__init__.py"; then echo "1 passed in 0.01s"; else echo "1 failed in 0.01s"; exit 1; fi\n`,
+      { mode: 0o755 },
+    );
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    cleanups.push(() => void (process.env.PATH = path));
+
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", { sourceDir: root, runner: "pytest" });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", { workspaceId, files: { "src/pkg/__init__.py": "v = 2\n" } });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(false);
+  });
+
+  test("a clone never carries Python's compiled copies of the old files", () => {
+    const root = tempDir();
+    write(root, { "pkg/a.py": "", "pkg/__pycache__/a.pyc": "" });
+    const clone = Path.join(tempDir(), "clone");
+    cloneDirFast(root, clone);
+    expect(Fs.readdirSync(Path.join(clone, "pkg"))).toEqual(["a.py"]);
+  });
+
+  test("an edit through a link inside the project changes the file it leads to", async () => {
+    const root = tempDir();
+    write(root, {
+      "a.test.ts": `import { expect, test } from "bun:test"; import { v } from "./real/v"; test("t", () => expect(v).toBe(1));`,
+      "real/v.ts": "export const v = 1;",
+    });
+    Fs.symlinkSync("real", Path.join(root, "alias"));
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", { sourceDir: root });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", { workspaceId, files: { "alias/v.ts": "export const v = 2;" } });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(false);
+    expect((await post("/v0/run_test", { workspaceId, mode: "affected" })).ok).toBe(false);
+    expect(Fs.readFileSync(Path.join(root, "real/v.ts"), "utf8")).toBe("export const v = 1;");
+  });
+});

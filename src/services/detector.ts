@@ -121,6 +121,29 @@ const isPlaywrightTestFile = (rel: string): boolean =>
     rel,
   ) || /\.e2e\.(?:spec|test)\.(?:ts|js)$/.test(rel);
 
+/**
+ * Folders of this project that its virtual environment loads by absolute path ("editable"
+ * installs), relative to `rootDir`. Those paths name the folder the project was uploaded
+ * from, so without this, tests would import that copy and not the revision's.
+ */
+const editablePaths = (rootDir: string): Array<string> => {
+  const found = new Set<string>();
+  for (const name of [".venv", "venv"]) {
+    const venv = Path.join(rootDir, name);
+    if (!Fs.existsSync(venv)) continue;
+    const real = Fs.realpathSync(venv);
+    const original = Path.dirname(real);
+    for (const pth of new Bun.Glob("lib/python*/site-packages/*.pth").scanSync({ cwd: real, dot: true })) {
+      for (const line of Fs.readFileSync(Path.join(real, pth), "utf-8").split(/\r?\n/)) {
+        if (!Path.isAbsolute(line)) continue;
+        const rel = Path.relative(original, line.trim());
+        if (!rel.startsWith("..") && Fs.existsSync(Path.join(rootDir, rel))) found.add(rel || ".");
+      }
+    }
+  }
+  return [...found];
+};
+
 const isPythonTestFile = (rel: string): boolean =>
   /(?:^|\/)(?:test_.*\.py|.*_test\.py)$/.test(rel);
 
@@ -635,6 +658,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "pytest": {
       const cmd = ["pytest", "-q", ...files];
       if (filter) cmd.push("-k", filter);
+      const own = editablePaths(rootDir);
+      if (own.length > 0) {
+        env.PYTHONPATH = [...own, ...(process.env.PYTHONPATH ? [process.env.PYTHONPATH] : [])].join(":");
+      }
       return { cmd, env };
     }
     case "cargo-nextest": {

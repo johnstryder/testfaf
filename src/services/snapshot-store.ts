@@ -125,69 +125,109 @@ export const safeRelativePath = (
   return Effect.succeed(normalized);
 };
 
-const SKIP_COPY_ENTRIES = new Set([".git", ".testfaf"]);
+// Python trusts a compiled copy when the file's size and second match, so a quick edit would be missed.
+const SKIP_COPY_ENTRIES = new Set([".git", ".testfaf", "__pycache__"]);
 const SYMLINK_HEAVY_DIRS = new Set(["node_modules", ".venv", "venv", "target", "build"]);
+
+/** Where `link` points, as a path inside `root`, or null when it leads outside. */
+const targetInside = (root: string, link: string): string | null => {
+  const target = Path.resolve(Path.dirname(link), Fs.readlinkSync(link));
+  for (const base of new Set([root, Fs.realpathSync(root)])) {
+    const rel = Path.relative(base, target);
+    if (rel !== ".." && !rel.startsWith(`..${Path.sep}`) && !Path.isAbsolute(rel)) return rel;
+  }
+  return null;
+};
 
 /**
  * Fast CoW-like workspace clone: hardlinks regular files, symlinks read-only heavy
  * dependency dirs (`node_modules`, `.venv`, `target`) to avoid duplicating tens of
  * thousands of files on every snapshot/revision. `copy` is for the user's own folder: a
  * hardlink to it would let a later save there change the revision.
+ *
+ * A link from one part of the project to another, such as a monorepo package inside
+ * `node_modules`, leads to the same part of the clone, never back to the original.
  */
 export const cloneDirFast = (
-  srcDir: string,
-  dstDir: string,
+  srcRoot: string,
+  dstRoot: string,
   allowSymlinks = true,
   copy = false,
 ): void => {
-  Fs.mkdirSync(dstDir, { recursive: true });
-  const entries = Fs.readdirSync(srcDir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (SKIP_COPY_ENTRIES.has(entry.name)) continue;
-    const src = Path.join(srcDir, entry.name);
-    const dst = Path.join(dstDir, entry.name);
+  const cloneLink = (src: string, dst: string) => {
+    const inside = targetInside(srcRoot, src);
+    const target =
+      inside === null
+        ? Path.resolve(Path.dirname(src), Fs.readlinkSync(src))
+        : Path.relative(Path.dirname(dst), Path.join(dstRoot, inside)) || ".";
+    Fs.symlinkSync(target, dst);
+  };
+  const isProjectLink = (link: string): boolean => {
+    const inside = targetInside(srcRoot, link);
+    return inside !== null && !inside.split(Path.sep).some((part) => SYMLINK_HEAVY_DIRS.has(part));
+  };
+  /** Folders in `node_modules` that hold more packages or commands, not one package. */
+  const isGroup = (entry: Fs.Dirent) =>
+    entry.isDirectory() && (entry.name.startsWith("@") || entry.name === ".bin");
+  const hasProjectLinks = (dir: string): boolean =>
+    Fs.readdirSync(dir, { withFileTypes: true }).some((entry) => {
+      const path = Path.join(dir, entry.name);
+      return entry.isSymbolicLink() ? isProjectLink(path) : isGroup(entry) && hasProjectLinks(path);
+    });
 
-    if (entry.isSymbolicLink()) {
-      if (!allowSymlinks) continue;
-      const target = Fs.readlinkSync(src);
-      const resolved = Path.isAbsolute(target)
-        ? target
-        : Path.resolve(srcDir, target);
-      Fs.symlinkSync(resolved, dst);
-      continue;
+  /** Links a heavy folder as a whole, or entry by entry when some lead back into the project. */
+  const linkHeavy = (srcDir: string, dstDir: string) => {
+    if (!hasProjectLinks(srcDir)) {
+      Fs.symlinkSync(Path.resolve(srcDir), dstDir);
+      return;
     }
+    Fs.mkdirSync(dstDir);
+    for (const entry of Fs.readdirSync(srcDir, { withFileTypes: true })) {
+      const src = Path.join(srcDir, entry.name);
+      const dst = Path.join(dstDir, entry.name);
+      if (entry.isSymbolicLink()) cloneLink(src, dst);
+      else if (isGroup(entry)) linkHeavy(src, dst);
+      else if (entry.isDirectory()) Fs.symlinkSync(Path.resolve(src), dst);
+      else if (entry.isFile()) Fs.copyFileSync(src, dst, Fs.constants.COPYFILE_FICLONE);
+    }
+  };
 
-    if (entry.isDirectory()) {
-      if (allowSymlinks && SYMLINK_HEAVY_DIRS.has(entry.name)) {
-        Fs.symlinkSync(Path.resolve(src), dst);
-      } else {
-        cloneDirFast(src, dst, allowSymlinks, copy);
+  const clone = (srcDir: string, dstDir: string) => {
+    Fs.mkdirSync(dstDir, { recursive: true });
+    for (const entry of Fs.readdirSync(srcDir, { withFileTypes: true })) {
+      if (SKIP_COPY_ENTRIES.has(entry.name)) continue;
+      const src = Path.join(srcDir, entry.name);
+      const dst = Path.join(dstDir, entry.name);
+      if (entry.isSymbolicLink()) {
+        if (allowSymlinks) cloneLink(src, dst);
+      } else if (entry.isDirectory()) {
+        if (allowSymlinks && SYMLINK_HEAVY_DIRS.has(entry.name)) linkHeavy(src, dst);
+        else clone(src, dst);
+      } else if (entry.isFile()) {
+        if (copy) {
+          Fs.copyFileSync(src, dst, Fs.constants.COPYFILE_FICLONE);
+          continue;
+        }
+        try {
+          Fs.linkSync(src, dst);
+        } catch {
+          Fs.copyFileSync(src, dst);
+        }
       }
-      continue;
     }
-
-    if (entry.isFile()) {
-      if (copy) {
-        Fs.copyFileSync(src, dst, Fs.constants.COPYFILE_FICLONE);
-        continue;
-      }
-      try {
-        Fs.linkSync(src, dst);
-      } catch {
-        Fs.copyFileSync(src, dst);
-      }
-    }
-  }
+  };
+  clone(srcRoot, dstRoot);
 };
 
 /**
  * Makes sure a change to `rel` stays inside `rootDir`. Heavy folders such as `build` are links
  * to an earlier revision or to the user's own folder, so writing through one would change
- * files that are not ours. Each linked folder on the way becomes a real one: its files are
- * copied and its subfolders linked.
+ * files that are not ours. Each such folder on the way becomes a real one: its files are
+ * copied and its subfolders linked. Links within the project are simply followed.
  */
 const ownPath = (rootDir: string, rel: string): void => {
-  let dir = rootDir;
+  const root = Fs.realpathSync(rootDir);
+  let dir = root;
   for (const part of rel.split("/").slice(0, -1)) {
     dir = Path.join(dir, part);
     const stat = Fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -195,6 +235,10 @@ const ownPath = (rootDir: string, rel: string): void => {
     if (!stat.isSymbolicLink()) continue;
     const target = Fs.realpathSync(dir);
     if (!Fs.statSync(target).isDirectory()) return;
+    if (target === root || target.startsWith(root + Path.sep)) {
+      dir = target;
+      continue;
+    }
     Fs.unlinkSync(dir);
     Fs.mkdirSync(dir);
     for (const entry of Fs.readdirSync(target, { withFileTypes: true })) {

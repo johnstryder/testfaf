@@ -31,7 +31,8 @@ const sorted = (dir: string): Array<Fs.Dirent> =>
 
 /**
  * Hash of everything a test can see in a revision: every file in every folder, whether it
- * can be executed, and where each link points.
+ * can be executed, and where each link within the project points. What lies behind a link
+ * that leads out of the project is covered by `linkedFingerprint`.
  */
 export const computeSnapshotHash = (
   rootDir: string,
@@ -49,7 +50,8 @@ export const computeSnapshotHash = (
       } else if (entry.isSymbolicLink()) {
         add(hasher, "link");
         add(hasher, rel);
-        add(hasher, Fs.readlinkSync(abs));
+        const target = Fs.readlinkSync(abs);
+        add(hasher, Path.isAbsolute(target) ? "outside" : target);
       } else if (entry.isFile()) {
         fileCount++;
         add(hasher, Fs.statSync(abs).mode & 0o111 ? "program" : "file");
@@ -68,6 +70,7 @@ export const computeSnapshotHash = (
  * packages can be hundreds of thousands of files. Empty when the revision links to nothing.
  */
 export const linkedFingerprint = (rootDir: string): string => {
+  const root = Fs.realpathSync(rootDir);
   const hasher = Crypto.createHash("sha256");
   const seen = new Set<string>();
   let links = 0;
@@ -75,16 +78,19 @@ export const linkedFingerprint = (rootDir: string): string => {
     add(hasher, `${path}|${stat.size}|${stat.mtimeMs}|${stat.ino}|${stat.mode}`);
 
   const follow = (link: string) => {
-    links++;
     let real: string;
     let stat: Fs.Stats;
     try {
       real = Fs.realpathSync(link);
       stat = Fs.statSync(real);
     } catch {
-      add(hasher, `broken|${link}`);
+      add(hasher, "broken link");
       return;
     }
+    // Links within the project lead to files the snapshot hash already covers.
+    if (real === root || real.startsWith(root + Path.sep)) return;
+    links++;
+    add(hasher, real);
     if (stat.isDirectory()) walk(real);
     else if (!seen.has(real)) {
       seen.add(real);
@@ -108,8 +114,10 @@ export const linkedFingerprint = (rootDir: string): string => {
   const findLinks = (dir: string) => {
     for (const entry of sorted(dir)) {
       const abs = Path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) follow(abs);
-      else if (entry.isDirectory()) findLinks(abs);
+      if (entry.isSymbolicLink()) {
+        add(hasher, Path.relative(rootDir, abs));
+        follow(abs);
+      } else if (entry.isDirectory()) findLinks(abs);
     }
   };
   findLinks(rootDir);
