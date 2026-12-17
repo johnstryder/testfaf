@@ -12,15 +12,19 @@
     "cli": "bun run src/cli.ts",
     "bench:langs": "bun run bench/run-language-benchmarks.ts",
     "typecheck": "bunx tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "test:oracles": "vitest run"
   },
   "dependencies": {
     "@effect/platform-bun": "4.2.1",
     "effect": "4.2.1"
   },
   "devDependencies": {
+    "@tanstack/oracles": "0.0.7",
     "@types/bun": "1.3.11",
     "@types/node": "25.9.9",
-    "typescript": "5.9.3"
+    "fast-check": "^4",
+    "typescript": "5.9.3",
+    "vitest": "^4.1"
   }
 }

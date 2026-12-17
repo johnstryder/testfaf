@@ -166,17 +166,26 @@ export const TestOrchestratorLive = Layer.effect(
           if (mode === "files") {
             selectedTests = req.files ? [...req.files] : [];
           } else if (mode === "affected") {
-            const sel = yield* graph.selectAffectedTests({
-              rootDir: rev.rootDir,
-              allTests,
-              changedFiles: rev.changedFiles,
-            });
-            selectedTests = sel.selected;
+            const changedFiles = yield* store.changesSinceGreen(rev);
+            selectedTests = changedFiles
+              ? (yield* graph.selectAffectedTests({
+                  rootDir: rev.rootDir,
+                  runner,
+                  allTests,
+                  changedFiles,
+                })).selected
+              : [...allTests];
           } else {
             selectedTests = [...allTests];
           }
 
+          // Only a run of the workspace's own tests, unfiltered, proves a revision green.
+          const provesGreen =
+            mode !== "files" && req.filter === undefined && runner === rev.detected.kind;
+
           if (selectedTests.length === 0) {
+            // Nothing needed to run, so what was proven before still holds.
+            if (mode === "affected" && provesGreen && allTests.length > 0) yield* store.markGreen(rev);
             return {
               runId,
               workspaceId: rev.workspaceId,
@@ -302,6 +311,7 @@ export const TestOrchestratorLive = Layer.effect(
             0,
           );
           const ok = shardResults.every((s) => s.ok);
+          if (ok && provesGreen) yield* store.markGreen(rev);
 
           return {
             runId,

@@ -16,5 +16,5 @@
     "skipLibCheck": true,
     "types": ["bun", "node"]
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "bench/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "bench/**/*.ts", "oracles/**/*.ts", "vitest.config.ts"]
 }

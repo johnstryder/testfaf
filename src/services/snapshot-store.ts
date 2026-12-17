@@ -73,6 +73,17 @@ export interface SnapshotStoreService {
     revisionId?: string,
   ) => Effect.Effect<RevisionRecord, WorkspaceNotFound | RevisionNotFound>;
 
+  /**
+   * Every file changed since the closest ancestor (or this revision itself) where
+   * all tests passed, or null when no ancestor ever passed.
+   */
+  readonly changesSinceGreen: (
+    revision: RevisionRecord,
+  ) => Effect.Effect<ReadonlyArray<string> | null>;
+
+  /** Records that every test of this revision is known to pass. */
+  readonly markGreen: (revision: RevisionRecord) => Effect.Effect<void>;
+
   readonly getWorkspaceSummary: (
     workspaceId: string,
   ) => Effect.Effect<WorkspaceSummary, WorkspaceNotFound>;
@@ -209,6 +220,20 @@ const gitEnv = (hosted: boolean): Record<string, string | undefined> =>
       }
     : process.env;
 
+/** Every path a git diff touches, including deleted, renamed and mode-only files. */
+export const pathsInPatch = (patch: string): ReadonlyArray<string> => {
+  const paths = new Set<string>();
+  const add = (p: string | undefined) => {
+    const path = p?.trim();
+    if (path && path !== "/dev/null") paths.add(path);
+  };
+  for (const m of patch.matchAll(/^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t\r\n]+)/gm)) add(m[1]);
+  for (const m of patch.matchAll(/^(?:rename|copy) (?:from|to) (.+)$/gm)) add(m[1]);
+  // Same name on both sides: covers mode-only and binary changes, which have no ---/+++ lines.
+  for (const m of patch.matchAll(/^diff --git a\/(.+) b\/\1$/gm)) add(m[1]);
+  return [...paths];
+};
+
 const runCmdSync = (
   cmd: ReadonlyArray<string>,
   cwd?: string,
@@ -288,6 +313,11 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
 
     CREATE INDEX IF NOT EXISTS idx_revisions_workspace
       ON revisions(workspace_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS green_revisions (
+      revision_id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL
+    );
 
     CREATE TABLE IF NOT EXISTS shard_cache (
       cache_key TEXT PRIMARY KEY,
@@ -511,10 +541,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 stderr: patchRes.stderr.trim(),
               });
             }
-            for (const m of opts.patch.matchAll(/^\+\+\+\s+(?:b\/)?([^\t\r\n]+)/gm)) {
-              const p = m[1]?.trim();
-              if (p && p !== "/dev/null") changedSet.add(p);
-            }
+            for (const p of pathsInPatch(opts.patch)) changedSet.add(p);
           }
 
           if (opts.files) {
@@ -607,6 +634,30 @@ export const LocalSnapshotStoreLive = Layer.effect(
           return rowToRevision(row);
         }),
 
+      changesSinceGreen: (revision) =>
+        Effect.sync(() => {
+          const changed = new Set<string>();
+          const isGreen = db.query("SELECT 1 FROM green_revisions WHERE revision_id = ?1");
+          const load = db.query("SELECT * FROM revisions WHERE id = ?1 AND workspace_id = ?2");
+          let current = revision;
+          while (!isGreen.get(current.revisionId)) {
+            for (const file of current.changedFiles) changed.add(file);
+            const parent = current.parentRevisionId
+              ? (load.get(current.parentRevisionId, current.workspaceId) as RevisionRow | null)
+              : null;
+            if (!parent) return null;
+            current = rowToRevision(parent);
+          }
+          return [...changed].sort();
+        }),
+
+      markGreen: (revision) =>
+        Effect.sync(() => {
+          db.query(
+            "INSERT OR IGNORE INTO green_revisions (revision_id, workspace_id) VALUES (?1, ?2)",
+          ).run(revision.revisionId, revision.workspaceId);
+        }),
+
       getWorkspaceSummary: (workspaceId) =>
         Effect.gen(function* () {
           const ws = db
@@ -673,6 +724,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           if (!ws) {
             return yield* new WorkspaceNotFound({ workspaceId });
           }
+          db.query("DELETE FROM green_revisions WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM revisions WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM workspaces WHERE id = ?1").run(workspaceId);
           Fs.rmSync(Path.join(workspacesRoot, workspaceId), {
