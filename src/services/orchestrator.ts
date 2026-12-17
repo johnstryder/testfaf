@@ -25,7 +25,7 @@ import type {
   UploadTestResponse,
 } from "../schema.ts";
 import { ResultCache } from "./cache.ts";
-import { RunnerDetector } from "./detector.ts";
+import { matchedNoTests, RunnerDetector } from "./detector.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { DependencyGraph } from "./graph.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
@@ -164,10 +164,13 @@ export const TestOrchestratorLive = Layer.effect(
           const allTests = detected.testFiles;
 
           let selectedTests: Array<string>;
+          /** Every test passed before, and this run covers all that could have changed since. */
+          let provenBefore = false;
           if (mode === "files") {
             selectedTests = req.files ? [...req.files] : [];
           } else if (mode === "affected") {
             const changedFiles = yield* store.changesSinceGreen(rev);
+            provenBefore = changedFiles !== null && allTests.length > 0;
             selectedTests = changedFiles
               ? (yield* graph.selectAffectedTests({
                   rootDir: rev.rootDir,
@@ -186,7 +189,7 @@ export const TestOrchestratorLive = Layer.effect(
 
           if (selectedTests.length === 0) {
             // Nothing needed to run, so what was proven before still holds.
-            if (mode === "affected" && provesGreen && allTests.length > 0) yield* store.markGreen(rev);
+            if (provenBefore && provesGreen) yield* store.markGreen(rev);
             return {
               runId,
               workspaceId: rev.workspaceId,
@@ -194,7 +197,15 @@ export const TestOrchestratorLive = Layer.effect(
               runner,
               isolation,
               mode,
-              ok: true,
+              ok: provenBefore,
+              ...(provenBefore
+                ? {}
+                : {
+                    message:
+                      mode === "files"
+                        ? "No tests ran: the list of files is empty."
+                        : `No tests ran: found no test files for ${runner}.`,
+                  }),
               passed: 0,
               failed: 0,
               skipped: 0,
@@ -278,18 +289,16 @@ export const TestOrchestratorLive = Layer.effect(
                   runner,
                 });
 
-                const counts = detector.parseOutput(
-                  runner,
-                  exec.stdout,
-                  exec.stderr,
-                  exec.exitCode,
-                );
+                const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
+                const counts = noMatch
+                  ? { passed: 0, failed: 0, skipped: 0 }
+                  : detector.parseOutput(runner, exec.stdout, exec.stderr, exec.exitCode);
 
                 const result: ShardResult = {
                   shardIndex,
                   shardCount: buckets.length,
                   files: shardFiles,
-                  ok: exec.exitCode === 0,
+                  ok: exec.exitCode === 0 || noMatch,
                   exitCode: exec.exitCode,
                   cached: false,
                   cacheKey,
@@ -321,7 +330,12 @@ export const TestOrchestratorLive = Layer.effect(
             (a, s) => a + s.durationMs,
             0,
           );
-          const ok = shardResults.every((s) => s.ok);
+          // Skipped tests did not run. After an earlier green run, a part may hold only those.
+          const noneRan =
+            shardResults.every((s) => s.ok) &&
+            passed + failed === 0 &&
+            !(provenBefore && selectedTests.length < allTests.length);
+          const ok = shardResults.every((s) => s.ok) && !noneRan;
           if (ok && provesGreen) yield* store.markGreen(rev);
 
           return {
@@ -332,6 +346,16 @@ export const TestOrchestratorLive = Layer.effect(
             isolation,
             mode,
             ok,
+            ...(noneRan
+              ? {
+                  message:
+                    skipped > 0 && req.filter === undefined
+                      ? "No tests ran: every test was skipped."
+                      : req.filter !== undefined
+                        ? `No tests ran: no test matches the filter "${req.filter}".`
+                        : "No tests ran: the test files contain no tests.",
+                }
+              : {}),
             passed,
             failed,
             skipped,

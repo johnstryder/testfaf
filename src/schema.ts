@@ -158,6 +158,8 @@ export const RunTestResponse = Schema.Struct({
   isolation: IsolationMode,
   mode: RunMode,
   ok: Schema.Boolean,
+  /** Why the run is not ok, when no failing test explains it. */
+  message: Schema.optionalKey(Schema.String),
   passed: Schema.Number,
   failed: Schema.Number,
   skipped: Schema.Number,

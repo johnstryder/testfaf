@@ -214,6 +214,36 @@ describe("RunnerDetector auto-detection", () => {
           d.parseOutput("rspec", "14 examples, 2 failures, 1 pending", "", 1),
         ).toEqual({ passed: 11, failed: 2, skipped: 1 });
 
+        expect(
+          d.parseOutput("node-test", "✔ one (0.3ms)\nℹ tests 4\nℹ pass 2\nℹ fail 1\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0", "", 1),
+        ).toEqual({ passed: 2, failed: 1, skipped: 1 });
+        expect(
+          d.parseOutput("node-test", "✔ sub/a.test.mjs (27.8ms)\n✔ one (0.3ms)\nℹ tests 2\nℹ pass 2\nℹ fail 0\nℹ skipped 0", "", 0).passed,
+        ).toBe(1);
+        expect(
+          d.buildShardCommand({ rootDir: "/tmp", runner: "node-test", files: ["a.test.mjs"], filter: "one", shardIndex: 0, shardCount: 1 }).cmd,
+        ).toEqual(["node", "--test", "--test-name-pattern=one", "a.test.mjs"]);
+        // The first program often has no tests of its own.
+        expect(
+          d.parseOutput(
+            "cargo-test",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\ntest result: ok. 3 passed; 0 failed; 1 ignored; 0 measured",
+            "",
+            0,
+          ),
+        ).toEqual({ passed: 3, failed: 0, skipped: 1 });
+        expect(d.parseOutput("vitest", "test data loaded\n      Tests  2 passed | 1 skipped (3)", "", 0)).toEqual({
+          passed: 2,
+          failed: 0,
+          skipped: 1,
+        });
+        expect(d.parseOutput("jest", "", "Test Suites: 1 passed, 1 total\nTests:       4 passed, 4 total", 0)).toEqual({
+          passed: 4,
+          failed: 0,
+          skipped: 0,
+        });
+        expect(d.parseOutput("pytest", "1 xfailed in 0.01s", "", 0).passed).toBe(1);
+
         expect(d.parseOutput("phpunit", "OK (18 tests, 42 assertions)", "", 0)).toEqual({
           passed: 18,
           failed: 0,

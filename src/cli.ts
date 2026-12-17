@@ -89,6 +89,7 @@ if (command === "serve") {
         workspaceId: uploaded.workspaceId,
         runner: run.runner,
         ok: run.ok,
+        ...(run.message ? { message: run.message } : {}),
         passed: run.passed,
         failed: run.failed,
         skipped: run.skipped,
