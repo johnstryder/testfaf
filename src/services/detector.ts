@@ -900,7 +900,10 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
 
 export const RunnerDetectorLive = Layer.succeed(RunnerDetector, {
   detect: (rootDir, override) =>
-    Effect.sync(() => detectRunnerSync(rootDir, override)),
+    Effect.sync(() => ({
+      ...detectRunnerSync(rootDir, override),
+      ...(override ? { chosen: true } : {}),
+    })),
   buildShardCommand: buildShardCommandImpl,
   parseOutput: parseOutputImpl,
 });

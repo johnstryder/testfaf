@@ -51,6 +51,8 @@ export const DetectedRunner = Schema.Struct({
   testFiles: Schema.Array(Schema.String),
   /** All test suites discovered across polyglot monorepos (primary suite first). */
   suites: Schema.Array(DetectedSuite),
+  /** True when the caller chose the runner; later edits then keep it. */
+  chosen: Schema.optionalKey(Schema.Boolean),
 });
 export type DetectedRunner = typeof DetectedRunner.Type;
 
