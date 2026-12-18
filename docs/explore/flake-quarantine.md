@@ -34,12 +34,12 @@ Status: design only, no code changed. Date: 2026-12-18.
 
 ## 2. Detection
 
-All detection needs a **`test_outcomes` history table**: `(test_id, snapshot_hash, runner, isolation, shard_peers_hash, attempt, outcome, duration_ms, run_id, ts)`, where `test_id = runner + file + case name`. Until per-case parsing exists, fall back to `test_id = file`.
+All detection needs a **`test_outcomes` history table**: `(repo_id, test_id, snapshot_hash, runner, isolation, shard_peers_hash, attempt, outcome, duration_ms, run_id, ts)`, where `test_id = runner + file + case name`. Until per-case parsing exists, fall back to `test_id = file`.
 
 | Signal | How | Confidence | Cost |
 |---|---|---|---|
 | **Same hash, different outcome** | Same `test_id` + `snapshot_hash` + env shows both pass and fail in history | Very high. This is the *definition* of a flake | Free once history exists |
-| **Auto-rerun on failure** | When a shard fails and was not cached, rerun only the failing tests (or files) **N=2** times in a fresh sandbox. fail→pass ⇒ `flaky`, fail→fail→fail ⇒ `failed` | High. Catches flakes the first time they happen | 1–2 extra executions only on red |
+| **Auto-rerun on failure (when in doubt)** | Rerun the failing files **N=2** times in a fresh sandbox **only if** the test has flake history, or it passed on the parent revision. fail→pass ⇒ `flaky`, fail→fail→fail ⇒ `failed`. Any other red reports immediately (decision D2) | High. Misses a test's *first* flake when it has no history and no green parent | 1–2 extra executions on doubtful reds only |
 | **Isolation-sensitive** | On a confirmed fail, rerun the failing file **alone** (shard of 1). Fails together but passes alone ⇒ `order/isolation-dependent`. Record `shard_peers_hash` so the culprit peer can be bisected later | High for "it's the peers", low for *which* peer without bisection | 1 extra execution; bisection is opt-in |
 | **Timing-sensitive** | Track per-test duration distribution. Flag when failures cluster near the timeout (`timedOut`) or at p95+ duration, or when the test passes with `timeoutMs×2` | Medium. Correlation, not proof | Free (durations already measured per shard) |
 | **Isolation-backend-sensitive** | Same hash passes under `process` and fails under `firecracker`/`cloudflare` (isolation is already in the cache key) | Medium. Often a real env bug, not a flake | Free from history |
@@ -56,14 +56,14 @@ All detection needs a **`test_outcomes` history table**: `(test_id, snapshot_has
 
 - **Who quarantines**
   - **Automatic (system):** a test that shows pass+fail on the same hash, or flips under the auto-rerun ≥ K times in a window (start with K=2 over 7 days), is quarantined automatically, with a reason and the evidence `run_id`s.
-  - **Humans** can quarantine or unquarantine through the API or CLI, and must give a reason.
+  - **Humans** can quarantine or unquarantine through the API or CLI with the optional `TESTFAF_ADMIN_TOKEN`, and must give a reason. Calls with `TESTFAF_API_TOKEN` (agents) cannot (decision D4). Accounts and named users stay in testfaf-web, per `AGENTS.md`.
   - **Agents can *propose* quarantine, never apply it.** An agent that can quarantine its own red test has a built-in "make it green" button. That is the exact failure mode from Reddit.
-- **How quarantined tests still run:** they run in their normal shard. Their outcome is recorded in history and reported under `quarantined[]`, but it is **excluded from `ok`**. They are never skipped. Skipping stops evidence from accumulating, and then the test can never leave quarantine.
+- **How quarantined tests still run:** they run in their normal shard. Their outcome is recorded in history and reported under `quarantined[]`, but it is **excluded from `ok`**, except when the revision's changed files touch the test file or its import closure (`src/services/graph.ts`). Then it blocks (decision D5). They are never skipped. Skipping stops evidence from accumulating, and then the test can never leave quarantine.
 - **Leaving quarantine:** automatic after **M consecutive passes across ≥ D distinct hashes** (e.g. 30 passes over ≥ 5 hashes), or manual by a human after a fix. If a test flips again within 14 days of leaving, it is re-quarantined with a higher bar.
 - **Avoiding a graveyard**
   - Every entry has an **owner** (from CODEOWNERS, or whoever quarantined it) and an **age**.
   - **Hard TTL** (e.g. 30 days). On expiry the test must be fixed, deleted, or re-quarantined by a human with a new reason. It never renews silently.
-  - **Budget:** cap quarantine at X% of tests, or N tests per workspace. Over budget, the run reports a top-level warning.
+  - **Budget:** cap quarantine at X% of tests, or N tests per repo. Over budget, the run reports a top-level warning.
   - A test that *always* fails in quarantine is not flaky, it is broken. After 20 straight fails, eject it to "failing" so it shows up as a real red.
 
 ---
@@ -116,19 +116,21 @@ The agent should not read a dashboard. Everything it needs goes in the `run_test
 ## 6. Recommended first slice
 
 1. ~~**Stop caching unconfirmed failures**, and fix the nextest cache-key bug.~~ Done in #13: only passes are cached, and the cache key includes the nextest `partition`. The "pinned red" problem is gone; "pinned green" (cache rule 3) is not.
-2. **Auto-rerun failing shards ×2** (whole shard, still file-level) and add `flakeStatus: failed | flaky | timeout` per shard. Still no per-test parsing.
-3. **`runs` + `shard_runs` history tables** (append-only, keyed on snapshot hash + file set + isolation).
-4. **File-level quarantine** (human-applied through the API, auto-proposed by the system). Excluded from `ok`, still executed.
+2. **Auto-rerun doubtful failing files ×2** (flake history or a green parent revision; file-level) and add `flakeStatus: failed | flaky | timeout` per shard. Still no per-test parsing.
+3. **Stable `repo_id`** on workspaces (from the git remote, or an explicit `repo` on `upload_test`), plus **`runs` + `shard_runs` history tables** (append-only, keyed on repo id + snapshot hash + file set + isolation, in the server's SQLite).
+4. **File-level quarantine** (applied with the admin token, auto-proposed by the system). Excluded from `ok` unless the diff touches it, still executed.
 5. **One dashboard page**: quarantine list with age plus a leaderboard plus the wasted-reruns counter, all from tables 3 and 4.
 
 Next: per-test-case identity through structured reporters (vitest/jest/bun JSON, pytest/go JUnit, nextest libtest-json). Then `regression` vs. parent revision, isolation bisection, and auto-quarantine.
 
-## Open questions
+## Decisions (2026-12-18)
 
-1. **Unit of quarantine:** is file-level acceptable for v1? It over-quarantines (one flaky case hides its siblings). Or should per-case parsing come first, at least for vitest/jest/pytest/go?
-2. **Rerun budget:** should reruns ×2 on every red be on by default? It costs latency on real failures, which are the common case for an agent mid-edit. Alternative: rerun only tests with prior flake history and new failures with no parent-revision baseline.
-3. **Who is "human"?** testfaf has bearer auth but no identities. Quarantine authority needs at least an admin token vs. an agent token.
-4. **Where does history live** for the Cloudflare deployment? Is local SQLite per server acceptable, or does history need to be shared (D1/R2) so flake rates span machines?
-5. **Is quarantine scoped to a workspace or global** by repo? Workspaces are ephemeral and GC'd, so flake history keyed on workspace dies with it. It probably needs a stable repo identity, which testfaf does not have today.
-6. **Thresholds:** K flips to auto-quarantine, M/D to exit, TTL, budget. Should these be config defaults or per-repo settings?
-7. Should a `known_flake` failure ever **block**, e.g. when the agent's diff touches the flaky test's own file or its import closure (the graph in `src/services/graph.ts` can answer that)? I lean yes: an agent's edit could be what makes the flake worse.
+| # | Question | Decision |
+|---|---|---|
+| D1 | Unit of quarantine | **File-level for v1**, per-test-case later through structured reporters. Accepts over-quarantining sibling cases for now. |
+| D2 | Rerun policy | **Rerun only when in doubt**: the test has flake history, or it passed on the parent revision. Other reds report immediately, so real failures stay fast. |
+| D3 | History key | **Add a stable `repo_id`** (git remote, or an explicit `repo` field on `upload_test`). History and quarantine outlive GC'd workspaces. |
+| D4 | Quarantine authority | **Optional `TESTFAF_ADMIN_TOKEN`** next to `TESTFAF_API_TOKEN`. It is a generic role, not accounts, so it stays within the `AGENTS.md` boundary. testfaf-web maps its own users and keys onto it. |
+| D5 | Can a known flake block? | **Yes, when the revision's changed files touch the test file or its import closure** (`graph.ts`). |
+| D6 | Where history lives (settled by default) | **The server's SQLite**, next to `shard_cache`. The Cloudflare Worker only executes shards (`deploy/cloudflare/worker.ts:181`) and holds no state. |
+| D7 | Thresholds (settled by default) | **Config defaults** (`K=2` flips/7d to quarantine, exit after 30 passes over ≥5 hashes, 30-day TTL, budget 5% of tests), overridable through env. Per-repo overrides can come later. |
