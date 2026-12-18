@@ -22,9 +22,9 @@ Register the Streamable HTTP MCP server in your agent client:
 }
 ```
 
-## 2. The 3-Tool Agent Loop
+## 2. The Agent Loop
 
-Only 3 tools exist — **never guess test runner flags or shell out to slow CI**:
+Only these tools exist — **never guess test runner flags or shell out to slow CI**:
 
 1. **`upload_test`** *(once per repo/session)* — Snapshots the repo and auto-detects the runner (`bun`, `vitest`, `playwright`, `jest`, `pytest`, `go-test`, `cargo-nextest`) + all test files. Save the returned `workspaceId`.
 2. **`modify_test`** *(after each edit)* — Sends only your changed `files`, `deletePaths`, or unified git `patch` (works for both **app code** and **tests**). Forks an immutable `revisionId` without touching the base snapshot.
@@ -32,6 +32,8 @@ Only 3 tools exist — **never guess test runner flags or shell out to slow CI**
    - During iteration: pass `mode: "affected"` (runs only tests impacted by your edit).
    - Before finishing / PR: pass `mode: "all"` (full sharded suite).
    - Pass `isolation: "firecracker"` for real KVM microVM isolation (or `"process"` for local host speed).
+
+**Shortcut:** **`send_code_diff`** does steps 2 and 3 in one call: send your `git diff` and get back the new `revisionId` and the result of the tests that diff can affect.
 
 ## 3. Exact Payloads (MCP `tools/call` or HTTP `POST /v0/<tool>`)
 
@@ -67,6 +69,16 @@ Only 3 tools exist — **never guess test runner flags or shell out to slow CI**
   "shards": 8
 }
 ```
+
+### Send a diff and test it in one call
+```json
+// POST /v0/send_code_diff  (or MCP tool: send_code_diff)
+{
+  "workspaceId": "ws_abc123",
+  "diff": "diff --git a/src/add.ts b/src/add.ts\n--- a/src/add.ts\n+++ b/src/add.ts\n@@ -1 +1 @@\n-export const add = (a, b) => a - b;\n+export const add = (a, b) => a + b;\n"
+}
+```
+*(`mode` defaults to `"affected"`: every test this diff, or anything changed since the last green run, can break. Pass `"mode": "all"` for the final gate. Read `ok` and `run.shards[]` exactly as for `run_test`; a diff that does not apply returns `400` and no revision.)*
 
 ## 4. Agent Rules of Thumb
 - **Upload once, reuse `workspaceId`:** never re-upload the whole repo between edits; always use `modify_test`.

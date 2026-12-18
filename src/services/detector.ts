@@ -17,6 +17,11 @@ export interface ParsedTestCounts {
   readonly skipped: number;
 }
 
+/** The tool stopped because the name filter matched nothing in these files. Not a failing test. */
+export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
+  (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(output)) ||
+  (runner === "pytest" && exitCode === 5);
+
 export interface RunnerDetectorService {
   readonly detect: (
     rootDir: string,
@@ -673,9 +678,9 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd, env };
     }
     case "node-test": {
-      const cmd = ["node", "--test", ...files];
-      if (filter) cmd.push(`--test-name-pattern=${filter}`);
-      return { cmd, env };
+      // Before the files: node hands anything after them to the tests instead.
+      const pattern = filter ? [`--test-name-pattern=${filter}`] : [];
+      return { cmd: ["node", "--test", ...pattern, ...files], env };
     }
     case "pytest": {
       const cmd = ["pytest", "-q", ...files];
@@ -783,7 +788,22 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   stderr,
   exitCode,
 ) => {
-  const combined = `${stdout}\n${stderr}`;
+  const combined = Bun.stripANSI(`${stdout}\n${stderr}`);
+
+  if (runner === "node-test") {
+    // Summary lines: "ℹ pass 3" on a terminal, "# pass 3" in older versions.
+    const count = (word: string) => [...combined.matchAll(new RegExp(`^(?:ℹ|#) ${word} (\\d+)$`, "gm"))].at(-1)?.[1];
+    if (count("pass") !== undefined) {
+      const failed = Number(count("fail") ?? 0) + Number(count("cancelled") ?? 0);
+      // Node counts a file in which no test ran as one passed test, named after the file.
+      const emptyFiles = combined.match(/^(?:✔|ok \d+ -) \S+\.[cm]?[jt]sx?(?: \(.*)?$/gm)?.length ?? 0;
+      return {
+        passed: Math.max(0, Number(count("pass")) - emptyFiles),
+        failed: failed || (exitCode === 0 ? 0 : 1),
+        skipped: Number(count("skipped") ?? 0) + Number(count("todo") ?? 0),
+      };
+    }
+  }
 
   if (runner === "bun") {
     const passMatch = combined.match(/(\d+)\s+pass\b/);
@@ -797,7 +817,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "vitest" || runner === "jest") {
-    const testsLine = combined.match(/Tests?\s+([^\n]+)/i)?.[1] ?? combined;
+    // The last such line is the summary; tests can print lines that look alike.
+    const testsLine = [...combined.matchAll(/^\s*Tests:?\s+(\d+ [^\n]+)$/gm)].at(-1)?.[1] ?? combined;
     const passed = Number(testsLine.match(/(\d+)\s+passed/i)?.[1] ?? 0);
     const failed = Number(testsLine.match(/(\d+)\s+failed/i)?.[1] ?? 0);
     const skipped = Number(
@@ -807,10 +828,20 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "pytest") {
-    const passed = Number(combined.match(/(\d+)\s+passed/i)?.[1] ?? 0);
+    // An expected failure (xfail) ran and did what it should.
+    const passed = [...combined.matchAll(/(\d+)\s+(?:passed|xfailed|xpassed)/gi)].reduce((n, m) => n + Number(m[1]), 0);
     const failed = Number(combined.match(/(\d+)\s+(?:failed|error)/i)?.[1] ?? 0);
     const skipped = Number(combined.match(/(\d+)\s+skipped/i)?.[1] ?? 0);
     return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+  }
+
+  if (runner === "cargo-test") {
+    // One "test result:" line per test program, often starting with one that has no tests.
+    const lines = [...combined.matchAll(/test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored/g)];
+    if (lines.length > 0) {
+      const sum = (i: number) => lines.reduce((n, m) => n + Number(m[i]), 0);
+      return { passed: sum(1), failed: sum(2) || (exitCode === 0 ? 0 : 1), skipped: sum(3) };
+    }
   }
 
   if (runner === "go-test") {
@@ -870,7 +901,22 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     }
   }
 
+  if (runner === "playwright") {
+    // Summary lines such as "  3 passed (1.2s)", "  1 flaky", "  2 skipped". A flaky test passed on a retry.
+    const count = (word: string) => Number(combined.match(new RegExp(`^\\s*(\\d+) ${word}\\b`, "m"))?.[1] ?? 0);
+    const passed = count("passed") + count("flaky");
+    const failed = count("failed");
+    const skipped = count("skipped") + count("did not run");
+    if (passed || failed || skipped) {
+      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+    }
+  }
+
   if (runner === "dotnet-test") {
+    // A filter that matches nothing, or an assembly without tests, ends with exit code 0.
+    if (/No test matches the given testcase filter|No test is available in/i.test(combined)) {
+      return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
+    }
     const passed = Number(combined.match(/Passed:\s*(\d+)/i)?.[1] ?? 0);
     const failed = Number(combined.match(/Failed:\s*(\d+)/i)?.[1] ?? 0);
     const skipped = Number(combined.match(/Skipped:\s*(\d+)/i)?.[1] ?? 0);
@@ -890,6 +936,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "phpunit") {
+    if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
     const ok = combined.match(/OK\s*\((\d+)\s+tests?/i);
     if (ok) return { passed: Number(ok[1]), failed: 0, skipped: 0 };
     const fail = combined.match(/Tests:\s*(\d+).*?Failures:\s*(\d+)/i);
@@ -900,13 +947,14 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     }
   }
 
-  const passed = Number(
-    combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1] ?? (exitCode === 0 ? 1 : 0),
-  );
-  const failed = Number(
-    combined.match(/(\d+)\s+failed\b/i)?.[1] ?? (exitCode === 0 ? 0 : 1),
-  );
+  const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
+  const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];
   const skipped = Number(combined.match(/(\d+)\s+skipped\b/i)?.[1] ?? 0);
+  // With no counts at all, exit code 0 stands for one passed test (gradle without test
+  // logging, zig build test). Once any count is printed, a missing "passed" means none passed.
+  const counted = passedMatch !== undefined || failedMatch !== undefined || skipped > 0;
+  const passed = Number(passedMatch ?? (exitCode === 0 && !counted ? 1 : 0));
+  const failed = Number(failedMatch ?? (exitCode === 0 ? 0 : 1));
   return { passed, failed, skipped };
 };
 

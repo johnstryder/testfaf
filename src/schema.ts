@@ -158,6 +158,8 @@ export const RunTestResponse = Schema.Struct({
   isolation: IsolationMode,
   mode: RunMode,
   ok: Schema.Boolean,
+  /** Why the run is not ok, when no failing test explains it. */
+  message: Schema.optionalKey(Schema.String),
   passed: Schema.Number,
   failed: Schema.Number,
   skipped: Schema.Number,
@@ -170,6 +172,47 @@ export const RunTestResponse = Schema.Struct({
   shards: Schema.Array(ShardResult),
 });
 export type RunTestResponse = typeof RunTestResponse.Type;
+
+/** Only whole-workspace modes: the diff decides which tests matter, not a file list. */
+export const SendCodeDiffMode = Schema.Literals(["affected", "all"]);
+export type SendCodeDiffMode = typeof SendCodeDiffMode.Type;
+
+export const SendCodeDiffRequest = Schema.Struct({
+  workspaceId: Schema.String,
+  /** Unified git diff of app code and/or tests, applied onto a new revision. */
+  diff: Schema.String,
+  /** Revision to apply the diff onto (defaults to the workspace's latest revision). */
+  baseRevisionId: Schema.optionalKey(Schema.String),
+  /**
+   * `"affected"` (default) runs every test the diff, or anything changed since the last
+   * green run, can break. `"all"` runs the whole suite.
+   */
+  mode: Schema.optionalKey(SendCodeDiffMode),
+  /** Substring or regex test-name filter passed to the runner. A filtered run never proves green. */
+  filter: Schema.optionalKey(Schema.String),
+  shards: Schema.optionalKey(Schema.Number),
+  /** Runner for the new revision, kept by later edits. */
+  runner: Schema.optionalKey(RunnerKind),
+  isolation: Schema.optionalKey(IsolationMode),
+  noCache: Schema.optionalKey(Schema.Boolean),
+  timeoutMs: Schema.optionalKey(Schema.Number),
+});
+export type SendCodeDiffRequest = typeof SendCodeDiffRequest.Type;
+
+export const SendCodeDiffResponse = Schema.Struct({
+  workspaceId: Schema.String,
+  /** The new revision holding the diff; pass it on to later calls as `baseRevisionId`. */
+  revisionId: Schema.String,
+  parentRevisionId: Schema.String,
+  changedFiles: Schema.Array(Schema.String),
+  deletedFiles: Schema.Array(Schema.String),
+  /** Same as `run.ok`: true only when the selected tests ran and all passed. */
+  ok: Schema.Boolean,
+  /** Time to apply the diff, in milliseconds. */
+  applyMs: Schema.Number,
+  run: RunTestResponse,
+});
+export type SendCodeDiffResponse = typeof SendCodeDiffResponse.Type;
 
 export const WorkspaceSummary = Schema.Struct({
   workspaceId: Schema.String,
