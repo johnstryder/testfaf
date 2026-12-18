@@ -12,3 +12,4 @@ export * from "./sandbox/backend.ts";
 export * from "./sandbox/cloudflare.ts";
 export * from "./sandbox/firecracker.ts";
 export * from "./server.ts";
+export * from "./ci.ts";

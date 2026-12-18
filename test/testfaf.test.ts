@@ -506,7 +506,7 @@ describe("testfaf HTTP + MCP end-to-end", () => {
     }
   });
 
-  test("MCP /mcp exposes upload_test, modify_test, and run_test", async () => {
+  test("MCP /mcp exposes upload_test, modify_test, run_test, and send_code_diff", async () => {
     const dataDir = makeTempDir("testfaf-mcp");
     const web = makeWebHandler({ dataDir, maxConcurrency: 2 });
 
@@ -529,6 +529,7 @@ describe("testfaf HTTP + MCP end-to-end", () => {
         "upload_test",
         "modify_test",
         "run_test",
+        "send_code_diff",
       ]);
 
       const upRes = (await (

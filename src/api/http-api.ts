@@ -10,6 +10,8 @@ import {
   ModifyTestResponse,
   RunTestRequest,
   RunTestResponse,
+  SendCodeDiffRequest,
+  SendCodeDiffResponse,
   UploadTestRequest,
   UploadTestResponse,
   WorkspaceListResponse,
@@ -58,6 +60,20 @@ export const RunTestEndpoint = HttpApiEndpoint.post(
   },
 );
 
+export const SendCodeDiffEndpoint = HttpApiEndpoint.post(
+  "sendCodeDiff",
+  "/v0/send_code_diff",
+  {
+    payload: SendCodeDiffRequest,
+    success: SendCodeDiffResponse,
+    error: [
+      HttpApiError.BadRequest,
+      HttpApiError.NotFound,
+      HttpApiError.InternalServerError,
+    ],
+  },
+);
+
 export const ListWorkspacesEndpoint = HttpApiEndpoint.get(
   "listWorkspaces",
   "/v0/workspaces",
@@ -91,6 +107,7 @@ export class TestfafGroup extends HttpApiGroup.make("Testfaf")
   .add(UploadTestEndpoint)
   .add(ModifyTestEndpoint)
   .add(RunTestEndpoint)
+  .add(SendCodeDiffEndpoint)
   .add(ListWorkspacesEndpoint)
   .add(GetWorkspaceEndpoint)
   .add(DeleteWorkspaceEndpoint) {}
