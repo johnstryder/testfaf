@@ -86,7 +86,7 @@ Each option adds to the one before it rather than replacing it: D still needs B'
 | # | Decision | Status |
 |---|---|---|
 | 1 | **`boundary-blind` default: run the boundary suite in full.** | Already true since #13: Playwright, pytest and Go are not graph runners, so `affected` runs them in full. `boundary-blind` can't occur, so there is no opt-out flag to add. |
-| 2 | **`affected` runs every detected suite**, not just the primary, with each suite reported in a nested `suites[]`. | #15. It also applies to `mode: "all"`, so the final gate never covers less than `affected`. A suite whose files an earlier suite owns is left out. |
+| 2 | **`affected` runs every detected suite**, not just the primary, with each suite reported in a nested `suites[]`. | #15 (merged). It also applies to `mode: "all"`, so the final gate never covers less than `affected`. A suite whose files an earlier suite owns is left out. |
 | 3 | **Config map (B): agents propose, humans approve.** testfaf suggests rules from escaped regressions and uncovered files; a person commits them. | Not started. Waits on escape data. |
 | 4 | **Surface: response fields + an MCP `selection_report` tool first.** A web UI comes later, built on the same data. | `selection: {coverage, reason}` on every run: #14 (merged). `selection_report` tool: not started; it reads the `runs` table from #20. |
 | 5 | **Go import parsing is a separate track**, out of scope for this E2E work. | Out of scope. |
