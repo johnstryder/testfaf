@@ -139,14 +139,12 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 | Term | Meaning |
 |---|---|
 | **fail-before / pass-after** | Prove a new regression test guards the fix: it must pass **after** and fail **before**. |
-| **before / after** | *after* is the revision being verified. *before* is the build without the fix: by default, the last revision before the first source edit. |
+| **before / after** | *after* is the revision being run. *before* is the build without the fix: by default, the last green revision on the chain (where `changesSinceGreen` stops), with the upload root as fallback. |
 | **`testDelta` / `srcDelta`** | Changed files that are tests or test-support files / the rest. An empty `srcDelta` gives `no_source_change`. |
 | **overlay** / **`forkOverlay`** | A *synthetic* revision: *before*'s source plus *after*'s tests. It never becomes `latest`. |
-| **test verdict** | `fails_correctly` (fails before on an assertion, in the right place), `passes_on_both` (doesn't guard the change), `fails_wrong_reason`, `errors_on_before` (won't compile or collect, so no conclusion). This is the only place "verdict" is used. |
-| **`intent: "fix"`** | Caller says the change is a bug fix. Only then does `passes_on_both` make `ok` false. |
+| **test verdict** | `fails_correctly` (fails before on an assertion, in the right place), `passes_on_both` (doesn't guard the change), `fails_wrong_reason`, `errors_on_before` (won't compile or collect, or a snapshot-only failure, so no conclusion), `fails_after`, `flaky_on_before`. Analytics labels only: never affects `ok`. This is the only place "verdict" is used. |
 | **`expect`** | Optional hint of the failure message the test should produce. The strongest signal. |
-| **`verify_tests`** | Proposed MCP tool (orchestrator `verifyTests`). |
-| **`test_verdicts`** | Proposed table of verdicts. |
+| **`failBefore`** | Proposed optional block on `run_test` with the test verdicts, computed automatically. Replaces the dropped `verify_tests` tool idea. |
 | **diff-scoped mutation** | Mutate only `srcDelta` lines and check the new tests catch it. A later step. |
 
 ### flake-quarantine.md
