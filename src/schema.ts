@@ -181,6 +181,13 @@ export const SuiteRunResult = Schema.Struct({
   executedShards: Schema.Number,
   summedShardMs: Schema.Number,
   shards: Schema.Array(ShardResult),
+  /**
+   * Set on a failing unfiltered `all` run when an earlier `affected` run of the same revision
+   * was green: `files` are test files that run skipped and that sit in a failing shard here.
+   */
+  escape: Schema.optionalKey(
+    Schema.Struct({ affectedRunId: Schema.String, files: Schema.Array(Schema.String) }),
+  ),
 });
 export type SuiteRunResult = typeof SuiteRunResult.Type;
 

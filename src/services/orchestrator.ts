@@ -130,14 +130,14 @@ export const TestOrchestratorLive = Layer.effect(
     const sandbox = yield* SandboxBackend;
 
     /** Runs one suite of a revision: picks its tests, runs them in shards, records green. */
-    const runSuite = (
+    const pickAndRun = (
       rev: RevisionRecord,
       suite: DetectedSuite,
       req: RunTestRequest,
       mode: RunMode,
       isolation: IsolationMode,
       timeoutMs: number,
-    ): Effect.Effect<SuiteRunResult, SandboxError> =>
+    ): Effect.Effect<{ result: SuiteRunResult; selected: Array<string> }, SandboxError> =>
       Effect.gen(function* () {
           const runner = suite.kind;
           const allTests = suite.testFiles;
@@ -191,7 +191,7 @@ export const TestOrchestratorLive = Layer.effect(
             // A filtered run, or one with another runner, would not have proven it, so it proves nothing now.
             const stillGreen = provenBefore && provesGreen;
             if (stillGreen) yield* store.markGreen(rev, runner);
-            return {
+            const result: SuiteRunResult = {
               runner,
               ok: stillGreen,
               ...(stillGreen
@@ -215,6 +215,7 @@ export const TestOrchestratorLive = Layer.effect(
               summedShardMs: 0,
               shards: [],
             };
+            return { selected: selectedTests, result };
           }
 
           const desiredShards = suite.supportsSharding
@@ -340,7 +341,7 @@ export const TestOrchestratorLive = Layer.effect(
           const ok = shardResults.every((s) => s.ok) && !noneRan;
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
 
-          return {
+          const result: SuiteRunResult = {
             runner,
             ok,
             ...(noneRan
@@ -364,6 +365,60 @@ export const TestOrchestratorLive = Layer.effect(
             summedShardMs,
             shards: shardResults,
           };
+          return { selected: selectedTests, result };
+      });
+
+    /**
+     * Runs one suite and logs it in `runs`. A failing unfiltered `all` run checks the last green
+     * `affected` run of the same revision: a failing shard holding a file that run skipped means
+     * the selection let a regression through.
+     */
+    const runSuite = (
+      runId: string,
+      rev: RevisionRecord,
+      suite: DetectedSuite,
+      req: RunTestRequest,
+      mode: RunMode,
+      isolation: IsolationMode,
+      timeoutMs: number,
+    ): Effect.Effect<SuiteRunResult, SandboxError> =>
+      Effect.gen(function* () {
+        const startedAt = new Date().toISOString();
+        const { result: run, selected } = yield* pickAndRun(rev, suite, req, mode, isolation, timeoutMs);
+        const filtered = req.filter !== undefined;
+
+        let result: SuiteRunResult = run;
+        if (mode === "all" && !filtered && !run.ok) {
+          const green = yield* store.lastGreenAffectedRun(rev.revisionId, suite.kind);
+          if (green) {
+            const picked = new Set(green.selected);
+            const failing = new Set(run.shards.filter((s) => !s.ok).flatMap((s) => s.files));
+            const files = suite.testFiles.filter((f) => !picked.has(f) && failing.has(f));
+            if (files.length > 0) result = { ...run, escape: { affectedRunId: green.runId, files } };
+          }
+        }
+
+        yield* store.recordRun({
+          runId,
+          workspaceId: rev.workspaceId,
+          revisionId: rev.revisionId,
+          snapshotHash: rev.snapshotHash,
+          runner: suite.kind,
+          mode,
+          isolation,
+          filtered,
+          ok: result.ok,
+          coverage: result.selection.coverage,
+          reason: result.selection.reason,
+          selected,
+          totalTests: result.totalTestsInRepo,
+          passed: result.passed,
+          failed: result.failed,
+          skipped: result.skipped,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+        });
+        return result;
       });
 
     const service: TestOrchestratorService = {
@@ -436,7 +491,7 @@ export const TestOrchestratorLive = Layer.effect(
 
           const results: Array<SuiteRunResult> = [];
           for (const suite of suitesToRun(detected, mode, req.runner !== undefined)) {
-            results.push(yield* runSuite(rev, suite, req, mode, isolation, timeoutMs));
+            results.push(yield* runSuite(runId, rev, suite, req, mode, isolation, timeoutMs));
           }
 
           const primary = results[0]!;

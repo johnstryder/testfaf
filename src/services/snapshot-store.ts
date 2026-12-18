@@ -14,9 +14,40 @@ import {
   SnapshotStoreError,
   WorkspaceNotFound,
 } from "../errors.ts";
-import type { DetectedRunner, RunnerKind, WorkspaceSummary } from "../schema.ts";
+import type {
+  DetectedRunner,
+  IsolationMode,
+  RunMode,
+  RunnerKind,
+  SelectionCoverage,
+  WorkspaceSummary,
+} from "../schema.ts";
 import { RunnerDetector } from "./detector.ts";
 import { computeSnapshotHash } from "./fingerprint.ts";
+
+/** One suite's part of a `run_test` call, as kept in the `runs` table. */
+export interface RunRecord {
+  readonly runId: string;
+  readonly workspaceId: string;
+  readonly revisionId: string;
+  readonly snapshotHash: string;
+  readonly runner: RunnerKind;
+  readonly mode: RunMode;
+  readonly isolation: IsolationMode;
+  /** A test-name filter was passed. */
+  readonly filtered: boolean;
+  readonly ok: boolean;
+  readonly coverage: SelectionCoverage;
+  readonly reason: string;
+  /** The test files the run selected. */
+  readonly selected: ReadonlyArray<string>;
+  readonly totalTests: number;
+  readonly passed: number;
+  readonly failed: number;
+  readonly skipped: number;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+}
 
 export interface RevisionRecord {
   readonly workspaceId: string;
@@ -85,6 +116,15 @@ export interface SnapshotStoreService {
 
   /** Records that every test of this revision is known to pass under `runner`. */
   readonly markGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<void>;
+
+  /** Appends one suite's part of a `run_test` call to the `runs` log. */
+  readonly recordRun: (run: RunRecord) => Effect.Effect<void>;
+
+  /** The latest green, unfiltered `affected` run of `runner` on this revision, if any. */
+  readonly lastGreenAffectedRun: (
+    revisionId: string,
+    runner: RunnerKind,
+  ) => Effect.Effect<{ readonly runId: string; readonly selected: ReadonlyArray<string> } | null>;
 
   readonly getWorkspaceSummary: (
     workspaceId: string,
@@ -389,6 +429,31 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       runner TEXT NOT NULL,
       PRIMARY KEY (revision_id, runner)
     );
+
+    CREATE TABLE IF NOT EXISTS runs (
+      run_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      revision_id TEXT NOT NULL,
+      snapshot_hash TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      isolation TEXT NOT NULL,
+      filtered INTEGER NOT NULL,
+      ok INTEGER NOT NULL,
+      coverage TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      selected_json TEXT NOT NULL,
+      total_tests INTEGER NOT NULL,
+      passed INTEGER NOT NULL,
+      failed INTEGER NOT NULL,
+      skipped INTEGER NOT NULL,
+      started_at TEXT NOT NULL,
+      finished_at TEXT NOT NULL,
+      PRIMARY KEY (run_id, runner)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_runs_revision
+      ON runs(revision_id, runner, mode, finished_at);
 
     CREATE TABLE IF NOT EXISTS shard_cache (
       cache_key TEXT PRIMARY KEY,
@@ -730,6 +795,47 @@ export const LocalSnapshotStoreLive = Layer.effect(
           ).run(revision.revisionId, revision.workspaceId, runner);
         }),
 
+      recordRun: (run) =>
+        Effect.sync(() => {
+          db.query(
+            `INSERT INTO runs (run_id, runner, workspace_id, revision_id, snapshot_hash, mode, isolation,
+               filtered, ok, coverage, reason, selected_json, total_tests, passed, failed, skipped,
+               started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)`,
+          ).run(
+            run.runId,
+            run.runner,
+            run.workspaceId,
+            run.revisionId,
+            run.snapshotHash,
+            run.mode,
+            run.isolation,
+            run.filtered ? 1 : 0,
+            run.ok ? 1 : 0,
+            run.coverage,
+            run.reason,
+            JSON.stringify(run.selected),
+            run.totalTests,
+            run.passed,
+            run.failed,
+            run.skipped,
+            run.startedAt,
+            run.finishedAt,
+          );
+        }),
+
+      lastGreenAffectedRun: (revisionId, runner) =>
+        Effect.sync(() => {
+          const row = db
+            .query(
+              `SELECT run_id, selected_json FROM runs
+               WHERE revision_id = ?1 AND runner = ?2 AND mode = 'affected' AND ok = 1 AND filtered = 0
+               ORDER BY finished_at DESC LIMIT 1`,
+            )
+            .get(revisionId, runner) as { run_id: string; selected_json: string } | null;
+          return row ? { runId: row.run_id, selected: JSON.parse(row.selected_json) as Array<string> } : null;
+        }),
+
       getWorkspaceSummary: (workspaceId) =>
         Effect.gen(function* () {
           const ws = db
@@ -797,6 +903,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
             return yield* new WorkspaceNotFound({ workspaceId });
           }
           db.query("DELETE FROM green_runs WHERE workspace_id = ?1").run(workspaceId);
+          db.query("DELETE FROM runs WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM revisions WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM workspaces WHERE id = ?1").run(workspaceId);
           Fs.rmSync(Path.join(workspacesRoot, workspaceId), {
