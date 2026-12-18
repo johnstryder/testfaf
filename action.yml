@@ -1,0 +1,135 @@
+name: "testfaf CI"
+description: "Run your test suite in parallel sharded sandboxes via testfaf (works for public & private repos)"
+branding:
+  icon: "zap"
+  color: "green"
+
+inputs:
+  url:
+    description: "URL of your testfaf server (e.g. https://testfaf.example.com)"
+    required: true
+  token:
+    description: "Optional Bearer token (or set TESTFAF_API_TOKEN in env) when your server enables auth"
+    required: false
+  directory:
+    description: "Project directory to upload and test"
+    required: false
+    default: "."
+  name:
+    description: "Optional workspace name (defaults to repository or directory name)"
+    required: false
+  runner:
+    description: "Optional explicit runner override (e.g. bun, vitest, jest, pytest, go-test, cargo-nextest, ctest)"
+    required: false
+  mode:
+    description: "Run mode: all, affected, or files"
+    required: false
+  files:
+    description: "Comma-separated test files when mode is files"
+    required: false
+  filter:
+    description: "Optional test-name filter passed to the runner"
+    required: false
+  shards:
+    description: "Number of parallel shards"
+    required: false
+  isolation:
+    description: "Isolation backend (process, namespace, firecracker, cloudflare)"
+    required: false
+  no-cache:
+    description: "Disable content-addressed shard caching (true/false)"
+    required: false
+    default: "false"
+  timeout-ms:
+    description: "Per-shard timeout in milliseconds"
+    required: false
+  git-url:
+    description: "Optional public HTTPS git URL to clone remotely instead of uploading local files"
+    required: false
+  ref:
+    description: "Optional branch, tag, or commit ref when using git-url"
+    required: false
+  keep-workspace:
+    description: "Keep the uploaded workspace after the run instead of deleting it (true/false)"
+    required: false
+    default: "false"
+
+outputs:
+  ok:
+    description: "Whether the test run passed (true/false)"
+    value: ${{ steps.run.outputs.ok }}
+  passed:
+    description: "Number of passing tests"
+    value: ${{ steps.run.outputs.passed }}
+  failed:
+    description: "Number of failing tests"
+    value: ${{ steps.run.outputs.failed }}
+  skipped:
+    description: "Number of skipped tests"
+    value: ${{ steps.run.outputs.skipped }}
+  wall_time_ms:
+    description: "End-to-end wall time in milliseconds"
+    value: ${{ steps.run.outputs.wall_time_ms }}
+  cached_shards:
+    description: "Number of shards served from cache"
+    value: ${{ steps.run.outputs.cached_shards }}
+  executed_shards:
+    description: "Number of shards executed live"
+    value: ${{ steps.run.outputs.executed_shards }}
+  runner:
+    description: "Detected or selected test runner"
+    value: ${{ steps.run.outputs.runner }}
+  workspace_id:
+    description: "Workspace ID used for the run"
+    value: ${{ steps.run.outputs.workspace_id }}
+  run_id:
+    description: "Run ID returned by testfaf"
+    value: ${{ steps.run.outputs.run_id }}
+
+runs:
+  using: "composite"
+  steps:
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: latest
+
+    - id: run
+      shell: bash
+      env:
+        # Through the environment, so the token never appears in a command line.
+        TESTFAF_API_TOKEN: ${{ inputs.token || env.TESTFAF_API_TOKEN }}
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_DIRECTORY: ${{ inputs.directory }}
+        INPUT_NAME: ${{ inputs.name }}
+        INPUT_RUNNER: ${{ inputs.runner }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_FILTER: ${{ inputs.filter }}
+        INPUT_SHARDS: ${{ inputs.shards }}
+        INPUT_ISOLATION: ${{ inputs.isolation }}
+        INPUT_NO_CACHE: ${{ inputs.no-cache }}
+        INPUT_TIMEOUT_MS: ${{ inputs.timeout-ms }}
+        INPUT_GIT_URL: ${{ inputs.git-url }}
+        INPUT_REF: ${{ inputs.ref }}
+        INPUT_KEEP_WORKSPACE: ${{ inputs.keep-workspace }}
+      run: |
+        set -euo pipefail
+        [ -n "${INPUT_URL:-}" ] || { echo "::error::url is required"; exit 1; }
+        args=("${INPUT_DIRECTORY:-.}" --url "$INPUT_URL")
+        if [ -n "${INPUT_NAME:-}" ]; then
+          args+=(--name "$INPUT_NAME")
+        elif [ -n "${GITHUB_REPOSITORY:-}" ]; then
+          args+=(--name "$GITHUB_REPOSITORY")
+        fi
+        if [ -n "${INPUT_RUNNER:-}" ]; then args+=(--runner "$INPUT_RUNNER"); fi
+        if [ -n "${INPUT_MODE:-}" ]; then args+=(--mode "$INPUT_MODE"); fi
+        if [ -n "${INPUT_FILES:-}" ]; then args+=(--files "$INPUT_FILES"); fi
+        if [ -n "${INPUT_FILTER:-}" ]; then args+=(--filter "$INPUT_FILTER"); fi
+        if [ -n "${INPUT_SHARDS:-}" ]; then args+=(--shards "$INPUT_SHARDS"); fi
+        if [ -n "${INPUT_ISOLATION:-}" ]; then args+=(--isolation "$INPUT_ISOLATION"); fi
+        if [ "${INPUT_NO_CACHE:-false}" = "true" ]; then args+=(--no-cache); fi
+        if [ -n "${INPUT_TIMEOUT_MS:-}" ]; then args+=(--timeout-ms "$INPUT_TIMEOUT_MS"); fi
+        if [ -n "${INPUT_GIT_URL:-}" ]; then args+=(--git-url "$INPUT_GIT_URL"); fi
+        if [ -n "${INPUT_REF:-}" ]; then args+=(--ref "$INPUT_REF"); fi
+        if [ "${INPUT_KEEP_WORKSPACE:-false}" = "true" ]; then args+=(--keep-workspace); fi
+        bun run "$GITHUB_ACTION_PATH/src/cli.ts" ci "${args[@]}"

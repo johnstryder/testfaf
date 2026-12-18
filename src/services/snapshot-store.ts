@@ -639,7 +639,10 @@ export const LocalSnapshotStoreLive = Layer.effect(
 
             const changedFiles = Array.from(changedSet).sort();
             const { hash: snapshotHash } = computeSnapshotHash(revDir);
-            const detected = yield* detector.detect(revDir, opts.runnerOverride);
+            const detected = yield* detector.detect(
+              revDir,
+              opts.runnerOverride ?? (base.detected.chosen ? base.detected.kind : undefined),
+            );
             const now = new Date().toISOString();
 
             db.query(

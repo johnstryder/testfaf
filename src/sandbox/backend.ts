@@ -63,13 +63,14 @@ const runSpawnWithTimeout = async (
     env: { ...process.env, ...env },
     stdout: "pipe",
     stderr: "pipe",
+    detached: true, // Its own process group, so a timeout also stops what it started.
   });
 
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     try {
-      proc.kill("SIGKILL");
+      process.kill(-proc.pid, "SIGKILL");
     } catch {
       // already exited
     }

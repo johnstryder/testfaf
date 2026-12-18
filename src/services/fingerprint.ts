@@ -139,6 +139,7 @@ export const linkedFingerprint = async (rootDir: string): Promise<string | null>
   };
   const findLinks = async (dir: string) => {
     for (const entry of await list(dir)) {
+      if (entry.name === ".testfaf") continue; // What testfaf built itself.
       const abs = Path.join(dir, entry.name);
       if (entry.isSymbolicLink()) {
         add(hasher, Path.relative(rootDir, abs));
