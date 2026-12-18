@@ -228,6 +228,7 @@ describe("runRemoteCi", () => {
             wallTimeMs: 40,
             summedShardMs: 40,
             shards: [],
+            suites: [],
           })}`,
           { status: 200 },
         );
@@ -305,6 +306,7 @@ describe("GitHub Actions outputs & CLI zero-dependency execution", () => {
             stderr: "Expected 1 to be 2\n100% broken",
           },
         ],
+        suites: [],
       },
       cleanedUp: true,
       skippedBinary: 0,

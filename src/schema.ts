@@ -165,6 +165,25 @@ export const Selection = Schema.Struct({
 });
 export type Selection = typeof Selection.Type;
 
+/** One suite's part of a run: its own selection, counts and shards. */
+export const SuiteRunResult = Schema.Struct({
+  runner: RunnerKind,
+  ok: Schema.Boolean,
+  /** Why the suite is not ok, when no failing test explains it. */
+  message: Schema.optionalKey(Schema.String),
+  passed: Schema.Number,
+  failed: Schema.Number,
+  skipped: Schema.Number,
+  totalTestsSelected: Schema.Number,
+  totalTestsInRepo: Schema.Number,
+  selection: Selection,
+  cachedShards: Schema.Number,
+  executedShards: Schema.Number,
+  summedShardMs: Schema.Number,
+  shards: Schema.Array(ShardResult),
+});
+export type SuiteRunResult = typeof SuiteRunResult.Type;
+
 export const RunTestResponse = Schema.Struct({
   runId: Schema.String,
   workspaceId: Schema.String,
@@ -180,13 +199,19 @@ export const RunTestResponse = Schema.Struct({
   skipped: Schema.Number,
   totalTestsSelected: Schema.Number,
   totalTestsInRepo: Schema.Number,
-  /** How the selected tests were chosen. */
+  /** How the primary suite chose its tests; `suites[]` has each suite's own. */
   selection: Selection,
   cachedShards: Schema.Number,
   executedShards: Schema.Number,
   wallTimeMs: Schema.Number,
   summedShardMs: Schema.Number,
+  /** Every suite's shards, in suite order. */
   shards: Schema.Array(ShardResult),
+  /**
+   * Each suite that ran, primary first. `mode: "all"` and `"affected"` run every detected suite
+   * whose test files no earlier suite owns, unless a runner was chosen; the fields above sum them.
+   */
+  suites: Schema.Array(SuiteRunResult),
 });
 export type RunTestResponse = typeof RunTestResponse.Type;
 

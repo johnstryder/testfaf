@@ -84,5 +84,6 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
 - **Upload once, reuse `workspaceId`:** never re-upload the whole repo between edits; always use `modify_test`.
 - **Iterate with `mode: "affected"`:** skips 95–99% of untouched tests via reverse import graph.
 - **Keep caching on:** omit `noCache` so unchanged shards return in ~1ms (`cached: true`); only set `noCache: true` when diagnosing flaky tests.
+- **Every suite runs:** `mode: "all"` and `"affected"` run every detected suite (e.g. vitest, Playwright and pytest in one repo), unless you pass `runner`. `ok` is true only if every suite passed; `suites[]` has each suite's own `ok`, `selection` and `shards`. A runner that is not installed fails its suite with exit code 127.
 - **Check how tests were chosen:** `selection.coverage` is `full` (every test ran), `graph` (only tests the import graph links to your change), `unchanged` (nothing changed since the last green run) or `files` (the files you named); `selection.reason` says why. A `graph` green covers only what imports reach: before finishing, run `mode: "all"`.
 - **Read structured failures:** inspect `shards[].ok`, `shards[].failed`, and `shards[].stderr` to fix failing assertions, then loop `modify_test` → `run_test`.

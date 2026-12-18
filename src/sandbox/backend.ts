@@ -60,13 +60,26 @@ const runSpawnWithTimeout = async (
   timeoutMs: number,
 ): Promise<SandboxExecResult> => {
   const startedAt = performance.now();
-  const proc = Bun.spawn([...cmd], {
-    cwd,
-    env: { ...process.env, ...env },
-    stdout: "pipe",
-    stderr: "pipe",
-    detached: true, // Its own process group, so a timeout also stops what it started.
-  });
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    proc = Bun.spawn([...cmd], {
+      cwd,
+      env: { ...process.env, ...env },
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: true, // Its own process group, so a timeout also stops what it started.
+    });
+  } catch (e) {
+    // A runner that is not installed fails its shard, as a shell would, instead of the request.
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    return {
+      exitCode: 127,
+      stdout: "",
+      stderr: `[testfaf] ${cmd[0]} not found: install it to run these tests`,
+      durationMs: Math.round(performance.now() - startedAt),
+      timedOut: false,
+    };
+  }
 
   let timedOut = false;
   const timer = setTimeout(() => {

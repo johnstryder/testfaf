@@ -14,6 +14,8 @@ import {
 } from "../errors.ts";
 import { SandboxBackend } from "../sandbox/backend.ts";
 import type {
+  DetectedRunner,
+  DetectedSuite,
   IsolationMode,
   ModifyTestRequest,
   ModifyTestResponse,
@@ -24,6 +26,7 @@ import type {
   SendCodeDiffRequest,
   SendCodeDiffResponse,
   ShardResult,
+  SuiteRunResult,
   UploadTestRequest,
   UploadTestResponse,
 } from "../schema.ts";
@@ -31,7 +34,7 @@ import { ResultCache } from "./cache.ts";
 import { matchedNoTests, RunnerDetector } from "./detector.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { DependencyGraph } from "./graph.ts";
-import { SnapshotStore } from "./snapshot-store.ts";
+import { type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 
 export interface TestOrchestratorService {
   readonly uploadTest: (
@@ -93,6 +96,29 @@ const partitionIntoShards = (
   return buckets.filter((b) => b.length > 0);
 };
 
+/**
+ * The suites a run covers, primary first. A whole-workspace run covers every detected suite, so
+ * an E2E or second-language suite is not skipped for not being the primary. A suite whose test
+ * files an earlier suite already owns (vitest and bun over the same files) is left out, since
+ * only one runner can run them. A chosen runner, or a list of files, runs that one suite.
+ */
+export const suitesToRun = (
+  detected: DetectedRunner,
+  mode: RunMode,
+  runnerGiven: boolean,
+): Array<DetectedSuite> => {
+  const picked: Array<DetectedSuite> = [detected];
+  if (mode === "files" || runnerGiven || detected.chosen) return picked;
+  const owned = new Set(detected.testFiles);
+  for (const suite of detected.suites) {
+    if (suite.kind === detected.kind || suite.testFiles.length === 0) continue;
+    if (suite.testFiles.some((f) => owned.has(f))) continue;
+    for (const f of suite.testFiles) owned.add(f);
+    picked.push(suite);
+  }
+  return picked;
+};
+
 export const TestOrchestratorLive = Layer.effect(
   TestOrchestrator,
   Effect.gen(function* () {
@@ -103,75 +129,18 @@ export const TestOrchestratorLive = Layer.effect(
     const cache = yield* ResultCache;
     const sandbox = yield* SandboxBackend;
 
-    const service: TestOrchestratorService = {
-      uploadTest: (req) =>
-        Effect.gen(function* () {
-          const startedAt = performance.now();
-          const created = yield* store.createWorkspace({
-            ...(req.name !== undefined ? { name: req.name } : {}),
-            ...(req.files !== undefined ? { files: req.files } : {}),
-            ...(req.sourceDir !== undefined ? { sourceDir: req.sourceDir } : {}),
-            ...(req.gitUrl !== undefined ? { gitUrl: req.gitUrl } : {}),
-            ...(req.ref !== undefined ? { ref: req.ref } : {}),
-            ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
-          });
-
-          return {
-            workspaceId: created.workspaceId,
-            revisionId: created.revision.revisionId,
-            name: created.name,
-            snapshotHash: created.revision.snapshotHash,
-            fileCount: created.fileCount,
-            detected: created.revision.detected,
-            durationMs: Math.round(performance.now() - startedAt),
-          };
-        }),
-
-      modifyTest: (req) =>
-        Effect.gen(function* () {
-          const startedAt = performance.now();
-          const modified = yield* store.modifyWorkspace({
-            workspaceId: req.workspaceId,
-            ...(req.baseRevisionId !== undefined
-              ? { baseRevisionId: req.baseRevisionId }
-              : {}),
-            ...(req.files !== undefined ? { files: req.files } : {}),
-            ...(req.deletePaths !== undefined
-              ? { deletePaths: req.deletePaths }
-              : {}),
-            ...(req.patch !== undefined ? { patch: req.patch } : {}),
-            ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
-          });
-
-          return {
-            workspaceId: req.workspaceId,
-            revisionId: modified.revision.revisionId,
-            parentRevisionId: modified.parentRevisionId,
-            snapshotHash: modified.revision.snapshotHash,
-            changedFiles: modified.changedFiles,
-            deletedFiles: modified.deletedFiles,
-            detected: modified.revision.detected,
-            durationMs: Math.round(performance.now() - startedAt),
-          };
-        }),
-
-      runTest: (req) =>
-        Effect.gen(function* () {
-          const startedAt = performance.now();
-          const runId = `run_${Crypto.randomBytes(6).toString("hex")}`;
-          const rev = yield* store.getRevision(req.workspaceId, req.revisionId);
-
-          const detected =
-            req.runner && req.runner !== rev.detected.kind
-              ? yield* detector.detect(rev.rootDir, req.runner)
-              : rev.detected;
-
-          const runner = detected.kind;
-          const isolation: IsolationMode =
-            req.isolation ?? cfg.defaultIsolation;
-          const mode: RunMode = req.mode ?? "all";
-          const timeoutMs = req.timeoutMs ?? cfg.defaultTimeoutMs;
-          const allTests = detected.testFiles;
+    /** Runs one suite of a revision: picks its tests, runs them in shards, records green. */
+    const runSuite = (
+      rev: RevisionRecord,
+      suite: DetectedSuite,
+      req: RunTestRequest,
+      mode: RunMode,
+      isolation: IsolationMode,
+      timeoutMs: number,
+    ): Effect.Effect<SuiteRunResult, SandboxError> =>
+      Effect.gen(function* () {
+          const runner = suite.kind;
+          const allTests = suite.testFiles;
 
           let selectedTests: Array<string>;
           let selection: Selection;
@@ -223,12 +192,7 @@ export const TestOrchestratorLive = Layer.effect(
             const stillGreen = provenBefore && provesGreen;
             if (stillGreen) yield* store.markGreen(rev, runner);
             return {
-              runId,
-              workspaceId: rev.workspaceId,
-              revisionId: rev.revisionId,
               runner,
-              isolation,
-              mode,
               ok: stillGreen,
               ...(stillGreen
                 ? {}
@@ -248,13 +212,12 @@ export const TestOrchestratorLive = Layer.effect(
               selection,
               cachedShards: 0,
               executedShards: 0,
-              wallTimeMs: Math.round(performance.now() - startedAt),
               summedShardMs: 0,
               shards: [],
             };
           }
 
-          const desiredShards = detected.supportsSharding
+          const desiredShards = suite.supportsSharding
             ? Math.max(
                 1,
                 Math.min(
@@ -378,12 +341,7 @@ export const TestOrchestratorLive = Layer.effect(
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
 
           return {
-            runId,
-            workspaceId: rev.workspaceId,
-            revisionId: rev.revisionId,
             runner,
-            isolation,
-            mode,
             ok,
             ...(noneRan
               ? {
@@ -403,9 +361,115 @@ export const TestOrchestratorLive = Layer.effect(
             selection,
             cachedShards,
             executedShards,
-            wallTimeMs: Math.round(performance.now() - startedAt),
             summedShardMs,
             shards: shardResults,
+          };
+      });
+
+    const service: TestOrchestratorService = {
+      uploadTest: (req) =>
+        Effect.gen(function* () {
+          const startedAt = performance.now();
+          const created = yield* store.createWorkspace({
+            ...(req.name !== undefined ? { name: req.name } : {}),
+            ...(req.files !== undefined ? { files: req.files } : {}),
+            ...(req.sourceDir !== undefined ? { sourceDir: req.sourceDir } : {}),
+            ...(req.gitUrl !== undefined ? { gitUrl: req.gitUrl } : {}),
+            ...(req.ref !== undefined ? { ref: req.ref } : {}),
+            ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
+          });
+
+          return {
+            workspaceId: created.workspaceId,
+            revisionId: created.revision.revisionId,
+            name: created.name,
+            snapshotHash: created.revision.snapshotHash,
+            fileCount: created.fileCount,
+            detected: created.revision.detected,
+            durationMs: Math.round(performance.now() - startedAt),
+          };
+        }),
+
+      modifyTest: (req) =>
+        Effect.gen(function* () {
+          const startedAt = performance.now();
+          const modified = yield* store.modifyWorkspace({
+            workspaceId: req.workspaceId,
+            ...(req.baseRevisionId !== undefined
+              ? { baseRevisionId: req.baseRevisionId }
+              : {}),
+            ...(req.files !== undefined ? { files: req.files } : {}),
+            ...(req.deletePaths !== undefined
+              ? { deletePaths: req.deletePaths }
+              : {}),
+            ...(req.patch !== undefined ? { patch: req.patch } : {}),
+            ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
+          });
+
+          return {
+            workspaceId: req.workspaceId,
+            revisionId: modified.revision.revisionId,
+            parentRevisionId: modified.parentRevisionId,
+            snapshotHash: modified.revision.snapshotHash,
+            changedFiles: modified.changedFiles,
+            deletedFiles: modified.deletedFiles,
+            detected: modified.revision.detected,
+            durationMs: Math.round(performance.now() - startedAt),
+          };
+        }),
+
+      runTest: (req) =>
+        Effect.gen(function* () {
+          const startedAt = performance.now();
+          const runId = `run_${Crypto.randomBytes(6).toString("hex")}`;
+          const rev = yield* store.getRevision(req.workspaceId, req.revisionId);
+
+          const detected =
+            req.runner && req.runner !== rev.detected.kind
+              ? yield* detector.detect(rev.rootDir, req.runner)
+              : rev.detected;
+
+          const isolation: IsolationMode =
+            req.isolation ?? cfg.defaultIsolation;
+          const mode: RunMode = req.mode ?? "all";
+          const timeoutMs = req.timeoutMs ?? cfg.defaultTimeoutMs;
+
+          const results: Array<SuiteRunResult> = [];
+          for (const suite of suitesToRun(detected, mode, req.runner !== undefined)) {
+            results.push(yield* runSuite(rev, suite, req, mode, isolation, timeoutMs));
+          }
+
+          const primary = results[0]!;
+          const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
+          const failing = results.filter((r) => !r.ok && r.message !== undefined);
+          const message =
+            results.length === 1
+              ? primary.message
+              : failing.length > 0
+                ? failing.map((r) => `${r.runner}: ${r.message}`).join(" ")
+                : undefined;
+
+          return {
+            runId,
+            workspaceId: rev.workspaceId,
+            revisionId: rev.revisionId,
+            runner: primary.runner,
+            isolation,
+            mode,
+            ok: results.every((r) => r.ok),
+            ...(message !== undefined ? { message } : {}),
+            passed: sum((r) => r.passed),
+            failed: sum((r) => r.failed),
+            skipped: sum((r) => r.skipped),
+            totalTestsSelected: sum((r) => r.totalTestsSelected),
+            totalTestsInRepo: sum((r) => r.totalTestsInRepo),
+            selection: primary.selection,
+            cachedShards: sum((r) => r.cachedShards),
+            executedShards: sum((r) => r.executedShards),
+            wallTimeMs: Math.round(performance.now() - startedAt),
+            summedShardMs: sum((r) => r.summedShardMs),
+            shards: results.flatMap((r) => r.shards),
+            suites: results,
           };
         }),
 
