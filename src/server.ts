@@ -105,6 +105,26 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
           );
         }),
       )
+      .handle("sendCodeDiff", ({ payload }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* TestOrchestrator;
+          return yield* orchestrator.sendCodeDiff(payload).pipe(
+            Effect.catchTags({
+              WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              InvalidInputError: () =>
+                Effect.fail(new HttpApiError.BadRequest()),
+              InvalidPathError: () =>
+                Effect.fail(new HttpApiError.BadRequest()),
+              PatchApplyError: () => Effect.fail(new HttpApiError.BadRequest()),
+              SnapshotStoreError: () =>
+                Effect.fail(new HttpApiError.InternalServerError()),
+              SandboxError: () =>
+                Effect.fail(new HttpApiError.InternalServerError()),
+            }),
+          );
+        }),
+      )
       .handle("listWorkspaces", () =>
         Effect.gen(function* () {
           const store = yield* SnapshotStore;

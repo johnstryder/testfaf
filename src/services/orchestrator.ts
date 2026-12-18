@@ -3,14 +3,14 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { TestfafConfig } from "../config.ts";
-import type {
+import {
   InvalidInputError,
-  InvalidPathError,
-  PatchApplyError,
-  RevisionNotFound,
-  SandboxError,
-  SnapshotStoreError,
-  WorkspaceNotFound,
+  type InvalidPathError,
+  type PatchApplyError,
+  type RevisionNotFound,
+  type SandboxError,
+  type SnapshotStoreError,
+  type WorkspaceNotFound,
 } from "../errors.ts";
 import { SandboxBackend } from "../sandbox/backend.ts";
 import type {
@@ -20,6 +20,8 @@ import type {
   RunMode,
   RunTestRequest,
   RunTestResponse,
+  SendCodeDiffRequest,
+  SendCodeDiffResponse,
   ShardResult,
   UploadTestRequest,
   UploadTestResponse,
@@ -56,6 +58,20 @@ export interface TestOrchestratorService {
     RunTestResponse,
     WorkspaceNotFound | RevisionNotFound | SandboxError
   >;
+
+  /** Apply a unified diff onto a new revision, then run the tests it can affect. */
+  readonly sendCodeDiff: (
+    req: SendCodeDiffRequest,
+  ) => Effect.Effect<
+    SendCodeDiffResponse,
+    | WorkspaceNotFound
+    | RevisionNotFound
+    | InvalidInputError
+    | InvalidPathError
+    | PatchApplyError
+    | SnapshotStoreError
+    | SandboxError
+  >;
 }
 
 export class TestOrchestrator extends Context.Service<
@@ -86,7 +102,7 @@ export const TestOrchestratorLive = Layer.effect(
     const cache = yield* ResultCache;
     const sandbox = yield* SandboxBackend;
 
-    return {
+    const service: TestOrchestratorService = {
       uploadTest: (req) =>
         Effect.gen(function* () {
           const startedAt = performance.now();
@@ -372,6 +388,47 @@ export const TestOrchestratorLive = Layer.effect(
             shards: shardResults,
           };
         }),
+
+      sendCodeDiff: (req) =>
+        Effect.gen(function* () {
+          if (req.diff.trim() === "") {
+            return yield* new InvalidInputError({
+              message: "send_code_diff requires a non-empty unified `diff`",
+            });
+          }
+
+          const applied = yield* service.modifyTest({
+            workspaceId: req.workspaceId,
+            patch: req.diff,
+            ...(req.baseRevisionId !== undefined ? { baseRevisionId: req.baseRevisionId } : {}),
+            ...(req.runner !== undefined ? { runner: req.runner } : {}),
+          });
+
+          // The new revision already carries the runner, so the run does not pass it again.
+          const run = yield* service.runTest({
+            workspaceId: req.workspaceId,
+            revisionId: applied.revisionId,
+            mode: req.mode ?? "affected",
+            ...(req.filter !== undefined ? { filter: req.filter } : {}),
+            ...(req.shards !== undefined ? { shards: req.shards } : {}),
+            ...(req.isolation !== undefined ? { isolation: req.isolation } : {}),
+            ...(req.noCache !== undefined ? { noCache: req.noCache } : {}),
+            ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+          });
+
+          return {
+            workspaceId: req.workspaceId,
+            revisionId: applied.revisionId,
+            parentRevisionId: applied.parentRevisionId,
+            changedFiles: applied.changedFiles,
+            deletedFiles: applied.deletedFiles,
+            ok: run.ok,
+            applyMs: applied.durationMs,
+            run,
+          };
+        }),
     };
+
+    return service;
   }),
 );
