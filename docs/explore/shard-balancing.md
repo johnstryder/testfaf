@@ -1,4 +1,4 @@
-# Shard balancing & what to put on a dashboard
+# Shard balancing
 
 Status: exploration only, no source changes. Written 2026-12-18 against `aa17010`; code citations re-pointed to `9936eaf` (after #13).
 
@@ -6,7 +6,8 @@ Status: exploration only, no source changes. Written 2026-12-18 against `aa17010
 
 - Today the shard count is "as many as allowed" and files are dealt round-robin. testfaf never measures startup separately from test work and keeps no run history, so it can't tell when a shard is too slow, too fast or not worth having.
 - Balancing only pays off when there are more files than shards. With 16 files and 16 shards (the benchmark), each shard gets one file, and only shard count and startup cost matter.
-- Build the data first, then the panels, then the algorithms. Recording a run history with per-shard phase timings unlocks every panel below and gives LPT its input.
+- Build the data first, then the algorithms. Emitting per-shard phase timings on every `run_test` makes imbalance visible to agents, and a small per-file duration store gives LPT its input.
+- Dashboards are out of scope for the open-source engine: it emits the data, and stores, aggregates and renders live elsewhere.
 - Keeping the cache key stable is the hidden constraint. The cache key is the exact file set of a shard, so any repartitioning (LPT, stealing, a new test file) turns into cache misses.
 
 ## 1. Current behavior
@@ -64,7 +65,7 @@ Order to adopt them: B and C (cheap, and they target the effects the benchmarks 
 
 ## 3. Splitting startup cost from test work
 
-Capture these as timestamps relative to run start, not just durations, so a Gantt chart can be drawn:
+Capture these as timestamps relative to run start, not just durations, so shard overlap and the tail can be reconstructed:
 
 | Phase | Process | Firecracker | Cloudflare |
 |---|---|---|---|
@@ -83,35 +84,28 @@ Getting `testWork` from the runner, cheapest first:
 
 Those per-file times are also LPT's input. **Fallback that works for every runner:** a one-off **calibration shard** per (runner, isolation) that runs an empty or no-op test. Its wall time *is* `s`, and then `work ≈ shard − s`.
 
-## 4. Dashboard panels
+## 4. What the engine emits
 
-There's no UI today, so everything below is new and depends on a `runs`/`shard_runs` history table.
+These are agent-facing fields on every `run_test` response. Storing them across runs and charting them is out of scope here.
 
-| Panel | Question it answers | Who | Build? |
-|---|---|---|---|
-| **Per-shard Gantt** (one row per shard, segments for isolation, boot, work and teardown, cached shards greyed) | "Why was *this* run slow, and which shard was the tail?" | Human | **Yes, first.** Highest diagnostic value. Needs phase timestamps. |
-| **Imbalance KPI**: show `max/mean` and **tail waste** `N·max − Σ` in ms, not max/median, which jumps around at small N | "Is partitioning my problem, or is it startup?" | Both. Agents should get it as fields on `run_test`, not by reading a chart | **Yes.** Nearly free once timings exist. Next to it, show "floor = longest file" so it's clear when imbalance can't be fixed. |
-| **Startup vs work stacked bar** per runner × isolation, rolled up over runs | "Is sharding worth it for this runner, and where should warm snapshots go?" | Human (maintainer) | **Yes.** Same data as the Gantt, aggregated. |
-| **Slowest files** (top N with trend, share of wall time) | "Which spec should I split or fix?" | Both | **Yes.** Cheap, actionable, and it explains the floor. |
-| **Suggested shard count** card (model C output, basis, confidence) | "How many shards next time?" | Mostly agents, via a `suggestedShards` field; humans for the card | **Later.** Only after `s` is measured. A confident wrong number does harm. |
-| **Speedup vs shards curve** | "Where is the knee for this repo, runner and backend?" | Human, occasionally | **Bench report, not the live dashboard.** It needs sweeps, and BENCHMARKS.md already has them by hand. |
-| Oversubscription (Σ shard CPU time / (wall × cores), or peak child processes) | "Is nested fan-out happening again (the 800-worker vitest case)?" | Human | Later. It needs cgroup or rusage capture, so fixing the flags comes first. |
-| Cache hit rate & partition churn | "Did rebalancing cost me cache hits?" | Human | Yes, once A ships. Without it, nobody would notice LPT's hidden cost. |
+- Per shard: phase timestamps relative to run start (`dispatchedAt`, `readyAt`, `workStartAt`, `endAt`), plus `cachedFromMs` (the original duration on a cache hit, instead of `0`).
+- Per run: `imbalance: { maxOverMean, tailWasteMs, floorMs }`. Use max/mean, because max/median jumps around at small N. `tailWasteMs` is `N·max − Σ shard ms` and `floorMs` is the longest single file, so an agent can tell imbalance that partitioning could fix from imbalance it can't.
+- Advisory `suggestedShards` with its basis (`s`, W, C), once `s` is measured.
 
 ## 5. Recommended first slice
 
-1. **Data.** Add `runs` and `shard_runs` tables. Put phase timestamps on `ShardResult` (`dispatchedAt`, `readyAt`, `workStartAt`, `endAt`), keep the original duration on cache hits (`cachedFromMs`), and add `imbalance: {maxOverMean, tailWasteMs, floorMs}` to `RunTestResponse`.
+1. **Data.** Emit the section 4 fields from `run_test` (phase timestamps, `cachedFromMs`, `imbalance`).
 2. **Fixture.** Give the bench log-normal per-file durations and files ≫ shards, so balancing becomes measurable.
-3. **Panels.** Gantt + imbalance KPI + slowest files, served from the existing HTTP server.
-4. **Cheap wins.** Cap Playwright `--workers=1`, go `-p 1` and nextest `--test-threads` per shard. Add a static minimum-work rule for JVM runners and Playwright (option B with a calibration shard).
-5. **Then** LPT from per-file reporter timings for bun, vitest and go first, with duration bucketing to keep cache keys stable.
+3. **Cheap wins.** Cap Playwright `--workers=1`, go `-p 1` and nextest `--test-threads` per shard. Add a static minimum-work rule for JVM runners and Playwright (option B with a calibration shard).
+4. **Then** LPT from per-file reporter timings for bun, vitest and go first, with duration bucketing to keep cache keys stable. The engine keeps only a small per-file duration estimate (an EMA keyed by workspace `name` + runner + file) as LPT input, not a run history.
+5. **Then** a model-based `suggestedShards`, advisory only.
 
-## Open questions
+## Decisions (2026-12-18)
 
-1. Where should history be keyed? Workspaces are per upload, so we need a stable repo identity (name? gitUrl? root-file hash?) for durations to carry across uploads.
-2. Cache hits vs balance: is it acceptable to lose some warm-cache hits to rebalancing, or should partitions stay frozen until imbalance passes a threshold?
-3. Is per-file result caching on the table? It's what makes option D and churn-free LPT practical.
-4. Should `suggestedShards` become the default when `req.shards` is omitted, or stay advisory for agents?
-5. For `cloudflare` and Firecracker-in-CF, where should the effective core count C come from: configuration, or a probe?
-6. Where should the dashboard live: a route on `bun run serve`, a static page over the history DB, or both?
-7. Polyglot repos: `suites[]` is detected but only the primary runner runs. Should balancing (and the dashboard) treat suites as separate lanes?
+1. **History key:** workspace `name` + runner. Two repos uploaded under the same name will share timings; accepted for now.
+2. **Cache vs balance:** keep partitions frozen and repack only when tail waste passes a threshold (starting point: 20% of wall time). This keeps most warm-cache hits.
+3. **Per-file result caching:** later, not in the first slice. Revisit once the emitted data shows what cache churn costs. Until then, work-stealing (option D) stays parked.
+4. **`suggestedShards`:** advisory first. It becomes the default when `shards` is omitted only after its predictions match measured wall times.
+5. **Effective core count C:** a per-backend config value, with a one-time `nproc` probe inside the sandbox when it isn't set.
+6. **Dashboards:** not part of the open-source engine. The engine emits the data (section 4); storage and panels live elsewhere.
+7. **Polyglot suites as separate lanes:** deferred until multi-suite runs exist.
