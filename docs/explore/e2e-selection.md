@@ -81,11 +81,20 @@ Each option adds to the one before it rather than replacing it: D still needs B'
 3. Then **B (config map)**, with the "unmapped file means run all" rule, plus the Uncovered changes and Unmapped specs panels.
 4. Only once escape data shows A/B is too slow or too loose: **C for Next.js file routes** (cheapest framework), then D.
 
-## Open questions
+## Decisions (2026-12-18)
 
-1. When `selection.coverage` is `boundary-blind`, should the default be "run E2E in full" (safe, slow) or "report it and let the agent decide" (fast, relies on the agent reading the field)?
-2. Should `affected` in a polyglot repo run **all** suites instead of only the primary? Today the Playwright gap is partly hidden because Playwright usually isn't primary.
-3. Who writes the config map (B): humans, or agents proposing rules from escaped regressions? The second could be a good use of the run history.
-4. Is there a dashboard today, or do these panels mean a new UI? If not, the response fields + an MCP `selection_report` tool may cover the agent audience without one.
-5. Is fixing the broader Go gap (no Go import parsing) in scope, or a separate track?
-6. Escape detection across revisions (affected on R1, all on R2): is the "subset diff" rule acceptable, or only same-revision?
+| # | Decision | Status |
+|---|---|---|
+| 1 | **`boundary-blind` default: run the boundary suite in full.** | Already true since #13: Playwright, pytest and Go are not graph runners, so `affected` runs them in full. `boundary-blind` can't occur, so there is no opt-out flag to add. |
+| 2 | **`affected` runs every detected suite**, not just the primary, with each suite reported in a nested `suites[]`. | #15. It also applies to `mode: "all"`, so the final gate never covers less than `affected`. A suite whose files an earlier suite owns is left out. |
+| 3 | **Config map (B): agents propose, humans approve.** testfaf suggests rules from escaped regressions and uncovered files; a person commits them. | Not started. Waits on escape data. |
+| 4 | **Surface: response fields + an MCP `selection_report` tool first.** A web UI comes later, built on the same data. | `selection: {coverage, reason}` on every run: #14 (merged). `selection_report` tool: not started; it reads the `runs` table from #20. |
+| 5 | **Go import parsing is a separate track**, out of scope for this E2E work. | Out of scope. |
+| 6 | **Escapes count on the same revision only**: an `affected` run and an `all` run on the same `revisionId`. | #20: `runs` table + `suites[].escape`. |
+
+`selection.coverage` shipped as `full` / `graph` / `unchanged` / `files`. `mapped` arrives with option B. `uncoveredChangedFiles` was dropped: since #13 a changed file that reaches no test forces a full run, so the list would always be empty.
+
+## Still open
+
+- Should an escape un-mark the revision as green, so the next `affected` run re-selects the escaped files?
+- The shard cache keys on workspace contents only, so after an app outside the workspace changes, a cached pass can hide an E2E failure. Should boundary suites skip the cache, or key it on something external?
