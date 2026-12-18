@@ -36,7 +36,8 @@ const sorted = (dir: string): Array<Fs.Dirent> =>
 
 /**
  * Hash of everything a test can see in a revision: every file in every folder, whether it
- * can be executed, and where each link points.
+ * can be executed, and where each link within the project points. What lies behind a link
+ * that leads out of the project is covered by `linkedFingerprint`.
  */
 export const computeSnapshotHash = (
   rootDir: string,
@@ -54,7 +55,8 @@ export const computeSnapshotHash = (
       } else if (entry.isSymbolicLink()) {
         add(hasher, "link");
         add(hasher, rel);
-        add(hasher, Fs.readlinkSync(abs));
+        const target = Fs.readlinkSync(abs);
+        add(hasher, Path.isAbsolute(target) ? "outside" : target);
       } else if (entry.isFile()) {
         fileCount++;
         add(hasher, Fs.statSync(abs).mode & 0o111 ? "program" : "file");
@@ -75,6 +77,12 @@ export const computeSnapshotHash = (
  * result may answer for this run.
  */
 export const linkedFingerprint = async (rootDir: string): Promise<string | null> => {
+  let root: string;
+  try {
+    root = await FsP.realpath(rootDir);
+  } catch {
+    return null;
+  }
   const hasher = Crypto.createHash("sha256");
   const seen = new Set<string>();
   let links = 0;
@@ -85,7 +93,6 @@ export const linkedFingerprint = async (rootDir: string): Promise<string | null>
 
   /** `top` when the link is in the revision itself, so its target is a linked folder. */
   const follow = async (link: string, top: boolean) => {
-    links++;
     let real: string;
     let stat: Fs.Stats;
     try {
@@ -94,9 +101,14 @@ export const linkedFingerprint = async (rootDir: string): Promise<string | null>
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP") throw e;
+      links++;
       add(hasher, `broken|${link}`);
       return;
     }
+    // Links within the project lead to files the snapshot hash already covers.
+    if (real === root || real.startsWith(root + Path.sep)) return;
+    links++;
+    add(hasher, real);
     if (stat.isDirectory()) await walk(real, top);
     else if (!seen.has(real)) {
       seen.add(real);
@@ -127,9 +139,12 @@ export const linkedFingerprint = async (rootDir: string): Promise<string | null>
   };
   const findLinks = async (dir: string) => {
     for (const entry of await list(dir)) {
+      if (entry.name === ".testfaf") continue; // What testfaf built itself.
       const abs = Path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) await follow(abs, true);
-      else if (entry.isDirectory()) await findLinks(abs);
+      if (entry.isSymbolicLink()) {
+        add(hasher, Path.relative(rootDir, abs));
+        await follow(abs, true);
+      } else if (entry.isDirectory()) await findLinks(abs);
     }
   };
   try {

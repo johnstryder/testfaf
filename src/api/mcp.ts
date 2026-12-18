@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import {
   ModifyTestRequest,
   RunTestRequest,
+  SendCodeDiffRequest,
   UploadTestRequest,
 } from "../schema.ts";
 import { TestOrchestrator } from "../services/orchestrator.ts";
@@ -106,6 +107,38 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "send_code_diff",
+    description:
+      "Apply a unified git diff (app code and/or tests) onto a new workspace revision, then run the tests it can affect, in one call. Returns the new revisionId and the run result.",
+    inputSchema: {
+      type: "object",
+      required: ["workspaceId", "diff"],
+      properties: {
+        workspaceId: { type: "string" },
+        diff: { type: "string", description: "Unified git diff, as from `git diff`" },
+        baseRevisionId: {
+          type: "string",
+          description: "Revision to apply the diff onto (defaults to the latest)",
+        },
+        mode: {
+          type: "string",
+          enum: ["affected", "all"],
+          description:
+            "`affected` (default): every test the change can break; `all`: the full suite",
+        },
+        filter: { type: "string" },
+        shards: { type: "number" },
+        runner: { type: "string" },
+        isolation: {
+          type: "string",
+          enum: ["process", "namespace", "firecracker", "cloudflare"],
+        },
+        noCache: { type: "boolean" },
+        timeoutMs: { type: "number" },
+      },
+    },
+  },
 ] as const;
 
 const jsonRpcOk = (id: string | number | null | undefined, result: unknown) =>
@@ -129,6 +162,7 @@ const jsonRpcErr = (
 const decodeUpload = Schema.decodeUnknownEffect(UploadTestRequest);
 const decodeModify = Schema.decodeUnknownEffect(ModifyTestRequest);
 const decodeRun = Schema.decodeUnknownEffect(RunTestRequest);
+const decodeSendDiff = Schema.decodeUnknownEffect(SendCodeDiffRequest);
 
 export const McpRoutesLive = HttpRouter.use((router) =>
   Effect.gen(function* () {
@@ -151,6 +185,11 @@ export const McpRoutesLive = HttpRouter.use((router) =>
       if (toolName === "run_test") {
         return decodeRun(args).pipe(
           Effect.flatMap((p) => orchestrator.runTest(p)),
+        );
+      }
+      if (toolName === "send_code_diff") {
+        return decodeSendDiff(args).pipe(
+          Effect.flatMap((p) => orchestrator.sendCodeDiff(p)),
         );
       }
       return null;
