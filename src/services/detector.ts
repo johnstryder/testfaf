@@ -3,6 +3,7 @@ import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { cppCommand } from "./cpp.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
 export interface ShardCommand {
@@ -16,6 +17,11 @@ export interface ParsedTestCounts {
   readonly skipped: number;
 }
 
+/** The tool stopped because the name filter matched nothing in these files. Not a failing test. */
+export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
+  (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(output)) ||
+  (runner === "pytest" && exitCode === 5);
+
 export interface RunnerDetectorService {
   readonly detect: (
     rootDir: string,
@@ -28,6 +34,10 @@ export interface RunnerDetectorService {
     readonly filter?: string;
     readonly shardIndex: number;
     readonly shardCount: number;
+    /** False when `files` is only a part the caller picked. Default: true. */
+    readonly allFiles?: boolean;
+    /** How many tests may run at once inside one shard. Default: 1. */
+    readonly jobs?: number;
   }) => ShardCommand;
   readonly parseOutput: (
     runner: RunnerKind,
@@ -121,6 +131,40 @@ const isPlaywrightTestFile = (rel: string): boolean =>
     rel,
   ) || /\.e2e\.(?:spec|test)\.(?:ts|js)$/.test(rel);
 
+/**
+ * Folders of this project that its virtual environment loads by absolute path ("editable"
+ * installs), relative to `rootDir`. Those paths name the folder the project was uploaded
+ * from, so without this, tests would import that copy and not the revision's.
+ */
+const editablePaths = (rootDir: string): Array<string> => {
+  const found = new Set<string>();
+  for (const name of [".venv", "venv"]) {
+    const venv = Path.join(rootDir, name);
+    if (!Fs.existsSync(venv)) continue;
+    const real = Fs.realpathSync(venv);
+    const original = Path.dirname(real);
+    const add = (path: string) => {
+      const rel = Path.relative(original, path);
+      if (!rel.startsWith("..") && Fs.existsSync(Path.join(rootDir, rel))) found.add(rel || ".");
+    };
+    for (const pth of new Bun.Glob("lib/python*/site-packages/*.pth").scanSync({ cwd: real, dot: true })) {
+      for (const line of Fs.readFileSync(Path.join(real, pth), "utf-8").split(/\r?\n/)) {
+        if (Path.isAbsolute(line)) add(line.trim());
+        // setuptools 64+ loads editables through a finder whose MAPPING names each package's folder.
+        const finder = /^import (__editable___\w+_finder)\b/.exec(line)?.[1];
+        const file = finder && Path.join(real, Path.dirname(pth), `${finder}.py`);
+        if (!file || !Fs.existsSync(file)) continue;
+        const mapping = /^MAPPING\b[^=]*=\s*\{([^}]*)\}/m.exec(Fs.readFileSync(file, "utf-8"))?.[1] ?? "";
+        for (const [, , name, , folder] of mapping.matchAll(/(['"])(.*?)\1\s*:\s*(['"])(.*?)\3/g)) {
+          // Only a folder named after its package can be found from its parent on PYTHONPATH.
+          if (name && folder && Path.basename(folder) === name.split(".").pop()) add(Path.dirname(folder));
+        }
+      }
+    }
+  }
+  return [...found];
+};
+
 const isPythonTestFile = (rel: string): boolean =>
   /(?:^|\/)(?:test_.*\.py|.*_test\.py)$/.test(rel);
 
@@ -201,7 +245,11 @@ const localBin = (rootDir: string, bin: string): string => {
 };
 
 const supportsShardingFor = (kind: RunnerKind): boolean =>
-  kind !== "cargo-test" && kind !== "zig-test";
+  kind !== "cargo-test" &&
+  kind !== "zig-test" &&
+  // One build, and ctest runs the tests side by side itself.
+  kind !== "ctest" &&
+  kind !== "gtest";
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -228,9 +276,9 @@ const previewCommand = (kind: RunnerKind): string => {
     case "maven":
       return "./mvnw test -Dtest=<shard-classes>";
     case "ctest":
-      return "ctest --output-on-failure -R <shard-regex>";
+      return "cmake --build && ctest --output-on-failure";
     case "gtest":
-      return "<gtest-bin> --gtest_filter=<shard-filter>";
+      return "cmake --build && <gtest-bin>";
     case "zig-test":
       return "zig build test";
     case "dotnet-test":
@@ -599,6 +647,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
   filter,
   shardIndex,
   shardCount,
+  allFiles = true,
+  jobs = 1,
 }) => {
   const env: Record<string, string> = {
     CI: "1",
@@ -628,13 +678,17 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd, env };
     }
     case "node-test": {
-      const cmd = ["node", "--test", ...files];
-      if (filter) cmd.push(`--test-name-pattern=${filter}`);
-      return { cmd, env };
+      // Before the files: node hands anything after them to the tests instead.
+      const pattern = filter ? [`--test-name-pattern=${filter}`] : [];
+      return { cmd: ["node", "--test", ...pattern, ...files], env };
     }
     case "pytest": {
       const cmd = ["pytest", "-q", ...files];
       if (filter) cmd.push("-k", filter);
+      const own = editablePaths(rootDir);
+      if (own.length > 0) {
+        env.PYTHONPATH = [...own, ...(process.env.PYTHONPATH ? [process.env.PYTHONPATH] : [])].join(":");
+      }
       return { cmd, env };
     }
     case "cargo-nextest": {
@@ -686,32 +740,14 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       }
       return { cmd, env };
     }
-    case "ctest": {
-      const buildDir = Fs.existsSync(Path.join(rootDir, "build"))
-        ? "build"
-        : ".";
-      const cmd = ["ctest", "--test-dir", buildDir, "--output-on-failure"];
-      if (filter) {
-        cmd.push("-R", filter);
-      } else if (files.length > 0) {
-        const regex = files.map(cppStemName).join("|");
-        cmd.push("-R", regex);
-      }
-      return { cmd, env };
-    }
+    case "ctest":
     case "gtest": {
-      const candidateBin = ["build/tests", "build/unit_tests", "tests"].find(
-        (b) => Fs.existsSync(Path.join(rootDir, b)),
-      );
-      const bin = candidateBin ? `./${candidateBin}` : "./build/tests";
-      const cmd = [bin];
-      if (filter) {
-        cmd.push(`--gtest_filter=${filter}`);
-      } else if (files.length > 0) {
-        const pat = files.map((f) => `*${cppStemName(f)}*`).join(":");
-        cmd.push(`--gtest_filter=${pat}`);
-      }
-      return { cmd, env };
+      const stems = files.map(cppStemName);
+      const picked = runner === "ctest" ? stems.join("|") : stems.map((s) => `*${s}*`).join(":");
+      return {
+        cmd: cppCommand({ runner, filter: filter ?? (allFiles ? undefined : picked), jobs }),
+        env,
+      };
     }
     case "zig-test": {
       const cmd = Fs.existsSync(Path.join(rootDir, "build.zig"))
@@ -752,7 +788,22 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   stderr,
   exitCode,
 ) => {
-  const combined = `${stdout}\n${stderr}`;
+  const combined = Bun.stripANSI(`${stdout}\n${stderr}`);
+
+  if (runner === "node-test") {
+    // Summary lines: "ℹ pass 3" on a terminal, "# pass 3" in older versions.
+    const count = (word: string) => [...combined.matchAll(new RegExp(`^(?:ℹ|#) ${word} (\\d+)$`, "gm"))].at(-1)?.[1];
+    if (count("pass") !== undefined) {
+      const failed = Number(count("fail") ?? 0) + Number(count("cancelled") ?? 0);
+      // Node counts a file in which no test ran as one passed test, named after the file.
+      const emptyFiles = combined.match(/^(?:✔|ok \d+ -) \S+\.[cm]?[jt]sx?(?: \(.*)?$/gm)?.length ?? 0;
+      return {
+        passed: Math.max(0, Number(count("pass")) - emptyFiles),
+        failed: failed || (exitCode === 0 ? 0 : 1),
+        skipped: Number(count("skipped") ?? 0) + Number(count("todo") ?? 0),
+      };
+    }
+  }
 
   if (runner === "bun") {
     const passMatch = combined.match(/(\d+)\s+pass\b/);
@@ -766,7 +817,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "vitest" || runner === "jest") {
-    const testsLine = combined.match(/Tests?\s+([^\n]+)/i)?.[1] ?? combined;
+    // The last such line is the summary; tests can print lines that look alike.
+    const testsLine = [...combined.matchAll(/^\s*Tests:?\s+(\d+ [^\n]+)$/gm)].at(-1)?.[1] ?? combined;
     const passed = Number(testsLine.match(/(\d+)\s+passed/i)?.[1] ?? 0);
     const failed = Number(testsLine.match(/(\d+)\s+failed/i)?.[1] ?? 0);
     const skipped = Number(
@@ -776,10 +828,20 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "pytest") {
-    const passed = Number(combined.match(/(\d+)\s+passed/i)?.[1] ?? 0);
+    // An expected failure (xfail) ran and did what it should.
+    const passed = [...combined.matchAll(/(\d+)\s+(?:passed|xfailed|xpassed)/gi)].reduce((n, m) => n + Number(m[1]), 0);
     const failed = Number(combined.match(/(\d+)\s+(?:failed|error)/i)?.[1] ?? 0);
     const skipped = Number(combined.match(/(\d+)\s+skipped/i)?.[1] ?? 0);
     return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+  }
+
+  if (runner === "cargo-test") {
+    // One "test result:" line per test program, often starting with one that has no tests.
+    const lines = [...combined.matchAll(/test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored/g)];
+    if (lines.length > 0) {
+      const sum = (i: number) => lines.reduce((n, m) => n + Number(m[i]), 0);
+      return { passed: sum(1), failed: sum(2) || (exitCode === 0 ? 0 : 1), skipped: sum(3) };
+    }
   }
 
   if (runner === "go-test") {
@@ -813,6 +875,9 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
 
   if (runner === "ctest") {
     // e.g. "100% tests passed, 0 tests failed out of 12"
+    // Newer versions drop the middle when nothing failed: "100% tests passed out of 12"
+    const clean = combined.match(/100% tests passed out of (\d+)/i);
+    if (clean) return { passed: Number(clean[1]), failed: 0, skipped: 0 };
     const m = combined.match(/(\d+)\s+tests?\s+failed\s+out\s+of\s+(\d+)/i);
     if (m) {
       const failed = Number(m[1]);
@@ -822,16 +887,36 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "gtest") {
-    // e.g. "[  PASSED  ] 8 tests." / "[  FAILED  ] 1 test"
-    const passed = Number(combined.match(/\[\s*PASSED\s*\]\s*(\d+)\s+tests?/i)?.[1] ?? 0);
-    const failed = Number(combined.match(/\[\s*FAILED\s*\]\s*(\d+)\s+tests?/i)?.[1] ?? 0);
-    const skipped = Number(combined.match(/\[\s*SKIPPED\s*\]\s*(\d+)\s+tests?/i)?.[1] ?? 0);
+    // e.g. "[  PASSED  ] 8 tests." / "[  FAILED  ] 1 test", once for every test program.
+    const sum = (word: string) =>
+      [...combined.matchAll(new RegExp(`\\[\\s*${word}\\s*\\]\\s*(\\d+)\\s+tests?`, "gi"))].reduce(
+        (total, m) => total + Number(m[1]),
+        0,
+      );
+    const passed = sum("PASSED");
+    const failed = sum("FAILED");
+    const skipped = sum("SKIPPED");
+    if (passed || failed || skipped) {
+      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+    }
+  }
+
+  if (runner === "playwright") {
+    // Summary lines such as "  3 passed (1.2s)", "  1 flaky", "  2 skipped". A flaky test passed on a retry.
+    const count = (word: string) => Number(combined.match(new RegExp(`^\\s*(\\d+) ${word}\\b`, "m"))?.[1] ?? 0);
+    const passed = count("passed") + count("flaky");
+    const failed = count("failed");
+    const skipped = count("skipped") + count("did not run");
     if (passed || failed || skipped) {
       return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
     }
   }
 
   if (runner === "dotnet-test") {
+    // A filter that matches nothing, or an assembly without tests, ends with exit code 0.
+    if (/No test matches the given testcase filter|No test is available in/i.test(combined)) {
+      return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
+    }
     const passed = Number(combined.match(/Passed:\s*(\d+)/i)?.[1] ?? 0);
     const failed = Number(combined.match(/Failed:\s*(\d+)/i)?.[1] ?? 0);
     const skipped = Number(combined.match(/Skipped:\s*(\d+)/i)?.[1] ?? 0);
@@ -851,6 +936,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "phpunit") {
+    if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
     const ok = combined.match(/OK\s*\((\d+)\s+tests?/i);
     if (ok) return { passed: Number(ok[1]), failed: 0, skipped: 0 };
     const fail = combined.match(/Tests:\s*(\d+).*?Failures:\s*(\d+)/i);
@@ -861,19 +947,23 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     }
   }
 
-  const passed = Number(
-    combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1] ?? (exitCode === 0 ? 1 : 0),
-  );
-  const failed = Number(
-    combined.match(/(\d+)\s+failed\b/i)?.[1] ?? (exitCode === 0 ? 0 : 1),
-  );
+  const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
+  const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];
   const skipped = Number(combined.match(/(\d+)\s+skipped\b/i)?.[1] ?? 0);
+  // With no counts at all, exit code 0 stands for one passed test (gradle without test
+  // logging, zig build test). Once any count is printed, a missing "passed" means none passed.
+  const counted = passedMatch !== undefined || failedMatch !== undefined || skipped > 0;
+  const passed = Number(passedMatch ?? (exitCode === 0 && !counted ? 1 : 0));
+  const failed = Number(failedMatch ?? (exitCode === 0 ? 0 : 1));
   return { passed, failed, skipped };
 };
 
 export const RunnerDetectorLive = Layer.succeed(RunnerDetector, {
   detect: (rootDir, override) =>
-    Effect.sync(() => detectRunnerSync(rootDir, override)),
+    Effect.sync(() => ({
+      ...detectRunnerSync(rootDir, override),
+      ...(override ? { chosen: true } : {}),
+    })),
   buildShardCommand: buildShardCommandImpl,
   parseOutput: parseOutputImpl,
 });

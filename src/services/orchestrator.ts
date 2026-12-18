@@ -3,14 +3,14 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { TestfafConfig } from "../config.ts";
-import type {
+import {
   InvalidInputError,
-  InvalidPathError,
-  PatchApplyError,
-  RevisionNotFound,
-  SandboxError,
-  SnapshotStoreError,
-  WorkspaceNotFound,
+  type InvalidPathError,
+  type PatchApplyError,
+  type RevisionNotFound,
+  type SandboxError,
+  type SnapshotStoreError,
+  type WorkspaceNotFound,
 } from "../errors.ts";
 import { SandboxBackend } from "../sandbox/backend.ts";
 import type {
@@ -20,12 +20,15 @@ import type {
   RunMode,
   RunTestRequest,
   RunTestResponse,
+  SendCodeDiffRequest,
+  SendCodeDiffResponse,
   ShardResult,
   UploadTestRequest,
   UploadTestResponse,
 } from "../schema.ts";
 import { ResultCache } from "./cache.ts";
-import { RunnerDetector } from "./detector.ts";
+import { matchedNoTests, RunnerDetector } from "./detector.ts";
+import { linkedFingerprint } from "./fingerprint.ts";
 import { DependencyGraph } from "./graph.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 
@@ -54,6 +57,20 @@ export interface TestOrchestratorService {
   ) => Effect.Effect<
     RunTestResponse,
     WorkspaceNotFound | RevisionNotFound | SandboxError
+  >;
+
+  /** Apply a unified diff onto a new revision, then run the tests it can affect. */
+  readonly sendCodeDiff: (
+    req: SendCodeDiffRequest,
+  ) => Effect.Effect<
+    SendCodeDiffResponse,
+    | WorkspaceNotFound
+    | RevisionNotFound
+    | InvalidInputError
+    | InvalidPathError
+    | PatchApplyError
+    | SnapshotStoreError
+    | SandboxError
   >;
 }
 
@@ -85,7 +102,7 @@ export const TestOrchestratorLive = Layer.effect(
     const cache = yield* ResultCache;
     const sandbox = yield* SandboxBackend;
 
-    return {
+    const service: TestOrchestratorService = {
       uploadTest: (req) =>
         Effect.gen(function* () {
           const startedAt = performance.now();
@@ -156,10 +173,13 @@ export const TestOrchestratorLive = Layer.effect(
           const allTests = detected.testFiles;
 
           let selectedTests: Array<string>;
+          /** Every test passed before, and this run covers all that could have changed since. */
+          let provenBefore = false;
           if (mode === "files") {
             selectedTests = req.files ? [...req.files] : [];
           } else if (mode === "affected") {
             const changedFiles = yield* store.changesSinceGreen(rev, runner);
+            provenBefore = changedFiles !== null && allTests.length > 0;
             selectedTests = changedFiles
               ? (yield* graph.selectAffectedTests({
                   rootDir: rev.rootDir,
@@ -175,9 +195,16 @@ export const TestOrchestratorLive = Layer.effect(
           // Only an unfiltered run of every test proves a revision green, for this runner.
           const provesGreen = mode !== "files" && req.filter === undefined;
 
-          if (selectedTests.length === 0) {
+          // A C++ project is built before its tests run, and code that does not build is never
+          // green, so it is not passed over when none of its files look like tests.
+          const buildsAll =
+            (runner === "ctest" || runner === "gtest") && mode !== "files" && allTests.length === 0;
+
+          if (selectedTests.length === 0 && !buildsAll) {
             // Nothing needed to run, so what was proven before still holds.
-            if (mode === "affected" && provesGreen && allTests.length > 0) yield* store.markGreen(rev, runner);
+            // A filtered run, or one with another runner, would not have proven it, so it proves nothing now.
+            const stillGreen = provenBefore && provesGreen;
+            if (stillGreen) yield* store.markGreen(rev, runner);
             return {
               runId,
               workspaceId: rev.workspaceId,
@@ -185,7 +212,17 @@ export const TestOrchestratorLive = Layer.effect(
               runner,
               isolation,
               mode,
-              ok: true,
+              ok: stillGreen,
+              ...(stillGreen
+                ? {}
+                : {
+                    message:
+                      mode === "files"
+                        ? "No tests ran: the list of files is empty."
+                        : provenBefore
+                          ? "No tests ran: nothing changed since the last green run, which only an unfiltered run of the workspace's own runner can rely on."
+                          : `No tests ran: found no test files for ${runner}.`,
+                  }),
               passed: 0,
               failed: 0,
               skipped: 0,
@@ -210,10 +247,21 @@ export const TestOrchestratorLive = Layer.effect(
               )
             : 1;
 
+          // nextest splits the tests itself, so every shard gets the same files.
+          const splitsItself = runner === "cargo-nextest";
           const buckets =
-            runner === "cargo-nextest"
+            splitsItself
               ? Array.from({ length: desiredShards }, () => selectedTests)
-              : partitionIntoShards(selectedTests, desiredShards);
+              : buildsAll
+                ? [[]]
+                : partitionIntoShards(selectedTests, desiredShards);
+          const allFiles = mode !== "files";
+
+          // `null` when a linked folder could not be fully read: run, and remember nothing.
+          const linked = yield* Effect.tryPromise(() => linkedFingerprint(rev.rootDir)).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          const useCache = !req.noCache && linked !== null;
 
           const shardResults = yield* Effect.forEach(
             buckets,
@@ -221,13 +269,16 @@ export const TestOrchestratorLive = Layer.effect(
               Effect.gen(function* () {
                 const cacheKey = cache.computeKey({
                   snapshotHash: rev.snapshotHash,
+                  linked: linked ?? "",
                   runner,
                   files: shardFiles,
                   ...(req.filter !== undefined ? { filter: req.filter } : {}),
                   isolation,
+                  allFiles,
+                  ...(splitsItself ? { partition: `${shardIndex + 1}/${buckets.length}` } : {}),
                 });
 
-                if (!req.noCache) {
+                if (useCache) {
                   const hit = yield* cache.get(cacheKey);
                   if (hit) {
                     return {
@@ -247,6 +298,8 @@ export const TestOrchestratorLive = Layer.effect(
                   ...(req.filter !== undefined ? { filter: req.filter } : {}),
                   shardIndex,
                   shardCount: buckets.length,
+                  allFiles,
+                  jobs: Math.min(req.shards ?? cfg.maxConcurrency, cfg.maxConcurrency),
                 });
 
                 const exec = yield* sandbox.execute({
@@ -258,18 +311,16 @@ export const TestOrchestratorLive = Layer.effect(
                   shardFiles,
                 });
 
-                const counts = detector.parseOutput(
-                  runner,
-                  exec.stdout,
-                  exec.stderr,
-                  exec.exitCode,
-                );
+                const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
+                const counts = noMatch
+                  ? { passed: 0, failed: 0, skipped: 0 }
+                  : detector.parseOutput(runner, exec.stdout, exec.stderr, exec.exitCode);
 
                 const result: ShardResult = {
                   shardIndex,
                   shardCount: buckets.length,
                   files: shardFiles,
-                  ok: exec.exitCode === 0,
+                  ok: exec.exitCode === 0 || noMatch,
                   exitCode: exec.exitCode,
                   cached: false,
                   cacheKey,
@@ -282,7 +333,8 @@ export const TestOrchestratorLive = Layer.effect(
                   stderr: exec.stderr,
                 };
 
-                if (!req.noCache && !exec.timedOut) {
+                // Only passes are remembered, so a flaky failure can clear on the next run.
+                if (result.ok && useCache && !exec.timedOut) {
                   yield* cache.put(cacheKey, result);
                 }
 
@@ -300,7 +352,10 @@ export const TestOrchestratorLive = Layer.effect(
             (a, s) => a + s.durationMs,
             0,
           );
-          const ok = shardResults.every((s) => s.ok);
+          // Skipped tests did not run. Tests were selected, so something changed since the last
+          // green run: a run in which none of them ran proves nothing about the change.
+          const noneRan = shardResults.every((s) => s.ok) && passed + failed === 0;
+          const ok = shardResults.every((s) => s.ok) && !noneRan;
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
 
           return {
@@ -311,6 +366,16 @@ export const TestOrchestratorLive = Layer.effect(
             isolation,
             mode,
             ok,
+            ...(noneRan
+              ? {
+                  message:
+                    skipped > 0 && req.filter === undefined
+                      ? "No tests ran: every test was skipped."
+                      : req.filter !== undefined
+                        ? `No tests ran: no test matches the filter "${req.filter}".`
+                        : "No tests ran: the test files contain no tests.",
+                }
+              : {}),
             passed,
             failed,
             skipped,
@@ -323,6 +388,47 @@ export const TestOrchestratorLive = Layer.effect(
             shards: shardResults,
           };
         }),
+
+      sendCodeDiff: (req) =>
+        Effect.gen(function* () {
+          if (req.diff.trim() === "") {
+            return yield* new InvalidInputError({
+              message: "send_code_diff requires a non-empty unified `diff`",
+            });
+          }
+
+          const applied = yield* service.modifyTest({
+            workspaceId: req.workspaceId,
+            patch: req.diff,
+            ...(req.baseRevisionId !== undefined ? { baseRevisionId: req.baseRevisionId } : {}),
+            ...(req.runner !== undefined ? { runner: req.runner } : {}),
+          });
+
+          // The new revision already carries the runner, so the run does not pass it again.
+          const run = yield* service.runTest({
+            workspaceId: req.workspaceId,
+            revisionId: applied.revisionId,
+            mode: req.mode ?? "affected",
+            ...(req.filter !== undefined ? { filter: req.filter } : {}),
+            ...(req.shards !== undefined ? { shards: req.shards } : {}),
+            ...(req.isolation !== undefined ? { isolation: req.isolation } : {}),
+            ...(req.noCache !== undefined ? { noCache: req.noCache } : {}),
+            ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+          });
+
+          return {
+            workspaceId: req.workspaceId,
+            revisionId: applied.revisionId,
+            parentRevisionId: applied.parentRevisionId,
+            changedFiles: applied.changedFiles,
+            deletedFiles: applied.deletedFiles,
+            ok: run.ok,
+            applyMs: applied.durationMs,
+            run,
+          };
+        }),
     };
+
+    return service;
   }),
 );
