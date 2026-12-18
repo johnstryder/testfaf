@@ -150,6 +150,21 @@ export const ShardResult = Schema.Struct({
 });
 export type ShardResult = typeof ShardResult.Type;
 
+/**
+ * How a run chose its tests. `full`: every test of the suite. `graph`: the tests the import
+ * graph says the change can reach. `unchanged`: none, because nothing changed since the last
+ * green run. `files`: the files the caller named.
+ */
+export const SelectionCoverage = Schema.Literals(["full", "graph", "unchanged", "files"]);
+export type SelectionCoverage = typeof SelectionCoverage.Type;
+
+export const Selection = Schema.Struct({
+  coverage: SelectionCoverage,
+  /** Why these tests, in words, e.g. "Imports are not traced for playwright; running all tests". */
+  reason: Schema.String,
+});
+export type Selection = typeof Selection.Type;
+
 export const RunTestResponse = Schema.Struct({
   runId: Schema.String,
   workspaceId: Schema.String,
@@ -165,6 +180,8 @@ export const RunTestResponse = Schema.Struct({
   skipped: Schema.Number,
   totalTestsSelected: Schema.Number,
   totalTestsInRepo: Schema.Number,
+  /** How the selected tests were chosen. */
+  selection: Selection,
   cachedShards: Schema.Number,
   executedShards: Schema.Number,
   wallTimeMs: Schema.Number,

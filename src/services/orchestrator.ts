@@ -20,6 +20,7 @@ import type {
   RunMode,
   RunTestRequest,
   RunTestResponse,
+  Selection,
   SendCodeDiffRequest,
   SendCodeDiffResponse,
   ShardResult,
@@ -173,23 +174,39 @@ export const TestOrchestratorLive = Layer.effect(
           const allTests = detected.testFiles;
 
           let selectedTests: Array<string>;
+          let selection: Selection;
           /** Every test passed before, and this run covers all that could have changed since. */
           let provenBefore = false;
           if (mode === "files") {
             selectedTests = req.files ? [...req.files] : [];
+            selection = { coverage: "files", reason: `Running the ${selectedTests.length} file(s) named` };
           } else if (mode === "affected") {
             const changedFiles = yield* store.changesSinceGreen(rev, runner);
             provenBefore = changedFiles !== null && allTests.length > 0;
-            selectedTests = changedFiles
-              ? (yield* graph.selectAffectedTests({
-                  rootDir: rev.rootDir,
-                  runner,
-                  allTests,
-                  changedFiles,
-                })).selected
-              : [...allTests];
+            if (changedFiles) {
+              const sel = yield* graph.selectAffectedTests({
+                rootDir: rev.rootDir,
+                runner,
+                allTests,
+                changedFiles,
+              });
+              selectedTests = sel.selected;
+              selection = {
+                coverage:
+                  changedFiles.length === 0
+                    ? "unchanged"
+                    : selectedTests.length === allTests.length
+                      ? "full"
+                      : "graph",
+                reason: sel.reason,
+              };
+            } else {
+              selectedTests = [...allTests];
+              selection = { coverage: "full", reason: `No green run of ${runner} yet; running all tests` };
+            }
           } else {
             selectedTests = [...allTests];
+            selection = { coverage: "full", reason: "Mode all; running all tests" };
           }
 
           // Only an unfiltered run of every test proves a revision green, for this runner.
@@ -228,6 +245,7 @@ export const TestOrchestratorLive = Layer.effect(
               skipped: 0,
               totalTestsSelected: 0,
               totalTestsInRepo: allTests.length,
+              selection,
               cachedShards: 0,
               executedShards: 0,
               wallTimeMs: Math.round(performance.now() - startedAt),
@@ -382,6 +400,7 @@ export const TestOrchestratorLive = Layer.effect(
             skipped,
             totalTestsSelected: selectedTests.length,
             totalTestsInRepo: allTests.length,
+            selection,
             cachedShards,
             executedShards,
             wallTimeMs: Math.round(performance.now() - startedAt),

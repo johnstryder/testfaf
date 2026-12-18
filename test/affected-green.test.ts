@@ -54,3 +54,31 @@ test("affected is not green after an edit that skips every test it selects", asy
   // It was not recorded as green, so the next affected run still selects the edited file.
   expect((await post("/v0/run_test", { workspaceId, mode: "affected" })).ok).toBe(false);
 });
+
+test("every run says how it chose its tests", async () => {
+  const { workspaceId } = await post("/v0/upload_test", {
+    files: { "package.json": "{}", "a.test.ts": passing("a"), "b.test.ts": passing("b") },
+    runner: "bun",
+  });
+  const coverage = async (body: object) => (await post("/v0/run_test", { workspaceId, ...body })).selection;
+
+  expect(await coverage({ mode: "affected" })).toEqual({
+    coverage: "full",
+    reason: "No green run of bun yet; running all tests",
+  });
+  expect((await coverage({})).coverage).toBe("full");
+  expect(await coverage({ mode: "affected" })).toEqual({
+    coverage: "unchanged",
+    reason: "Nothing changed since everything passed",
+  });
+
+  await post("/v0/modify_test", { workspaceId, files: { "a.test.ts": passing("a2") } });
+  const graph = await post("/v0/run_test", { workspaceId, mode: "affected" });
+  expect([graph.selection.coverage, graph.totalTestsSelected]).toEqual(["graph", 1]);
+  expect(graph.selection.reason).toBe("Selected 1/2 tests from 1 changed file(s)");
+
+  expect(await coverage({ mode: "files", files: ["b.test.ts"] })).toEqual({
+    coverage: "files",
+    reason: "Running the 1 file(s) named",
+  });
+});
