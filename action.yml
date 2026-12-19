@@ -6,8 +6,9 @@ branding:
 
 inputs:
   url:
-    description: "URL of your testfaf server (e.g. https://testfaf.example.com)"
-    required: true
+    description: "URL of your testfaf server (e.g. https://testfaf.example.com). Leave empty to start a local testfaf server inside the runner on 127.0.0.1."
+    required: false
+    default: ""
   token:
     description: "Optional Bearer token (or set TESTFAF_API_TOKEN in env) when your server enables auth"
     required: false
@@ -31,7 +32,7 @@ inputs:
     description: "Optional test-name filter passed to the runner"
     required: false
   shards:
-    description: "Number of parallel shards"
+    description: "Number of parallel shards (local mode defaults to the runner's CPU count)"
     required: false
   isolation:
     description: "Isolation backend (process, namespace, firecracker, cloudflare)"
@@ -53,6 +54,14 @@ inputs:
     description: "Keep the uploaded workspace after the run instead of deleting it (true/false)"
     required: false
     default: "false"
+  local-port:
+    description: "Port for the local testfaf server when url is empty"
+    required: false
+    default: "8787"
+  local-cache:
+    description: "Persist the local server's shard cache across runs with actions/cache when url is empty (true/false)"
+    required: false
+    default: "true"
 
 outputs:
   ok:
@@ -93,6 +102,21 @@ runs:
       with:
         bun-version: latest
 
+    # Local mode only: the server's data dir (TESTFAF_DATA_DIR) holds testfaf.db, the shard cache.
+    # Workspaces and per-shard scratch dirs are left out; they are deleted or rebuilt every run.
+    # Cache entries are immutable, so each run saves under a unique key and restores the newest.
+    - id: cache-restore
+      if: inputs.url == '' && inputs.local-cache == 'true' && inputs.no-cache != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ${{ runner.temp }}/testfaf-data
+          !${{ runner.temp }}/testfaf-data/workspaces
+          !${{ runner.temp }}/testfaf-data/shards
+        key: testfaf-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          testfaf-v1-${{ runner.os }}-${{ runner.arch }}-
+
     - id: run
       shell: bash
       env:
@@ -112,10 +136,61 @@ runs:
         INPUT_GIT_URL: ${{ inputs.git-url }}
         INPUT_REF: ${{ inputs.ref }}
         INPUT_KEEP_WORKSPACE: ${{ inputs.keep-workspace }}
+        INPUT_LOCAL_PORT: ${{ inputs.local-port }}
+        LOCAL_DATA_DIR: ${{ runner.temp }}/testfaf-data
+        LOCAL_LOG: ${{ runner.temp }}/testfaf-server.log
       run: |
         set -euo pipefail
-        [ -n "${INPUT_URL:-}" ] || { echo "::error::url is required"; exit 1; }
-        args=("${INPUT_DIRECTORY:-.}" --url "$INPUT_URL")
+        url="${INPUT_URL:-}"
+        shards="${INPUT_SHARDS:-}"
+
+        if [ -z "$url" ]; then
+          # Local mode: run a testfaf server inside this runner, bound to loopback only.
+          port="${INPUT_LOCAL_PORT:-8787}"
+          url="http://127.0.0.1:$port"
+          if [ -z "$shards" ]; then shards="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"; fi
+
+          (cd "$GITHUB_ACTION_PATH" && bun install --frozen-lockfile --production)
+          mkdir -p "$LOCAL_DATA_DIR"
+          echo "Starting local testfaf server on $url (data: $LOCAL_DATA_DIR)"
+          TESTFAF_DATA_DIR="$LOCAL_DATA_DIR" bun run "$GITHUB_ACTION_PATH/src/cli.ts" serve \
+            --host 127.0.0.1 --port "$port" >"$LOCAL_LOG" 2>&1 &
+          server_pid=$!
+
+          dump_log() {
+            # Shown with workflow commands off, like test output in testfaf ci.
+            local guard
+            guard="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+            echo "::stop-commands::$guard"
+            cat "$LOCAL_LOG" || true
+            echo "::$guard::"
+          }
+          stop_server() {
+            if kill -0 "$server_pid" 2>/dev/null; then
+              kill "$server_pid" 2>/dev/null || true
+              for _ in $(seq 1 50); do
+                kill -0 "$server_pid" 2>/dev/null || break
+                sleep 0.1
+              done
+              kill -9 "$server_pid" 2>/dev/null || true
+            fi
+          }
+          trap stop_server EXIT
+
+          ready=false
+          for _ in $(seq 1 120); do
+            if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
+            if curl -fsS "$url/health" >/dev/null 2>&1; then ready=true; break; fi
+            sleep 0.5
+          done
+          if [ "$ready" != true ]; then
+            echo "::error title=testfaf ci::local testfaf server did not become healthy on $url"
+            dump_log
+            exit 1
+          fi
+        fi
+
+        args=("${INPUT_DIRECTORY:-.}" --url "$url")
         if [ -n "${INPUT_NAME:-}" ]; then
           args+=(--name "$INPUT_NAME")
         elif [ -n "${GITHUB_REPOSITORY:-}" ]; then
@@ -125,7 +200,7 @@ runs:
         if [ -n "${INPUT_MODE:-}" ]; then args+=(--mode "$INPUT_MODE"); fi
         if [ -n "${INPUT_FILES:-}" ]; then args+=(--files "$INPUT_FILES"); fi
         if [ -n "${INPUT_FILTER:-}" ]; then args+=(--filter "$INPUT_FILTER"); fi
-        if [ -n "${INPUT_SHARDS:-}" ]; then args+=(--shards "$INPUT_SHARDS"); fi
+        if [ -n "$shards" ]; then args+=(--shards "$shards"); fi
         if [ -n "${INPUT_ISOLATION:-}" ]; then args+=(--isolation "$INPUT_ISOLATION"); fi
         if [ "${INPUT_NO_CACHE:-false}" = "true" ]; then args+=(--no-cache); fi
         if [ -n "${INPUT_TIMEOUT_MS:-}" ]; then args+=(--timeout-ms "$INPUT_TIMEOUT_MS"); fi
@@ -133,3 +208,13 @@ runs:
         if [ -n "${INPUT_REF:-}" ]; then args+=(--ref "$INPUT_REF"); fi
         if [ "${INPUT_KEEP_WORKSPACE:-false}" = "true" ]; then args+=(--keep-workspace); fi
         bun run "$GITHUB_ACTION_PATH/src/cli.ts" ci "${args[@]}"
+
+    # Saved even when tests fail, so the passing shards stay cached for the next run.
+    - if: always() && steps.cache-restore.outcome == 'success'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ${{ runner.temp }}/testfaf-data
+          !${{ runner.temp }}/testfaf-data/workspaces
+          !${{ runner.temp }}/testfaf-data/shards
+        key: testfaf-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
