@@ -22,6 +22,8 @@ Register the Streamable HTTP MCP server in your agent client:
 }
 ```
 
+See the [README quickstart](./README.md#2-connect-your-agent) for exact Claude Code, Cursor and Codex configs, including the optional `TESTFAF_API_TOKEN` bearer header.
+
 ## 2. The Agent Loop
 
 Only these tools exist — **never guess test runner flags or shell out to slow CI**:
