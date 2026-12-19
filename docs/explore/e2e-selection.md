@@ -1,6 +1,6 @@
 # E2E test selection: the HTTP-boundary gap
 
-Status: first slice implemented in #PR (2026-12-19): boundary tests, un-mark green, re-selecting escapes, and `externalRef`. Still open: the `selection_report` tool, the config map (B), route extraction (C) and coverage (D). Written 2026-12-18.
+Status: first slice implemented in #32 (2026-12-19): boundary tests, un-mark green, re-selecting escapes, and `externalRef`. Still open: the `selection_report` tool, the config map (B), route extraction (C) and coverage (D). Written 2026-12-18.
 
 ## 1. The gap, confirmed in code
 
@@ -96,8 +96,8 @@ Each option adds to the one before it rather than replacing it: D still needs B'
 
 ## Settled later (2026-12-18)
 
-7. **A failed full run un-marks green.** Any unfiltered `mode: "all"` run that fails on revision R deletes R's `green_runs` row for that runner. Escapes are one case of this. The next `affected` run then reaches back to an older green revision, so it re-selects the escaped tests instead of skipping them again. **Done in #PR.** Reaching back alone re-selects only what the graph links to the change, so the escaped files themselves are now kept in `runs.escaped_json` and added to every `affected` selection on that chain until a run is green (`escapedSinceGreen`). Running everything after any failed full run was tried and rejected: it breaks affected-oracle LAW 2 (a red graph-reached test must not widen the next selection).
-8. **Boundary suites and the cache:** `run_test` takes an optional `externalRef` (for example, the commit SHA of the app the E2E suite drives), which goes into the boundary suite's cache key. Without it, boundary suites (Playwright, live-server pytest) skip the cache, so a pass is never reused after an app outside the workspace changes. **Done in #PR**, per shard: a shard holding any boundary test skips the cache unless `externalRef` is given, and then `externalRef` is in its key. Also on `send_code_diff`, `testfaf ci --external-ref` and the Action's `external-ref` input.
+7. **A failed full run un-marks green.** Any unfiltered `mode: "all"` run that fails on revision R deletes R's `green_runs` row for that runner. Escapes are one case of this. The next `affected` run then reaches back to an older green revision, so it re-selects the escaped tests instead of skipping them again. **Done in #32.** Reaching back alone re-selects only what the graph links to the change, so the escaped files themselves are now kept in `runs.escaped_json` and added to every `affected` selection on that chain until a run is green (`escapedSinceGreen`). Running everything after any failed full run was tried and rejected: it breaks affected-oracle LAW 2 (a red graph-reached test must not widen the next selection).
+8. **Boundary suites and the cache:** `run_test` takes an optional `externalRef` (for example, the commit SHA of the app the E2E suite drives), which goes into the boundary suite's cache key. Without it, boundary suites (Playwright, live-server pytest) skip the cache, so a pass is never reused after an app outside the workspace changes. **Done in #32**, per shard: a shard holding any boundary test skips the cache unless `externalRef` is given, and then `externalRef` is in its key. Also on `send_code_diff`, `testfaf ci --external-ref` and the Action's `external-ref` input.
 
 ## What shipped for the remaining gap (2026-12-19)
 
