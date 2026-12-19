@@ -13,7 +13,18 @@ Open-source, self-hosted sharded & snapshot-cached test execution API and MCP se
 
 See [AGENT.md](./AGENT.md) for copy-paste coding-agent & MCP instructions, [SUPPORT.md](./SUPPORT.md) for the full language & snapshot matrix, and [BENCHMARKS.md](./BENCHMARKS.md) for real 56-core `r630` + Firecracker KVM numbers.
 
-## Quickstart
+## Install
+
+`testfaf` runs on [Bun](https://bun.sh) (1.3 or newer); it is not a Node.js package. Run it without installing:
+
+```bash
+bunx testfaf serve                                  # start a server on http://127.0.0.1:8787
+bunx testfaf ci . --url http://127.0.0.1:8787       # run this directory's tests against it
+```
+
+Or install it globally (`bun add -g testfaf`) or as a dev dependency (`bun add -d testfaf`) and call `testfaf` directly. Pin a version with `bunx testfaf@0.1.0`.
+
+## Develop
 
 ```bash
 bun install
@@ -35,17 +46,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: johnstryder/testfaf@main
+      - uses: johnstryder/testfaf@v0
         with:
           url: ${{ vars.TESTFAF_URL }}
           token: ${{ secrets.TESTFAF_API_TOKEN }}
           shards: 16
 ```
 
+`@v0` follows the newest stable `0.x` release. Pin an exact release (`@v0.1.0`) or a commit SHA if you want upgrades to be explicit; see [Releases](https://github.com/johnstryder/testfaf/releases).
+
 Or run the remote CI client directly from any CI provider (GitLab CI, Buildkite, CircleCI, local terminal) against your `testfaf` server:
 
 ```bash
-TESTFAF_API_TOKEN=... bun run src/cli.ts ci . --url http://127.0.0.1:8787 --shards 16
+TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 ```
 
 `testfaf ci` uploads the checked-out working tree (respecting `.gitignore`, skipping binaries/symlinks — so private repos need no git tokens on the server), runs tests across parallel shards, writes GitHub Actions Job Summaries & failure annotations automatically, and deletes the temporary workspace while keeping the shard cache warm.
