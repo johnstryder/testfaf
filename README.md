@@ -22,6 +22,67 @@ bun test
 bun run serve
 ```
 
+Or run the server in Docker: `docker compose up -d` (see [Docker](#docker)).
+
+## Docker
+
+Run the server in one command, no clone needed after an image is published:
+
+```bash
+docker run -d --name testfaf -p 127.0.0.1:8787:8787 -v testfaf-data:/data ghcr.io/johnstryder/testfaf:latest
+curl http://127.0.0.1:8787/health
+```
+
+From a checkout, `docker compose up -d` builds the image and starts it on `http://127.0.0.1:8787` with a named volume for state (see [docker-compose.yml](./docker-compose.yml)). `docker build -t testfaf .` builds it by hand.
+
+The container runs `testfaf serve` as the non-root `bun` user (UID 1000), listens on `0.0.0.0:8787` inside the container, and keeps every workspace snapshot, shard scratch dir and the SQLite database (`testfaf.db`) in the `/data` volume. A host bind mount for `/data` must be writable by UID 1000. Ports are published on loopback in the examples above: **set `TESTFAF_API_TOKEN` before exposing the server on a network**, because anyone who can reach it can run code in it.
+
+### Configuration
+
+| Variable | Default in image | Meaning |
+|---|---|---|
+| `TESTFAF_API_TOKEN` | *(empty: auth off)* | Require `Authorization: Bearer <token>` on `/v0/*` and `/mcp`. `/health` stays public. |
+| `TESTFAF_HOST` | `0.0.0.0` | Listen address inside the container (`127.0.0.1` outside Docker). |
+| `TESTFAF_PORT` | `8787` | Listen port inside the container. |
+| `TESTFAF_DATA_DIR` | `/data` | Workspaces, snapshots, shard scratch dirs, Firecracker snapshots and `testfaf.db`. |
+| `TESTFAF_MAX_CONCURRENCY` | `max(2, CPUs)` | Shards run at once. |
+| `TESTFAF_ISOLATION` | `process` | Default isolation when a request gives none: `process`, `namespace`, `firecracker`, `cloudflare`. |
+| `TESTFAF_TIMEOUT_MS` | `60000` | Default per-shard timeout. |
+| `TESTFAF_MAX_FILE_BYTES` | `10485760` | Largest inline file accepted by `upload_test` / `modify_test`. |
+| `TESTFAF_FIRECRACKER_BIN`, `_KERNEL`, `_ROOTFS` | files under `/app/.testfaf/firecracker/` if present | Firecracker binary, `vmlinux` and `rootfs.ext4`. |
+| `TESTFAF_CF_SANDBOX_URL`, `TESTFAF_CF_SANDBOX_TOKEN`, `TESTFAF_CF_INSTANCE`, `TESTFAF_CF_IMAGE` | *(empty)*, `standard-2`, `sandbox` | Your own Cloudflare sandbox Worker ([deploy/cloudflare/](./deploy/cloudflare/)). |
+
+### Toolchains: extend the slim image
+
+The image ships Bun (so the `bun` runner works out of the box), `git` (for `gitUrl` uploads and `patch` / `diff` edits) and `unshare`. Other runners need their toolchain in the image; a missing one fails its shard with exit code 127 and `<cmd> not found`. Add what your suites use with a small Dockerfile of your own:
+
+```dockerfile
+FROM ghcr.io/johnstryder/testfaf:latest
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-pytest golang-go nodejs \
+ && rm -rf /var/lib/apt/lists/*
+USER bun
+```
+
+Install whatever else you need the same way (`cargo`, a JDK with `gradle` / `maven`, `cmake`, `dotnet`, `ruby`, `php`, Playwright browsers). Switch back to `USER bun` at the end so the server does not run as root.
+
+### Isolation backends in Docker
+
+- **`process`** works with no extra flags.
+- **`namespace`** runs each shard in fresh user and PID namespaces with its own `/proc`, which Docker's default seccomp and AppArmor profiles and its masked `/proc` paths forbid. Start the container with `--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined` (rootless Podman: `--security-opt unmask=ALL`). On Ubuntu 24.04 hosts also allow unprivileged user namespaces: `sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
+- **`firecracker`** needs KVM in the container and the guest artifacts, which the image does not include. Build them on the host with `bash scripts/build-firecracker-rootfs.sh` (plus the `firecracker` binary and `vmlinux` in `.testfaf/firecracker/`), then run:
+
+  ```bash
+  docker run -d -p 127.0.0.1:8787:8787 -v testfaf-data:/data \
+    --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" \
+    -v "$PWD/.testfaf/firecracker:/app/.testfaf/firecracker:ro" \
+    ghcr.io/johnstryder/testfaf:latest
+  ```
+
+  `GET /health` reports `"firecrackerAvailable": true` once `/dev/kvm`, the binary, the kernel and the rootfs are all found.
+- **`cloudflare`** needs only the `TESTFAF_CF_*` variables for your own Worker.
+
 ## CI & GitHub Actions
 
 Attach `testfaf` to any public or private repository in GitHub Actions with `action.yml`:
