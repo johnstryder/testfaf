@@ -4,7 +4,7 @@ Every term testfaf uses, what it means, and whether it exists yet.
 
 - **main**: in the code on `main` (as of PR #13 and the Cloudflare commits, 2026-12-18).
 - **#13**: on `main`, new in PR #13 (the stack of #3–#12).
-- **#PRNUM**: new in PR #PRNUM (shard timings and LPT balancing, the first slice of shard-balancing.md).
+- **#31**: new in PR #31 (shard timings and LPT balancing, the first slice of shard-balancing.md).
 - **proposed**: only in a design doc under `docs/explore/`. No code yet.
 
 Citations name a symbol and its file, not a line number, so they survive edits.
@@ -28,7 +28,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 
 | Term | Status | Meaning |
 |---|---|---|
-| **`upload_test`** | main / #PRNUM | Snapshots a repo (`sourceDir`, inline `files` or `gitUrl`), detects the runner and returns a `workspaceId`. Since #PRNUM it takes an optional `repo` and returns the `repoId` (§8). |
+| **`upload_test`** | main / #31 | Snapshots a repo (`sourceDir`, inline `files` or `gitUrl`), detects the runner and returns a `workspaceId`. Since #31 it takes an optional `repo` and returns the `repoId` (§8). |
 | **`modify_test`** | main | Applies `files`, `deletePaths` or a unified `patch` to a revision, which creates a new revision. Returns `changedFiles`, `deletedFiles` and `parentRevisionId`. |
 | **`run_test`** | main | Runs tests on a revision in shards. Returns a `RunTestResponse` with `ok`, counts, shards, `wallTimeMs` and `summedShardMs`. |
 | **`send_code_diff`** | #13 | `modify_test` + `run_test` in one call. Takes a unified `diff`, an optional `baseRevisionId` and `mode` (`affected` by default, or `all`). Returns the new `revisionId`, `applyMs`, `ok` (= `run.ok`) and the full `run`. MCP tool and `POST /v0/send_code_diff`. |
@@ -55,10 +55,10 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | Term | Status | Meaning |
 |---|---|---|
 | **shard** | main | One runner invocation over a subset of the selected test files. All shards run at once. |
-| **`partitionIntoShards`** | #PRNUM | Splits files with the **frozen split** of their `repoId` + runner + shard count, and repacks with **LPT** from `file_durations` only when the frozen split leaves a shard empty, or idles more than 20% of shard time (`REPACK_IDLE_SHARE`, i.e. `maxOverMean > 1.25`) and LPT would finish sooner. Never when every frozen shard is already cached. The planning is `planShards` (`shard-balance.ts`). *(On main it dealt files round-robin in detector order.)* |
-| **frozen split** / **`shard_layouts`** | #PRNUM | The shard index each file had last time, per `repoId` + runner + shard count. Files keep it, new files join the least-loaded shard, so reruns keep their cache keys. |
-| **`file_durations`** | #PRNUM | LPT input: a moving average (EMA, α = 0.3) of each file's duration per `repoId` + runner + file, from the runner's own per-file times (`parseFileTimings`: `bun`, `vitest`, `go-test`). Not a run history. Filtered and timed-out shards and cache hits add nothing. Kept when a workspace is deleted. |
-| **duration bucketing** | #PRNUM | LPT weighs each file by its duration rounded to a power of two (`bucketMs`), so small drift between runs does not reshuffle shards. A file with no estimate weighs the median of those that have one. |
+| **`partitionIntoShards`** | #31 | Splits files with the **frozen split** of their `repoId` + runner + shard count, and repacks with **LPT** from `file_durations` only when the frozen split leaves a shard empty, or idles more than 20% of shard time (`REPACK_IDLE_SHARE`, i.e. `maxOverMean > 1.25`) and LPT would finish sooner. Never when every frozen shard is already cached. The planning is `planShards` (`shard-balance.ts`). *(On main it dealt files round-robin in detector order.)* |
+| **frozen split** / **`shard_layouts`** | #31 | The shard index each file had last time, per `repoId` + runner + shard count. Files keep it, new files join the least-loaded shard, so reruns keep their cache keys. |
+| **`file_durations`** | #31 | LPT input: a moving average (EMA, α = 0.3) of each file's duration per `repoId` + runner + file, from the runner's own per-file times (`parseFileTimings`: `bun`, `vitest`, `go-test`). Not a run history. Filtered and timed-out shards and cache hits add nothing. Kept when a workspace is deleted. |
+| **duration bucketing** | #31 | LPT weighs each file by its duration rounded to a power of two (`bucketMs`), so small drift between runs does not reshuffle shards. A file with no estimate weighs the median of those that have one. |
 | **shard count** | main | `min(req.shards ?? maxConcurrency, maxConcurrency, selected tests)`. `maxConcurrency` defaults to the **local** CPU count, even for remote backends. `cargo-test`, `zig-test`, `ctest` and `gtest` always get 1 shard (`supportsShardingFor`); ctest runs `-j` inside it. |
 | **splits itself** / **`partition`** | #13 | `cargo-nextest` gets the full file list in every shard and split it themselves (`--partition count:i/N`). `partition` (`"i/N"`) goes into the cache key so the shards no longer collide (this was the nextest cache bug). |
 | **cache key** (`computeKey`, `cache.ts`) | #13 | sha256 of `{v:3, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`. Any change to a shard's file set is a cache miss. |
@@ -67,7 +67,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **only passes are cached** | #13 | Failed or timed-out shards are never cached, so a flaky failure can clear on the next run (cache oracle LAW 3). |
 | **exit 124** | main | The timeout convention. A timed-out shard reports exit code 124 and `timedOut: true`. |
 | **128 KiB truncation** | main | Shard stdout and stderr are each cut at 128 KiB (`MAX_OUTPUT_BYTES`, `backend.ts`). |
-| **`durationMs`** | main | One number per shard whose meaning differs by backend: spawn→exit for process; `max(guest, host)` for Firecracker, which excludes snapshot restore; and Worker-side time for Cloudflare, which excludes the ~150 ms network round trip. It is set to 0 on a cache hit, and since #PRNUM `cachedFromMs` holds the original. For timing that means the same on every backend, use the phases (§8). |
+| **`durationMs`** | main | One number per shard whose meaning differs by backend: spawn→exit for process; `max(guest, host)` for Firecracker, which excludes snapshot restore; and Worker-side time for Cloudflare, which excludes the ~150 ms network round trip. It is set to 0 on a cache hit, and since #31 `cachedFromMs` holds the original. For timing that means the same on every backend, use the phases (§8). |
 | **nested fan-out** | main | N shards × M workers inside each runner. vitest (`--maxWorkers=1`) and jest (`--runInBand`) are capped. Playwright, go-test (`-p`) and nextest (`test-threads`) are not. |
 
 ## 5. Isolation modes (`IsolationMode`)
@@ -112,7 +112,7 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 |---|---|---|
 | **`runs`** | all | **Shipped in #20.** Append-only table, one row per suite per `run_test`: run, runner, workspace, revision, `snapshot_hash`, mode, isolation, filtered, `ok`, `coverage`, `reason`, selected tests and counts. No account column. The prerequisite for almost every proposal. |
 | **`shard_runs`** | all | One row per shard per run: files, cached, `savedMs`, `timedOut`, `durationMs` and phase timestamps. *(Was `run_shards` in agent-loop-telemetry and `shard_outcomes` in flake-quarantine.)* |
-| **`repoId`** | shard-balancing, flake-quarantine | **Shipped in #PRNUM** (column `workspaces.repo_id`, `repoIdFor`; the gitUrl is normalized to `host/path` without credentials). Stable identity across uploads: the **explicit `repo` field on `upload_test`, else the normalized `gitUrl`, else the upload `name`**. It keys duration and flake history so they outlive workspace GC. |
+| **`repoId`** | shard-balancing, flake-quarantine | **Shipped in #31** (column `workspaces.repo_id`, `repoIdFor`; the gitUrl is normalized to `host/path` without credentials). Stable identity across uploads: the **explicit `repo` field on `upload_test`, else the normalized `gitUrl`, else the upload `name`**. It keys duration and flake history so they outlive workspace GC. |
 | **actor** | fail-before, flake-quarantine | Who made a request, **derived from the bearer token**. Each token has a name and a role: `agent` (`TESTFAF_API_TOKEN`) or `admin` (`TESTFAF_ADMIN_TOKEN`). "A human" means an admin token. The engine has no accounts; testfaf-web maps its tokens to accounts on its side. |
 | **session** | telemetry (testfaf-web) | One workspace by default, or an optional `sessionId` on `run_test` / `modify_test`. |
 
@@ -169,15 +169,15 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Meaning |
 |---|---|
-| **LPT** (longest processing time first) | **Shipped in #PRNUM** (see `partitionIntoShards`). Sort files by past duration, longest first, and put each on the least-loaded shard. Within 4/3 of optimal. |
+| **LPT** (longest processing time first) | **Shipped in #31** (see `partitionIntoShards`). Sort files by past duration, longest first, and put each on the least-loaded shard. Within 4/3 of optimal. |
 | **floor** | `max(longest file, W/N) + startup`. No partitioning beats it. |
-| **`imbalance`** | **Shipped in #PRNUM** on each `suites[]` entry, and at the top for the primary suite: `{maxOverMean, tailWasteMs, floorMs?}` over the executed shards, each timed `endAt − dispatchedAt`. **Tail waste** = `N·max − Σ` shard time. `floorMs` (the longest file) only when the runner reported per-file times. Absent when every shard was cached. |
+| **`imbalance`** | **Shipped in #31** on each `suites[]` entry, and at the top for the primary suite: `{maxOverMean, tailWasteMs, floorMs?}` over the executed shards, each timed `endAt − dispatchedAt`. **Tail waste** = `N·max − Σ` shard time. `floorMs` (the longest file) only when the runner reported per-file times. Absent when every shard was cached. |
 | **`s`, `s_cpu`, `W`, `C`** | Startup per shard, startup CPU, total test work, effective cores (remote vCPUs for Cloudflare). |
 | **`suggestedShards`** | Proposed output of the shard-count model (option C). |
 | **calibration shard** | A no-op test run per (runner, isolation). Its wall time *is* `s`. |
-| **phases** | `queued→dispatched`, `isolationReady`, `staged`, `runnerBoot`, `testWork`, `exit→result`. As fields: `dispatchedAt`, `readyAt`, `workStartAt`, `endAt`, plus `cachedFromMs` (original time on a cache hit). **Shipped in #PRNUM** on every `shards[]` entry, in ms since the `run_test` call began: `readyAt` for process, namespace and Firecracker (not Cloudflare); `workStartAt` = `endAt` − the runner's summed per-file times, for `bun`, `vitest` and `go-test`. `staged`, `runnerBoot` and `exit→result` as separate phases are still proposed. |
+| **phases** | `queued→dispatched`, `isolationReady`, `staged`, `runnerBoot`, `testWork`, `exit→result`. As fields: `dispatchedAt`, `readyAt`, `workStartAt`, `endAt`, plus `cachedFromMs` (original time on a cache hit). **Shipped in #31** on every `shards[]` entry, in ms since the `run_test` call began: `readyAt` for process, namespace and Firecracker (not Cloudflare); `workStartAt` = `endAt` − the runner's summed per-file times, for `bun`, `vitest` and `go-test`. `staged`, `runnerBoot` and `exit→result` as separate phases are still proposed. |
 | **work stealing** (option D) | Shards pull batches from a live queue. Needs per-file caching. |
-| **partition churn** | Rebalancing changes a shard's file set, and so its cache key, which costs warm hits. Since #PRNUM it is held down by the frozen split, duration bucketing, and keeping a split whose shards are all cached (shard-balance oracle LAW 2). |
+| **partition churn** | Rebalancing changes a shard's file set, and so its cache key, which costs warm hits. Since #31 it is held down by the frozen split, duration bucketing, and keeping a split whose shards are all cached (shard-balance oracle LAW 2). |
 
 ### test-weakening.md
 

@@ -1,6 +1,6 @@
 # Shard balancing
 
-Status: first slice partly shipped in #PRNUM (2026-12-19): step 1 (phase timestamps, `cachedFromMs`, `imbalance`) and step 4 (per-file durations and LPT with frozen partitions). Steps 2, 3 and 5 are still open. Written 2026-12-18 against `aa17010`; code citations re-pointed to `9936eaf` (after #13). Section 1 describes the code before #PRNUM.
+Status: first slice partly shipped in #31 (2026-12-19): step 1 (phase timestamps, `cachedFromMs`, `imbalance`) and step 4 (per-file durations and LPT with frozen partitions). Steps 2, 3 and 5 are still open. Written 2026-12-18 against `aa17010`; code citations re-pointed to `9936eaf` (after #13). Section 1 describes the code before #31.
 
 ## TL;DR
 
@@ -110,7 +110,7 @@ These are agent-facing fields on every `run_test` response. Storing them across 
 6. **Dashboards:** not part of the open-source engine. The engine emits the data (section 4); storage and panels live elsewhere.
 7. **Polyglot suites as separate lanes:** deferred until multi-suite runs exist.
 
-## What shipped in #PRNUM
+## What shipped in #31
 
 - **Phases.** Every `shards[]` entry has `dispatchedAt` and `endAt`, in ms since the `run_test` call began. Executed shards add `readyAt` (process spawned, namespace overlay up, microVM restored; Cloudflare doesn't report it yet) and, for `bun`, `vitest` and `go-test`, `workStartAt` = `endAt` − the runner's summed per-file times. A cache hit has `cachedFromMs`.
 - **`imbalance`** per suite (and at the top for the primary suite), over executed shards timed `endAt − dispatchedAt`. `floorMs` only when per-file times were reported.
