@@ -1,6 +1,6 @@
 # Fail-before / pass-after: engine side
 
-Status: first slice shipped for **bun** (#22, 2026-12-19): per-test JUnit results, `forkOverlay`, the automatic
+Status: first slice shipped for **bun** (#30, 2026-12-19): per-test JUnit results, `forkOverlay`, the automatic
 before-run with signals 1 and 3, and the memo table. Still open: §7. Written 2026-12-18 and revised the same day
 after the Q&A (§6).
 Terms follow `docs/GLOSSARY.md`.

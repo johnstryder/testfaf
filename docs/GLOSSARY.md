@@ -5,7 +5,7 @@ Every term testfaf uses, what it means, and whether it exists yet.
 - **main**: in the code on `main` (as of PR #13 and the Cloudflare commits, 2026-12-18).
 - **#13**: on `main`, new in PR #13 (the stack of #3–#12).
 - **proposed**: only in a design doc under `docs/explore/`. No code yet.
-- **#22**: on the `feat/fail-before-pass-after` branch: the first slice of fail-before / pass-after (bun only).
+- **#30**: on the `feat/fail-before-pass-after` branch: the first slice of fail-before / pass-after (bun only).
 
 Citations name a symbol and its file, not a line number, so they survive edits.
 
@@ -18,7 +18,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **workspace** (`workspaceId`, `ws_…`) | main | One uploaded project. Holds a chain of revisions. Made by `upload_test`, deleted by `deleteWorkspace` or the workspace GC. For now, one workspace is also one **session** (see §9). |
 | **revision** (`revisionId`) | main | A full, immutable directory snapshot of the workspace at one point. Every edit forks a new revision from a parent (`parentRevisionId`); the base is never touched. Built as a hardlink/reflink clone (`cloneDirFast`, `snapshot-store.ts`). |
 | **root revision** | main | The revision made by the upload. Its `changedFiles` is empty. |
-| **latest** (`latestRevisionId`) | main | The newest revision of a workspace. Every new revision becomes latest, except a fail-before **overlay** (#22). |
+| **latest** (`latestRevisionId`) | main | The newest revision of a workspace. Every new revision becomes latest, except a fail-before **overlay** (#30). |
 | **`snapshotHash`** | main / #13 | Hash of everything a test can see in a revision: every file, whether it is executable, and where in-project links point (`computeSnapshotHash`, `fingerprint.ts`). |
 | **`linkedFingerprint`** / `linked` | #13 | Hash of what a revision only *links* to, such as `node_modules`, using sizes and times, not contents. Read before every run because installed packages can change after upload. `null` means something was unreadable, and then no cached result may answer (`fingerprint.ts`). Tool caches such as `.vite`, `.pytest_cache` and `Testing` are ignored. |
 | **`detected`** | main | What the detector found on upload: the runner, the test files (`detected.testFiles`) and, in polyglot repos, `suites[]`. Since #15, `all` and `affected` run **every** detected suite, not just the primary. |
@@ -34,7 +34,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`send_code_diff`** | #13 | `modify_test` + `run_test` in one call. Takes a unified `diff`, an optional `baseRevisionId` and `mode` (`affected` by default, or `all`). Returns the new `revisionId`, `applyMs`, `ok` (= `run.ok`) and the full `run`. MCP tool and `POST /v0/send_code_diff`. |
 | **`testfaf ci`** | #13 (#9/#11) | CLI command (`runRemoteCi`, `src/ci.ts`). Collects the working tree (limits: 2 MiB per file, 15 MiB total, 20k files), uploads it to a remote testfaf, runs, prints the result and cleans up the workspace unless `keepWorkspace`. |
 | **GitHub Action** (`action.yml`) | #13 | Wraps `testfaf ci`. Writes a job summary (`formatGithubSummary`), error annotations (`formatGithubAnnotations`) and outputs (`emitGithubActionsOutputs`). The token is passed by env, and test output cannot issue Actions commands. |
-| **oracle** (`oracles/*.oracle.ts`) | #13 | An executable spec. It states numbered **LAWs** (e.g. cache LAW 1, "no stale result"), runs the real server against the real tests and checks the laws. Each oracle names its authority (you, with a date). Oracles exist for `affected`, `cache`, `cpp`, `edits`, `no-tests` and (#22) `fail-before`. |
+| **oracle** (`oracles/*.oracle.ts`) | #13 | An executable spec. It states numbered **LAWs** (e.g. cache LAW 1, "no stale result"), runs the real server against the real tests and checks the laws. Each oracle names its authority (you, with a date). Oracles exist for `affected`, `cache`, `cpp`, `edits`, `no-tests` and (#30) `fail-before`. |
 
 ## 3. Run modes and selection
 
@@ -60,7 +60,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **splits itself** / **`partition`** | #13 | `cargo-nextest` gets the full file list in every shard and split it themselves (`--partition count:i/N`). `partition` (`"i/N"`) goes into the cache key so the shards no longer collide (this was the nextest cache bug). |
 | **cache key** (`computeKey`, `cache.ts`) | #13 | sha256 of `{v:4, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`. Any change to a shard's file set is a cache miss. |
 | **`allFiles`** | #13 | False when the caller picked only some files. Some runners run less then, so it is part of the key. |
-| **`ShardResult.tests`** | #22 | Each test case of a shard (`id`, `file`, `name`, `status`, failure `kind`, `message` ≤300 chars, `line`), read from the runner's JUnit report (`parseJunit`, `test-report.ts`). Only bun so far: its shard command writes the report to a temp file and prints it after its own output, and the report is taken off `stdout`. A file that fails to load has no test cases. |
+| **`ShardResult.tests`** | #30 | Each test case of a shard (`id`, `file`, `name`, `status`, failure `kind`, `message` ≤300 chars, `line`), read from the runner's JUnit report (`parseJunit`, `test-report.ts`). Only bun so far: its shard command writes the report to a temp file and prints it after its own output, and the report is taken off `stdout`. A file that fails to load has no test cases. |
 | **`shard_cache`** | main | The only table of shard results: one row per cache key, overwritten (`INSERT OR REPLACE`). It holds **no history**. |
 | **only passes are cached** | #13 | Failed or timed-out shards are never cached, so a flaky failure can clear on the next run (cache oracle LAW 3). |
 | **exit 124** | main | The timeout convention. A timed-out shard reports exit code 124 and `timedOut: true`. |
@@ -143,7 +143,7 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Meaning |
 |---|---|
-**Shipped in #22 for bun** (rows marked *proposed* are not yet).
+**Shipped in #30 for bun** (rows marked *proposed* are not yet).
 
 | Term | Meaning |
 |---|---|
