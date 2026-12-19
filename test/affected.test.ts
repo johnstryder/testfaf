@@ -152,3 +152,71 @@ test("the last green run only counts for the runner that proved it", async () =>
   );
   expect(result).toEqual({ before: { vitest: ["src/a.ts"], bun: null }, vitest: ["src/a.ts"], bun: [] });
 });
+
+const boundary = (files: Record<string, string>, runner: RunnerKind = "vitest", allTests = ALL) => {
+  const rootDir = Fs.mkdtempSync(Path.join(root, "b-"));
+  for (const [f, content] of Object.entries({ "src/a.ts": "", "z.test.ts": "", ...files })) {
+    Fs.mkdirSync(Path.dirname(Path.join(rootDir, f)), { recursive: true });
+    Fs.writeFileSync(Path.join(rootDir, f), content);
+  }
+  return Effect.runSync(
+    Effect.gen(function* () {
+      const graph = yield* DependencyGraph;
+      return yield* graph.boundaryTests({ rootDir, runner, allTests });
+    }).pipe(Effect.provide(DependencyGraphLive)),
+  );
+};
+
+describe("boundary tests", () => {
+  test("a test that reaches the code over the network runs whenever source changes, even when another test imports the change", () => {
+    for (const source of [
+      `const r = await fetch("http://127.0.0.1:3000/a"); r;`,
+      `await fetch(process.env.APP_URL + "/a");`,
+      `import request from "supertest"; request;`,
+      `import http from "node:http"; http;`,
+      `import axios from "axios"; axios;`,
+      `const ws = new WebSocket(url); ws;`,
+      `const url = "http://localhost:8787"; url;`,
+      `// @testfaf-boundary: hits the dev server started by globalSetup`,
+    ]) {
+      expect(select({ "a.test.ts": direct, "z.test.ts": source }, ["src/a.ts"])).toEqual(ALL);
+    }
+  });
+
+  test("a test helper only tests use makes its tests boundary tests", () => {
+    const files = {
+      "a.test.ts": direct,
+      "z.test.ts": `import { get } from "./lib/client"; await get("/a");`,
+      "lib/client.ts": `export const get = (p: string) => fetch("http://127.0.0.1:3000" + p);`,
+    };
+    expect(select(files, ["src/a.ts"])).toEqual(ALL);
+  });
+
+  test("app code that calls the network does not make the tests that import it boundary tests", () => {
+    const files = {
+      "a.test.ts": direct,
+      "z.test.ts": `import { get } from "./src/client"; get;`,
+      "src/client.ts": `export const get = (p: string) => fetch("https://api.example.com" + p);`,
+      "src/index.ts": `import { get } from "./client"; get("/");`,
+    };
+    expect(select(files, ["src/a.ts"])).toEqual(["a.test.ts"]);
+  });
+
+  test("a change to tests alone does not pull in boundary tests", () => {
+    const files = { "a.test.ts": direct, "z.test.ts": `await fetch("http://127.0.0.1:3000/a");` };
+    expect(select(files, ["a.test.ts"])).toEqual(["a.test.ts"]);
+  });
+
+  test("boundary tests per runner", () => {
+    const js = { "a.test.ts": direct, "z.test.ts": `await fetch("http://127.0.0.1:3000/a");` };
+    expect(boundary(js)).toEqual(["z.test.ts"]);
+    expect(boundary({ "a.test.ts": direct })).toEqual([]);
+    expect(boundary({ "e2e/a.spec.ts": "" }, "playwright", ["e2e/a.spec.ts"])).toEqual(["e2e/a.spec.ts"]);
+    const py = ["tests/test_api.py", "tests/test_unit.py"];
+    const live = { "tests/test_api.py": "import httpx\n", "tests/test_unit.py": "from app import add\n" };
+    expect(boundary(live, "pytest", py)).toEqual(["tests/test_api.py"]);
+    const conftest = { ...live, "tests/test_api.py": "", "tests/conftest.py": "import requests\n" };
+    expect(boundary(conftest, "pytest", py)).toEqual(py);
+    expect(boundary({ "tests/test_unit.py": "# @testfaf-boundary\n" }, "pytest", py)).toEqual(["tests/test_unit.py"]);
+  });
+});

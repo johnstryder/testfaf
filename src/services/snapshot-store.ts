@@ -41,6 +41,8 @@ export interface RunRecord {
   readonly reason: string;
   /** The test files the run selected. */
   readonly selected: ReadonlyArray<string>;
+  /** Test files an earlier green `affected` run of the revision skipped that fail here; see `escape`. */
+  readonly escaped: ReadonlyArray<string>;
   readonly totalTests: number;
   readonly passed: number;
   readonly failed: number;
@@ -116,6 +118,15 @@ export interface SnapshotStoreService {
 
   /** Records that every test of this revision is known to pass under `runner`. */
   readonly markGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<void>;
+
+  /** Forgets that this revision was green under `runner`: a full run of it failed. */
+  readonly unmarkGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<void>;
+
+  /**
+   * Test files that escaped an `affected` selection of `runner` on this revision or on an
+   * ancestor since the closest green one: the same chain `changesSinceGreen` walks.
+   */
+  readonly escapedSinceGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<Array<string>>;
 
   /** Appends one suite's part of a `run_test` call to the `runs` log. */
   readonly recordRun: (run: RunRecord) => Effect.Effect<void>;
@@ -449,6 +460,7 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       skipped INTEGER NOT NULL,
       started_at TEXT NOT NULL,
       finished_at TEXT NOT NULL,
+      escaped_json TEXT,
       PRIMARY KEY (run_id, runner)
     );
 
@@ -461,6 +473,9 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       created_at TEXT NOT NULL
     );
   `);
+  // runs from before escapes were kept have no escaped_json.
+  const runColumns = db.query("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+  if (!runColumns.some((c) => c.name === "escaped_json")) db.exec("ALTER TABLE runs ADD COLUMN escaped_json TEXT");
   // green_revisions had no runner; only the detected runner could write to it.
   const legacy = db
     .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'green_revisions'")
@@ -795,13 +810,39 @@ export const LocalSnapshotStoreLive = Layer.effect(
           ).run(revision.revisionId, revision.workspaceId, runner);
         }),
 
+      unmarkGreen: (revision, runner) =>
+        Effect.sync(() => {
+          db.query("DELETE FROM green_runs WHERE revision_id = ?1 AND runner = ?2").run(revision.revisionId, runner);
+        }),
+
+      escapedSinceGreen: (revision, runner) =>
+        Effect.sync(() => {
+          const escaped = new Set<string>();
+          const isGreen = db.query("SELECT 1 FROM green_runs WHERE revision_id = ?1 AND runner = ?2");
+          const runs = db.query(
+            "SELECT escaped_json FROM runs WHERE revision_id = ?1 AND runner = ?2 AND escaped_json IS NOT NULL",
+          );
+          const load = db.query("SELECT * FROM revisions WHERE id = ?1 AND workspace_id = ?2");
+          let current: RevisionRecord | null = revision;
+          while (current && !isGreen.get(current.revisionId, runner)) {
+            for (const row of runs.all(current.revisionId, runner) as Array<{ escaped_json: string }>) {
+              for (const file of JSON.parse(row.escaped_json) as Array<string>) escaped.add(file);
+            }
+            const parent: RevisionRow | null = current.parentRevisionId
+              ? (load.get(current.parentRevisionId, current.workspaceId) as RevisionRow | null)
+              : null;
+            current = parent ? rowToRevision(parent) : null;
+          }
+          return [...escaped].sort();
+        }),
+
       recordRun: (run) =>
         Effect.sync(() => {
           db.query(
             `INSERT INTO runs (run_id, runner, workspace_id, revision_id, snapshot_hash, mode, isolation,
                filtered, ok, coverage, reason, selected_json, total_tests, passed, failed, skipped,
-               started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)`,
+               started_at, finished_at, escaped_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`,
           ).run(
             run.runId,
             run.runner,
@@ -821,6 +862,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
             run.skipped,
             run.startedAt,
             run.finishedAt,
+            run.escaped.length > 0 ? JSON.stringify(run.escaped) : null,
           );
         }),
 
