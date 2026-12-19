@@ -19,6 +19,7 @@ import {
 import { SandboxBackendLive } from "./sandbox/backend.ts";
 import { ResultCache, SqliteResultCacheLive } from "./services/cache.ts";
 import { RunnerDetectorLive } from "./services/detector.ts";
+import { SqliteFileDurationsLive } from "./services/durations.ts";
 import { DependencyGraphLive } from "./services/graph.ts";
 import {
   TestOrchestrator,
@@ -188,6 +189,7 @@ export const makeCoreServicesLayer = (
   const detectorLayer = RunnerDetectorLive;
   const graphLayer = DependencyGraphLive;
   const cacheLayer = SqliteResultCacheLive.pipe(Layer.provide(dbLayer));
+  const durationsLayer = SqliteFileDurationsLive.pipe(Layer.provide(dbLayer));
   const sandboxLayer = SandboxBackendLive.pipe(Layer.provide(configLayer));
   const storeLayer = LocalSnapshotStoreLive.pipe(
     Layer.provide(Layer.mergeAll(configLayer, dbLayer, detectorLayer)),
@@ -200,6 +202,7 @@ export const makeCoreServicesLayer = (
         detectorLayer,
         graphLayer,
         cacheLayer,
+        durationsLayer,
         sandboxLayer,
       ),
     ),

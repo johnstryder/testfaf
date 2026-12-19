@@ -58,6 +58,12 @@ export type DetectedRunner = typeof DetectedRunner.Type;
 
 export const UploadTestRequest = Schema.Struct({
   name: Schema.optionalKey(Schema.String),
+  /**
+   * Stable identity of the project across uploads (`repoId`), e.g. `acme/app`. It keys per-file
+   * durations, so shard balancing outlives the workspace. Defaults to the normalized `gitUrl`,
+   * else `name`.
+   */
+  repo: Schema.optionalKey(Schema.String),
   /** Inline file map `{ "src/add.ts": "...", "test/add.test.ts": "..." }`. */
   files: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   /** Existing local directory to snapshot (CoW/hardlink-friendly). */
@@ -75,6 +81,8 @@ export const UploadTestResponse = Schema.Struct({
   workspaceId: Schema.String,
   revisionId: Schema.String,
   name: Schema.String,
+  /** The project's identity across uploads; see `repo`. */
+  repoId: Schema.String,
   snapshotHash: Schema.String,
   fileCount: Schema.Number,
   detected: DetectedRunner,
@@ -147,8 +155,38 @@ export const ShardResult = Schema.Struct({
   isolation: IsolationMode,
   stdout: Schema.String,
   stderr: Schema.String,
+  /**
+   * Phase timestamps, in ms since the `run_test` call began. `dispatchedAt`: handed to the
+   * backend (or looked up in the cache). `readyAt`: the isolation is up (process spawned,
+   * microVM restored); not reported by `cloudflare`. `workStartAt`: test work began, from the
+   * runner's own per-file times (`bun`, `vitest`, `go-test`); startup is `workStartAt −
+   * dispatchedAt`. `endAt`: the result is back.
+   */
+  dispatchedAt: Schema.Number,
+  readyAt: Schema.optionalKey(Schema.Number),
+  workStartAt: Schema.optionalKey(Schema.Number),
+  endAt: Schema.Number,
+  /** On a cache hit, the shard's original `durationMs` (`durationMs` itself is 0). */
+  cachedFromMs: Schema.optionalKey(Schema.Number),
 });
 export type ShardResult = typeof ShardResult.Type;
+
+/**
+ * How even a suite's executed shards were, each timed `endAt − dispatchedAt`. Absent when every
+ * shard came from the cache.
+ */
+export const Imbalance = Schema.Struct({
+  /** Slowest shard over the mean shard; 1 is perfectly even. */
+  maxOverMean: Schema.Number,
+  /** `N · max − Σ shard ms`: shard time spent waiting on the slowest shard. */
+  tailWasteMs: Schema.Number,
+  /**
+   * The longest single file, when the runner reported per-file times. No split beats it, so
+   * imbalance near it is fixed by fewer shards or a split file, not by repartitioning.
+   */
+  floorMs: Schema.optionalKey(Schema.Number),
+});
+export type Imbalance = typeof Imbalance.Type;
 
 /**
  * How a run chose its tests. `full`: every test of the suite. `graph`: the tests the import
@@ -181,6 +219,7 @@ export const SuiteRunResult = Schema.Struct({
   executedShards: Schema.Number,
   summedShardMs: Schema.Number,
   shards: Schema.Array(ShardResult),
+  imbalance: Schema.optionalKey(Imbalance),
   /**
    * Set on a failing unfiltered `all` run when an earlier `affected` run of the same revision
    * was green: `files` are test files that run skipped and that sit in a failing shard here.
@@ -214,6 +253,8 @@ export const RunTestResponse = Schema.Struct({
   summedShardMs: Schema.Number,
   /** Every suite's shards, in suite order. */
   shards: Schema.Array(ShardResult),
+  /** The primary suite's `imbalance`; `suites[]` has each suite's own (suites run one after another). */
+  imbalance: Schema.optionalKey(Imbalance),
   /**
    * Each suite that ran, primary first. `mode: "all"` and `"affected"` run every detected suite
    * whose test files no earlier suite owns, unless a runner was chosen; the fields above sum them.

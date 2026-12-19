@@ -60,9 +60,41 @@ export interface RevisionRecord {
   readonly createdAt: string;
 }
 
+/**
+ * A git URL as `host/path`: no scheme, user or credentials, no trailing `/` or `.git`, and the
+ * host in lower case. `git@host:owner/repo` and `https://host/owner/repo` give the same answer.
+ * A local path or `file://` URL gives the path.
+ */
+export const normalizeGitUrl = (url: string): string => {
+  const trimmed = url.trim();
+  const tail = (s: string) => s.replace(/\/+$/, "").replace(/\.git$/, "").replace(/\/+$/, "");
+  const scp = trimmed.match(/^(?:[^@/\s]+@)?([^:/\s]+):(?!\/\/)(.+)$/);
+  if (scp && !/^[a-z]+:\/\//i.test(trimmed)) return `${scp[1]!.toLowerCase()}/${tail(scp[2]!.replace(/^\/+/, ""))}`;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "file:") return tail(decodeURIComponent(parsed.pathname));
+    return `${parsed.hostname.toLowerCase()}${parsed.port ? `:${parsed.port}` : ""}${tail(parsed.pathname)}`;
+  } catch {
+    return tail(trimmed);
+  }
+};
+
+/**
+ * A project's identity across uploads, so per-file durations outlive workspace GC: the
+ * explicit `repo` field of `upload_test`, else the normalized `gitUrl`, else the upload name.
+ */
+export const repoIdFor = (opts: { readonly repo?: string; readonly gitUrl?: string; readonly name: string }): string => {
+  const repo = opts.repo?.trim();
+  if (repo) return repo;
+  if (opts.gitUrl?.trim()) return normalizeGitUrl(opts.gitUrl);
+  return opts.name;
+};
+
 export interface SnapshotStoreService {
   readonly createWorkspace: (opts: {
     readonly name?: string;
+    /** Explicit `repoId`; see `repoIdFor`. */
+    readonly repo?: string;
     readonly files?: Record<string, string>;
     readonly sourceDir?: string;
     readonly gitUrl?: string;
@@ -73,6 +105,7 @@ export interface SnapshotStoreService {
       readonly workspaceId: string;
       readonly revision: RevisionRecord;
       readonly name: string;
+      readonly repoId: string;
       readonly fileCount: number;
     },
     InvalidInputError | InvalidPathError | SnapshotStoreError
@@ -104,6 +137,9 @@ export interface SnapshotStoreService {
     workspaceId: string,
     revisionId?: string,
   ) => Effect.Effect<RevisionRecord, WorkspaceNotFound | RevisionNotFound>;
+
+  /** The workspace's `repoId`, which keys its per-file durations. */
+  readonly repoIdOf: (workspaceId: string) => Effect.Effect<string, WorkspaceNotFound>;
 
   /**
    * Every file changed since the closest ancestor (or this revision itself) where
@@ -366,6 +402,7 @@ const runCmdSync = (
 interface WorkspaceRow {
   id: string;
   name: string;
+  repo_id: string | null;
   latest_revision_id: string;
   created_at: string;
   updated_at: string;
@@ -455,12 +492,36 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
     CREATE INDEX IF NOT EXISTS idx_runs_revision
       ON runs(revision_id, runner, mode, finished_at);
 
+    -- LPT input: a moving average of each file's duration, per repoId and runner. Not a history.
+    CREATE TABLE IF NOT EXISTS file_durations (
+      repo_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      ema_ms REAL NOT NULL,
+      samples INTEGER NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (repo_id, runner, file)
+    );
+
+    -- The frozen split: the shard each file had last time, per repoId, runner and shard count.
+    CREATE TABLE IF NOT EXISTS shard_layouts (
+      repo_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      shard_count INTEGER NOT NULL,
+      file TEXT NOT NULL,
+      shard_index INTEGER NOT NULL,
+      PRIMARY KEY (repo_id, runner, shard_count, file)
+    );
+
     CREATE TABLE IF NOT EXISTS shard_cache (
       cache_key TEXT PRIMARY KEY,
       result_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
   `);
+  // Workspaces made before repoId existed are keyed by their name.
+  const wsColumns = db.query("PRAGMA table_info(workspaces)").all() as Array<{ name: string }>;
+  if (!wsColumns.some((c) => c.name === "repo_id")) db.exec("ALTER TABLE workspaces ADD COLUMN repo_id TEXT");
   // green_revisions had no runner; only the detected runner could write to it.
   const legacy = db
     .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'green_revisions'")
@@ -580,11 +641,16 @@ export const LocalSnapshotStoreLive = Layer.effect(
           const { hash: snapshotHash, fileCount } = computeSnapshotHash(revDir);
           const detected = yield* detector.detect(revDir, opts.runnerOverride);
           const now = new Date().toISOString();
+          const repoId = repoIdFor({
+            ...(opts.repo !== undefined ? { repo: opts.repo } : {}),
+            ...(opts.gitUrl !== undefined ? { gitUrl: opts.gitUrl } : {}),
+            name,
+          });
 
           db.query(
-            `INSERT INTO workspaces (id, name, latest_revision_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)`,
-          ).run(workspaceId, name, revisionId, now);
+            `INSERT INTO workspaces (id, name, repo_id, latest_revision_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)`,
+          ).run(workspaceId, name, repoId, revisionId, now);
 
           db.query(
             `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
@@ -602,6 +668,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           return {
             workspaceId,
             name,
+            repoId,
             fileCount,
             revision: {
               workspaceId,
@@ -769,6 +836,15 @@ export const LocalSnapshotStoreLive = Layer.effect(
             });
           }
           return rowToRevision(row);
+        }),
+
+      repoIdOf: (workspaceId) =>
+        Effect.gen(function* () {
+          const ws = db
+            .query("SELECT name, repo_id FROM workspaces WHERE id = ?1")
+            .get(workspaceId) as Pick<WorkspaceRow, "name" | "repo_id"> | null;
+          if (!ws) return yield* new WorkspaceNotFound({ workspaceId });
+          return ws.repo_id ?? ws.name;
         }),
 
       changesSinceGreen: (revision, runner) =>

@@ -37,6 +37,11 @@ const MCP_TOOLS = [
           description: "Local directory path to snapshot",
         },
         gitUrl: { type: "string", description: "Git URL to shallow-clone" },
+        repo: {
+          type: "string",
+          description:
+            "Stable project identity across uploads (e.g. `acme/app`). Keys per-file durations for shard balancing; defaults to the normalized gitUrl, else the name.",
+        },
         ref: { type: "string", description: "Optional git ref/branch" },
         runner: {
           type: "string",
