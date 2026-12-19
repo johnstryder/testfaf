@@ -1,6 +1,6 @@
 # E2E test selection: the HTTP-boundary gap
 
-Status: exploration only. No source changes. Written 2026-12-18.
+Status: first slice implemented in #PR (2026-12-19): boundary tests, un-mark green, re-selecting escapes, and `externalRef`. Still open: the `selection_report` tool, the config map (B), route extraction (C) and coverage (D). Written 2026-12-18.
 
 ## 1. The gap, confirmed in code
 
@@ -96,5 +96,14 @@ Each option adds to the one before it rather than replacing it: D still needs B'
 
 ## Settled later (2026-12-18)
 
-7. **A failed full run un-marks green.** Any unfiltered `mode: "all"` run that fails on revision R deletes R's `green_runs` row for that runner. Escapes are one case of this. The next `affected` run then reaches back to an older green revision, so it re-selects the escaped tests instead of skipping them again. Not started.
-8. **Boundary suites and the cache:** `run_test` takes an optional `externalRef` (for example, the commit SHA of the app the E2E suite drives), which goes into the boundary suite's cache key. Without it, boundary suites (Playwright, live-server pytest) skip the cache, so a pass is never reused after an app outside the workspace changes. Not started.
+7. **A failed full run un-marks green.** Any unfiltered `mode: "all"` run that fails on revision R deletes R's `green_runs` row for that runner. Escapes are one case of this. The next `affected` run then reaches back to an older green revision, so it re-selects the escaped tests instead of skipping them again. **Done in #PR.** Reaching back alone re-selects only what the graph links to the change, so the escaped files themselves are now kept in `runs.escaped_json` and added to every `affected` selection on that chain until a run is green (`escapedSinceGreen`). Running everything after any failed full run was tried and rejected: it breaks affected-oracle LAW 2 (a red graph-reached test must not widen the next selection).
+8. **Boundary suites and the cache:** `run_test` takes an optional `externalRef` (for example, the commit SHA of the app the E2E suite drives), which goes into the boundary suite's cache key. Without it, boundary suites (Playwright, live-server pytest) skip the cache, so a pass is never reused after an app outside the workspace changes. **Done in #PR**, per shard: a shard holding any boundary test skips the cache unless `externalRef` is given, and then `externalRef` is in its key. Also on `send_code_diff`, `testfaf ci --external-ref` and the Action's `external-ref` input.
+
+## What shipped for the remaining gap (2026-12-19)
+
+The slice in §5 marks whole *suites* boundary, which cannot close the gap that remains: the HTTP-reaching test sits in the same vitest/jest/bun/node-test suite as the unit tests, and the graph does have hits. So the marking moved down to test files, with option A's rule unchanged: **a boundary test runs under `affected` whenever any non-test file changed.**
+
+- **Boundary test** (`DependencyGraph.boundaryTests`, `graph.ts`): every Playwright test; for graph runners, a test that reaches a network-using file which is a test itself or only serves tests (a file reached from a non-test file nothing imports is app code, whose tests usually mock the network, so it does not count); for pytest, a test that imports `requests`/`httpx`/`aiohttp`/… or sits under a `conftest.py` that does; for any runner, a test (or, for JS, a file it imports) marked `@testfaf-boundary`. Network use means `fetch(`, `new WebSocket`/`EventSource`/`XMLHttpRequest`, `Bun.connect`, a `localhost`/`127.0.0.1` URL literal, or importing `node:http(s)`, `net`, `undici`, `axios`, `supertest`, `ws`, `@playwright/test`, ….
+- `selection.coverage` stays `graph` (or `full` when everything ends up selected); `selection.reason` counts the boundary tests. No `boundary-blind` value was added: a boundary test is always run, never reported as unseen.
+- **Oracle:** `affected.oracle.ts` gained an `http` link: a test asks a server, spawned by a bun preload and loading modules by name, for a module's value while another test imports the edited module. With boundary selection switched off it finds the false green; with it on, LAW 1 and LAW 2 hold.
+- **Known blind spots:** a test that reaches the app in a way the scan cannot see (a helper the app also uses, a computed `fetch`, gRPC or a database without one of the listed clients). The `@testfaf-boundary` pragma covers them, and an escape (decision 7) re-selects the test once a full run has caught it.

@@ -158,6 +158,23 @@ describe("runRemoteCi", () => {
     }
   });
 
+  test("passes externalRef on to the run", async () => {
+    const projectDir = makeTempDir("testfaf-ci-ref-");
+    writeFiles(projectDir, { "test/a.test.ts": 'import { test } from "bun:test"; test("a", () => {});\n' });
+    const bodies: Array<Record<string, unknown>> = [];
+    const web = makeWebHandler({ dataDir: makeTempDir("testfaf-ci-ref-data-") });
+    const capture = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/v0/run_test")) bodies.push(JSON.parse(String(init?.body)));
+      return web.handler(new Request(String(input), init));
+    }) as typeof fetch;
+    try {
+      await runRemoteCi({ dir: projectDir, url: "http://testfaf.local", externalRef: "app@abc123", fetchImpl: capture });
+      expect(bodies.map((b) => b.externalRef)).toEqual(["app@abc123"]);
+    } finally {
+      await web.dispose();
+    }
+  });
+
   test("formats HTTP errors clearly and handles leading-whitespace JSON responses", async () => {
     const projectDir = makeTempDir("testfaf-ci-err-");
     writeFiles(projectDir, {

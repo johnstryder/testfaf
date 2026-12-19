@@ -43,6 +43,9 @@ inputs:
   timeout-ms:
     description: "Per-shard timeout in milliseconds"
     required: false
+  external-ref:
+    description: "Version of the app outside the workspace that boundary (E2E) tests reach, e.g. its commit SHA. Their passes are cached only under it."
+    required: false
   git-url:
     description: "Optional public HTTPS git URL to clone remotely instead of uploading local files"
     required: false
@@ -109,6 +112,7 @@ runs:
         INPUT_ISOLATION: ${{ inputs.isolation }}
         INPUT_NO_CACHE: ${{ inputs.no-cache }}
         INPUT_TIMEOUT_MS: ${{ inputs.timeout-ms }}
+        INPUT_EXTERNAL_REF: ${{ inputs.external-ref }}
         INPUT_GIT_URL: ${{ inputs.git-url }}
         INPUT_REF: ${{ inputs.ref }}
         INPUT_KEEP_WORKSPACE: ${{ inputs.keep-workspace }}
@@ -129,6 +133,7 @@ runs:
         if [ -n "${INPUT_ISOLATION:-}" ]; then args+=(--isolation "$INPUT_ISOLATION"); fi
         if [ "${INPUT_NO_CACHE:-false}" = "true" ]; then args+=(--no-cache); fi
         if [ -n "${INPUT_TIMEOUT_MS:-}" ]; then args+=(--timeout-ms "$INPUT_TIMEOUT_MS"); fi
+        if [ -n "${INPUT_EXTERNAL_REF:-}" ]; then args+=(--external-ref "$INPUT_EXTERNAL_REF"); fi
         if [ -n "${INPUT_GIT_URL:-}" ]; then args+=(--git-url "$INPUT_GIT_URL"); fi
         if [ -n "${INPUT_REF:-}" ]; then args+=(--ref "$INPUT_REF"); fi
         if [ "${INPUT_KEEP_WORKSPACE:-false}" = "true" ]; then args+=(--keep-workspace); fi

@@ -129,6 +129,12 @@ export const RunTestRequest = Schema.Struct({
   noCache: Schema.optionalKey(Schema.Boolean),
   /** Per-shard timeout in milliseconds (default 60000). */
   timeoutMs: Schema.optionalKey(Schema.Number),
+  /**
+   * Version of whatever outside the workspace the boundary tests reach, e.g. the commit SHA of
+   * the app an E2E suite drives. It goes into their cache key; without it their passes are
+   * never reused, since the outside app may have changed.
+   */
+  externalRef: Schema.optionalKey(Schema.String),
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
 
@@ -245,6 +251,8 @@ export const SendCodeDiffRequest = Schema.Struct({
   isolation: Schema.optionalKey(IsolationMode),
   noCache: Schema.optionalKey(Schema.Boolean),
   timeoutMs: Schema.optionalKey(Schema.Number),
+  /** See `RunTestRequest.externalRef`. */
+  externalRef: Schema.optionalKey(Schema.String),
 });
 export type SendCodeDiffRequest = typeof SendCodeDiffRequest.Type;
 

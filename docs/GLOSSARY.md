@@ -40,10 +40,11 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | Term | Status | Meaning |
 |---|---|---|
 | **`mode: "all"`** | main | Run every detected test. This is the final gate. |
-| **`mode: "affected"`** | main / #13 | Run only the tests a change can break. Since #13, "the change" is everything changed **since the last green run** for that runner (`changesSinceGreen`), not just the last edit. The import graph only narrows the selection for `bun`, `vitest`, `jest` and `node-test` (`GRAPH_RUNNERS`). Every other runner (Playwright, pytest, Go, …) runs all its tests. It also runs everything when a lockfile or config changes (`GLOBAL_INVALIDATORS`, `LOADED_BY_RUNNER`), when a changed file is gone, or when a changed file reaches no test. |
+| **`mode: "affected"`** | main / #13 / #PR | Run only the tests a change can break. Since #13, "the change" is everything changed **since the last green run** for that runner (`changesSinceGreen`), not just the last edit. The import graph only narrows the selection for `bun`, `vitest`, `jest` and `node-test` (`GRAPH_RUNNERS`). Every other runner (Playwright, pytest, Go, …) runs all its tests. It also runs everything when a lockfile or config changes (`GLOBAL_INVALIDATORS`, `LOADED_BY_RUNNER`), when a changed file is gone, or when a changed file reaches no test. Since #PR it also runs every **boundary test** when any non-test file changed, and every test that escaped a selection since the last green run (`escapedSinceGreen`). |
 | **`mode: "files"`** | main | Run the files you name. It never proves green. |
 | **`filter`** | main | Test-name substring or regex passed to the runner. A filtered run never proves green. |
 | **green / `provesGreen` / `markGreen`** | #13 | A revision is green for a runner only after an **unfiltered, non-`files`** run in which tests really ran and all passed. `markGreen` records that, and `affected` builds on it. |
+| **un-mark green** / `unmarkGreen` | #PR | A failed unfiltered `mode: "all"` run deletes the revision's `green_runs` row for that runner, so `affected` stops building on a revision that is really red. |
 | **`ok`** | main / #13 | True only when the selected tests **ran** and all passed. A run where no test ran is not green (#8). |
 | **`matchedNoTests`** | #13 | Spots a runner that stopped because the name filter matched nothing. That counts as zero tests, not a failure (`detector.ts`). |
 | **DependencyGraph** / **import closure** | main / #13 | The JS/TS import graph `affected` uses (`graph.ts`). A test runs unless the graph shows the change cannot reach it. An import it can't resolve (path alias, bare or dynamic) marks the importer **unclear**, and unclear tests always run. `collectShardClosure` gives a shard's files plus everything they import. |
@@ -57,10 +58,11 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`partitionIntoShards`** | main | Deals files round-robin (`idx % count`) in detector order and ignores durations. |
 | **shard count** | main | `min(req.shards ?? maxConcurrency, maxConcurrency, selected tests)`. `maxConcurrency` defaults to the **local** CPU count, even for remote backends. `cargo-test`, `zig-test`, `ctest` and `gtest` always get 1 shard (`supportsShardingFor`); ctest runs `-j` inside it. |
 | **splits itself** / **`partition`** | #13 | `cargo-nextest` gets the full file list in every shard and split it themselves (`--partition count:i/N`). `partition` (`"i/N"`) goes into the cache key so the shards no longer collide (this was the nextest cache bug). |
-| **cache key** (`computeKey`, `cache.ts`) | #13 | sha256 of `{v:3, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`. Any change to a shard's file set is a cache miss. |
+| **cache key** (`computeKey`, `cache.ts`) | #13 / #PR | sha256 of `{v:3, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`, plus `externalRef` for a shard holding a boundary test (#PR). Any change to a shard's file set is a cache miss. |
+| **`externalRef`** | #PR | Optional `run_test` / `send_code_diff` field (`--external-ref` on `testfaf ci`): a version of whatever outside the workspace the boundary tests reach, such as the app's commit SHA. A shard holding a boundary test skips the cache without it, and keys on it with it. |
 | **`allFiles`** | #13 | False when the caller picked only some files. Some runners run less then, so it is part of the key. |
 | **`shard_cache`** | main | The only table of shard results: one row per cache key, overwritten (`INSERT OR REPLACE`). It holds **no history**. |
-| **only passes are cached** | #13 | Failed or timed-out shards are never cached, so a flaky failure can clear on the next run (cache oracle LAW 3). |
+| **only passes are cached** | #13 | Failed or timed-out shards are never cached, so a flaky failure can clear on the next run (cache oracle LAW 3). Since #PR, a boundary test's pass is cached only under an `externalRef`. |
 | **exit 124** | main | The timeout convention. A timed-out shard reports exit code 124 and `timedOut: true`. |
 | **128 KiB truncation** | main | Shard stdout and stderr are each cut at 128 KiB (`MAX_OUTPUT_BYTES`, `backend.ts`). |
 | **`durationMs`** | main | One number per shard whose meaning differs by backend: spawn→exit for process; `max(guest, host)` for Firecracker, which excludes snapshot restore; and Worker-side time for Cloudflare, which excludes the ~150 ms network round trip. It is set to 0 on a cache hit. |
@@ -106,7 +108,7 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Doc(s) | Meaning |
 |---|---|---|
-| **`runs`** | all | **Shipped in #20.** Append-only table, one row per suite per `run_test`: run, runner, workspace, revision, `snapshot_hash`, mode, isolation, filtered, `ok`, `coverage`, `reason`, selected tests and counts. No account column. The prerequisite for almost every proposal. |
+| **`runs`** | all | **Shipped in #20.** Append-only table, one row per suite per `run_test`: run, runner, workspace, revision, `snapshot_hash`, mode, isolation, filtered, `ok`, `coverage`, `reason`, selected tests and counts, and (since #PR) `escaped_json`, the files that escaped. No account column. The prerequisite for almost every proposal. |
 | **`shard_runs`** | all | One row per shard per run: files, cached, `savedMs`, `timedOut`, `durationMs` and phase timestamps. *(Was `run_shards` in agent-loop-telemetry and `shard_outcomes` in flake-quarantine.)* |
 | **`repoId`** | shard-balancing, flake-quarantine | Stable identity across uploads: the **explicit `repo` field on `upload_test`, else the normalized `gitUrl`, else the upload `name`**. It keys duration and flake history so they outlive workspace GC. |
 | **actor** | fail-before, flake-quarantine | Who made a request, **derived from the bearer token**. Each token has a name and a role: `agent` (`TESTFAF_API_TOKEN`) or `admin` (`TESTFAF_ADMIN_TOKEN`). "A human" means an admin token. The engine has no accounts; testfaf-web maps its tokens to accounts on its side. |
@@ -125,17 +127,19 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Meaning |
 |---|---|
-| **HTTP-boundary gap** | E2E and live-server tests reach the app over the network, not imports, so the import graph can't link them. Since #13 it is much smaller: Playwright, pytest and Go run in full under `affected`. What remains: a JS unit-runner test that hits HTTP, where the graph sees no import path. |
+| **HTTP-boundary gap** | E2E and live-server tests reach the app over the network, not imports, so the import graph can't link them. Since #13 it is much smaller: Playwright, pytest and Go run in full under `affected`. What remained, a JS unit-runner test that hits HTTP where the graph sees no import path, is closed in #PR by boundary tests, except for network use the scan can't see (use `@testfaf-boundary`). |
 | **`selection` block** | **Shipped in #14:** `{coverage, reason}` on every run. `uncoveredChangedFiles` was dropped: since #13 a changed file that reaches no test forces a full run, so the list would always be empty. |
 | **`suites[]`** | **Shipped in #15.** Nested `RunTestResponse` field, one entry per detected suite, each with its own selection and result. A suite whose files an earlier suite owns is left out. |
 | **`selection.coverage`** | **Shipped in #14:** `full`, `graph`, `unchanged` (nothing changed since the last green run) or `files`. `mapped` would arrive with the config map. *(Was called "verdict".)* |
-| **boundary suite** | A suite marked as crossing a process or network boundary (Playwright, or one the user flags). |
+| **boundary suite** | A suite marked as crossing a process or network boundary (Playwright, or one the user flags). Shipped per test file instead: see **boundary test**. |
+| **boundary test** | **Shipped in #PR** (`DependencyGraph.boundaryTests`). A test that may reach the code over a process or network boundary: every Playwright test; a JS/TS test that uses the network itself or through a helper only tests use; a pytest test that imports an HTTP client or sits under a `conftest.py` that does; or one marked `@testfaf-boundary`. Runs under `affected` whenever a non-test file changed; its pass is cached only under an `externalRef`. |
+| **`@testfaf-boundary`** | **Shipped in #PR.** A comment that marks a test (or a JS helper its tests import) as a boundary test, for network use the scan can't see. |
 | **`boundary-blind`** | A boundary suite with 0 graph hits while non-test source changed. **It can't occur since #13**, because Playwright, pytest and Go are not graph runners and always run in full. So no opt-out flag exists. |
 | **config map** (option B) | Hand-written rules mapping source globs to specs. An unmapped file means run all. |
 | **route extraction** (option C) | Match URLs in specs to server route handlers, then use the handler's import closure. |
-| **escaped regression** / **`suites[].escape`** | A failure that `affected` skipped and a later `all` run on the **same revision** caught. **Shipped in #20.** |
-| **`externalRef`** | Proposed optional `run_test` field: a version of whatever outside the workspace a boundary suite tests (such as the app's commit SHA). It goes into the cache key; without it, boundary suites skip the cache. |
-| **un-mark green** | Proposed: a failed unfiltered `all` run removes the revision's `green_runs` mark, so `affected` stops building on a revision that is really red. |
+| **escaped regression** / **`suites[].escape`** | A failure that `affected` skipped and a later `all` run on the **same revision** caught. **Shipped in #20.** Since #PR the files are kept in `runs.escaped_json`, and `affected` selects them again until a run is green. |
+| **`externalRef`** | **Shipped in #PR**; see §4. |
+| **un-mark green** | **Shipped in #PR**; see §3. |
 
 ### fail-before-pass-after.md
 
