@@ -11,7 +11,7 @@ Open-source, self-hosted sharded & snapshot-cached test execution API and MCP se
 - `POST /mcp` — Streamable HTTP JSON-RPC MCP endpoint exposing `upload_test`, `modify_test`, `run_test`, and `send_code_diff`.
 - `GET /health` & `GET /openapi.json`.
 
-See [AGENT.md](./AGENT.md) for copy-paste coding-agent & MCP instructions, [SUPPORT.md](./SUPPORT.md) for the full language & snapshot matrix, and [BENCHMARKS.md](./BENCHMARKS.md) for real 56-core `r630` + Firecracker KVM numbers.
+See [AGENT.md](./AGENT.md) for copy-paste coding-agent & MCP instructions, [SUPPORT.md](./SUPPORT.md) for the full language & snapshot matrix, and [BENCHMARKS.md](./BENCHMARKS.md) for real 56-vCPU Dell R630 bare-metal + Firecracker KVM numbers.
 
 ## Quickstart
 

@@ -1,8 +1,8 @@
 # `testfaf` Multi-Language Benchmarks
 
-Real numbers measured on bare-metal **Dell PowerEdge R630** (`rmeh-r630`, 56 vCPU Xeon, 125 GB RAM) using `bun run bench:langs --shards 16 --files 16` (16 test files/packages with 150ms work per file unless noted; 8 for Maven & Playwright).
+Real numbers measured on a bare-metal **Dell PowerEdge R630** host (56 vCPU Xeon, 125 GB RAM) using `bun run bench:langs --shards 16 --files 16` (16 test files/packages with 150ms work per file unless noted; 8 for Maven & Playwright).
 
-## 1. All 11 Languages & Runners on `rmeh-r630` (11/11 Passing)
+## 1. All 11 Languages & Runners on the 56-vCPU R630 (11/11 Passing)
 
 | Language / Runner | Auto-Detected | Files / Passed | 1-Shard Baseline | Parallel Sharded | Speedup | Warm Cache |
 |---|---|---:|---:|---:|---:|---:|
@@ -25,7 +25,7 @@ Real numbers measured on bare-metal **Dell PowerEdge R630** (`rmeh-r630`, 56 vCP
 - **Cargo `target/` lock eliminated:** `cargo nextest archive --archive-file target/nextest.tar.zst` lets parallel Rust shards run lock-free.
 - **JVM & Chromium cold starts dominate Java & Playwright:** Java Maven (4.1s) and Playwright Chromium (2.9s) spend ~80% of wall time booting the JVM / headless browser — confirming why **pre-warmed Firecracker RAM snapshots** are the highest-leverage next step.
 
-## 2. Firecracker v1.18.0 KVM MicroVM Snapshots (`precision-3660`, `/dev/kvm`)
+## 2. Firecracker v1.18.0 KVM MicroVM Snapshots (Dell Precision 3660 workstation, `/dev/kvm`)
 
 | Workload | Isolation | Parallel VMs | Wall Time | Speedup | Cached |
 |---|---|---:|---:|---:|---:|
@@ -34,7 +34,7 @@ Real numbers measured on bare-metal **Dell PowerEdge R630** (`rmeh-r630`, 56 vCP
 | `next.js` 16-file sample | Firecracker KVM (`6.1.155+`) | **8 VMs** | **208 ms** | **2.6x** | **94 ms** |
 | `posthog` 16-file sample | Firecracker KVM (`6.1.155+`) | **8 VMs** | **125 ms** | **3.7x** | **1 ms** |
 
-*(Note: to run Firecracker KVM on `rmeh-r630` as `jhs`, grant `/dev/kvm` access via `sudo usermod -aG kvm jhs`.)*
+*(Note: to run Firecracker KVM as a non-root user, grant `/dev/kvm` access via `sudo usermod -aG kvm $USER`, then log in again.)*
 
 ## Cloudflare Containers (2026-12-16)
 
