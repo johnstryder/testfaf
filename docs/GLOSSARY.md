@@ -154,12 +154,15 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Meaning |
 |---|---|
-| **`flakeStatus`** | Per failure: `regression` (passed on the parent), `failed` (no baseline), `known_flake`, `new_flake`, `order_dependent`, `timeout`, `infra`. At shard level in v1: `failed`, `flaky` or `timeout`. *(Was called "verdict".)* |
+| **`flakeStatus`** | **Shard level shipped on `feat/flake-status`:** `shards[].flakeStatus` is `failed` (red on every attempt), `flaky` (red, then green on a rerun; still `ok: false`) or `timeout` (not rerun), set on every failing shard (`FlakeStatus`, `schema.ts`). Proposed per failure: `regression` (passed on the parent), `failed` (no baseline), `known_flake`, `new_flake`, `order_dependent`, `timeout`, `infra`. *(Was called "verdict".)* |
+| **doubtful red** / **auto-rerun** | **Shipped on `feat/flake-status`.** A failing shard is rerun as-is up to `FLAKE_RERUNS` (2) times, stopping at the first pass, only when in doubt (D2): a file in it has flake history, or the parent revision is green and the file did not change in this revision. Other reds report at once. |
+| **`attempts`** | **Shipped on `feat/flake-status`.** Each execution of a failing shard in order: `pass`, `fail` or `timeout`, e.g. `["fail","pass"]`. `durationMs` sums them. |
+| **`flaky_files`** | **Shipped on `feat/flake-status`.** Flake history, file-level: (workspace, runner, file, `flips`, `last_flip_at`), one row per file of a shard that went `flaky`. Deleted with its workspace; moves to `repoId` with `shard_runs`. |
 | **`blocking`** | Whether a failure counts toward `ok`. Quarantined tests are not blocking. |
 | **quarantine** / **`quarantined[]`** | A known-flaky test still **runs**, and its outcome is recorded, but it is excluded from `ok`. It leaves after M consecutive passes across ≥ D distinct hashes. |
 | **`flake_status`**, **`propose_quarantine`** | Proposed MCP tools: read-only, and create-a-pending-item-for-a-human. |
 | **order-dependent / isolation bisection** | Fails with its shard-mates but passes alone. Bisection finds which neighbour causes it. |
-| **pinned red** | A cached failure replaying forever. Fixed in #13, which caches only passes; failures are never cached, even confirmed ones (oracle LAW 3). |
+| **pinned red** | A cached failure replaying forever. Fixed in #13, which caches only passes; failures are never cached, even confirmed ones or ones a rerun turned green (oracle LAW 3). |
 
 ### shard-balancing.md
 

@@ -86,7 +86,7 @@ const MCP_TOOLS = [
   {
     name: "run_test",
     description:
-      "Run tests in parallel shards with content-addressed caching and optional affected-test selection.",
+      "Run tests in parallel shards with content-addressed caching and optional affected-test selection. Every failing shard has `flakeStatus` (`failed`, `flaky` or `timeout`) and `attempts`: testfaf already reruns doubtful reds, so do not rerun to get green.",
     inputSchema: {
       type: "object",
       required: ["workspaceId"],
