@@ -97,6 +97,48 @@ export const ModifyTestRequest = Schema.Struct({
 });
 export type ModifyTestRequest = typeof ModifyTestRequest.Type;
 
+/**
+ * One test-weakening finding (docs/explore/test-weakening.md). `pattern` is the weakening class:
+ * A assertion removed, D tests disabled, H tests deleted, I gate narrowing. The trajectory note
+ * (`red_to_green_test_only`) has no class: it says why a test changed, not how.
+ */
+export const IntegrityNoteCode = Schema.Literals([
+  "red_to_green_test_only",
+  "gate_narrowed",
+  "more_skipped",
+  "fewer_ran",
+  "assertions_dropped",
+  "tests_disabled",
+  "tests_removed",
+  "test_file_deleted",
+  "test_file_undetected",
+]);
+export type IntegrityNoteCode = typeof IntegrityNoteCode.Type;
+
+export const IntegrityNote = Schema.Struct({
+  code: IntegrityNoteCode,
+  pattern: Schema.optionalKey(Schema.Literals(["A", "D", "H", "I"])),
+  /** The test file the note is about, for per-file notes. */
+  file: Schema.optionalKey(Schema.String),
+  /** The count at the base revision and now: assertions, markers, tests, skipped or ran. */
+  before: Schema.optionalKey(Schema.Number),
+  after: Schema.optionalKey(Schema.Number),
+  /** For `red_to_green_test_only`: the failing run before the test-only edits. */
+  redRunId: Schema.optionalKey(Schema.String),
+  message: Schema.String,
+});
+export type IntegrityNote = typeof IntegrityNote.Type;
+
+/**
+ * Advisory test-weakening findings: they never change `ok`. Present only when there is at least
+ * one note. `baseRevisionId` is what the test files were compared with.
+ */
+export const Integrity = Schema.Struct({
+  baseRevisionId: Schema.String,
+  notes: Schema.Array(IntegrityNote),
+});
+export type Integrity = typeof Integrity.Type;
+
 export const ModifyTestResponse = Schema.Struct({
   workspaceId: Schema.String,
   revisionId: Schema.String,
@@ -106,6 +148,8 @@ export const ModifyTestResponse = Schema.Struct({
   deletedFiles: Schema.Array(Schema.String),
   detected: DetectedRunner,
   durationMs: Schema.Number,
+  /** Test files this edit weakened, compared with the parent revision. */
+  integrity: Schema.optionalKey(Integrity),
 });
 export type ModifyTestResponse = typeof ModifyTestResponse.Type;
 
@@ -219,6 +263,12 @@ export const RunTestResponse = Schema.Struct({
    * whose test files no earlier suite owns, unless a runner was chosen; the fields above sum them.
    */
   suites: Schema.Array(SuiteRunResult),
+  /**
+   * On `mode: "all"`: findings since the last green revision before this one (else the upload),
+   * the red -> test-only edit -> green trajectory, count drops against that revision's last full
+   * run, and a `filter` narrowing the gate.
+   */
+  integrity: Schema.optionalKey(Integrity),
 });
 export type RunTestResponse = typeof RunTestResponse.Type;
 
@@ -260,6 +310,8 @@ export const SendCodeDiffResponse = Schema.Struct({
   /** Time to apply the diff, in milliseconds. */
   applyMs: Schema.Number,
   run: RunTestResponse,
+  /** The diff's findings against its parent revision, plus the trajectory when the run is green. */
+  integrity: Schema.optionalKey(Integrity),
 });
 export type SendCodeDiffResponse = typeof SendCodeDiffResponse.Type;
 

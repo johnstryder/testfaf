@@ -33,7 +33,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`send_code_diff`** | #13 | `modify_test` + `run_test` in one call. Takes a unified `diff`, an optional `baseRevisionId` and `mode` (`affected` by default, or `all`). Returns the new `revisionId`, `applyMs`, `ok` (= `run.ok`) and the full `run`. MCP tool and `POST /v0/send_code_diff`. |
 | **`testfaf ci`** | #13 (#9/#11) | CLI command (`runRemoteCi`, `src/ci.ts`). Collects the working tree (limits: 2 MiB per file, 15 MiB total, 20k files), uploads it to a remote testfaf, runs, prints the result and cleans up the workspace unless `keepWorkspace`. |
 | **GitHub Action** (`action.yml`) | #13 | Wraps `testfaf ci`. Writes a job summary (`formatGithubSummary`), error annotations (`formatGithubAnnotations`) and outputs (`emitGithubActionsOutputs`). The token is passed by env, and test output cannot issue Actions commands. |
-| **oracle** (`oracles/*.oracle.ts`) | #13 | An executable spec. It states numbered **LAWs** (e.g. cache LAW 1, "no stale result"), runs the real server against the real tests and checks the laws. Each oracle names its authority (you, with a date). Oracles exist for `affected`, `cache`, `cpp`, `edits` and `no-tests`. |
+| **oracle** (`oracles/*.oracle.ts`) | #13 | An executable spec. It states numbered **LAWs** (e.g. cache LAW 1, "no stale result"), runs the real server against the real tests and checks the laws. Each oracle names its authority (you, with a date). Oracles exist for `affected`, `cache`, `cpp`, `edits`, `no-tests` and `weakening` (findings are advisory; the trajectory is reported exactly when it happened). |
 
 ## 3. Run modes and selection
 
@@ -180,11 +180,13 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 | Term | Meaning |
 |---|---|
 | **test weakening** | Making tests pass by loosening them. Patterns A–I: assertion removed or loosened, new doubles, disabled, flake masking, swallowed failure, expectation rewritten, deleted, and **gate narrowing** (a "final" run with `files` or `filter`). |
-| **trajectory** | The sequence red → test-only edit → green. The strongest signal. |
-| **`TestIntegrity`** | Proposed service, peer to `DependencyGraph`: `analyze(base, head, runs)`. |
-| **`integrity` / `integrity.notes[]`** | Findings on `modify_test`, `run_test` (`mode:"all"`) and `send_code_diff` responses. |
-| **risk score** | Deterministic and documented, and shown to the agent. The human report lists every finding whatever the score. |
+| **trajectory** / **`red_to_green_test_only`** | **Shipped (first slice).** The sequence red → test-only edit → green. The strongest signal. Walking back from a green run, every revision must have changed only test support files (`isTestSupport`: test files, test config, snapshots, test folders), and the latest run on the revision before them failed a test. Per run, not per test. |
+| **`TestIntegrity`** | **Shipped as plain functions** in `src/services/integrity.ts` (`compareTestFiles`, `countNotes`, `trajectoryNote`), called by the orchestrator; not a separate service. |
+| **`integrity` / `integrity.notes[]`** | **Shipped (first slice).** `{baseRevisionId, notes[]}` on `modify_test` (against the parent), `run_test` `mode:"all"` (against the base, below) and `send_code_diff` (the edit's notes plus the trajectory). Present only when there is a note. Each note has a `code`, the class as `pattern` (A, D, H, I), and `file`/`before`/`after`/`redRunId` where they apply. Never changes `ok`. |
+| **integrity base** | The revision a `mode:"all"` run's notes compare with: the last green revision before this one (for the primary runner), else the upload root. Same rule as fail-before's *before*. |
+| **risk score** | Deterministic and documented, and shown to the agent. The human report lists every finding whatever the score. Not shipped: no formula is settled yet. |
 | **`strict: true`** | Opt-in. Makes `ok` false only for an unjustified test-only edit that turned red to green. |
 | **`differential: true`** | Opt-in flag: run old tests on new code. |
 | **`baseRef`** | Optional on `upload_test`. The base becomes the git merge-base, so weakening from before the upload shows up. |
 | **`/v0/workspaces/:id/test-changes`** | Proposed reviewer endpoint (JSON + Markdown). |
+| **patch deletions in `deletedFiles`** | **Shipped (first slice).** A file a `patch` removes (a deletion, or a rename's old name) is now listed in `deletedFiles`, not only in `changedFiles`. |
