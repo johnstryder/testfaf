@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/johnstryder/testfaf/security/advisories/new
+    about: Report vulnerabilities privately through GitHub security advisories. Do not open a public issue.
+  - name: Contributing guide
+    url: https://github.com/johnstryder/testfaf/blob/main/CONTRIBUTING.md
+    about: Setup, tests and oracles, design docs, and commit style.

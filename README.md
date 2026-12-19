@@ -72,6 +72,10 @@ TESTFAF_API_TOKEN=... bun run src/cli.ts ci . --url http://127.0.0.1:8787 --shar
 - **`testfaf` (this repository)** is the standalone open-source tool for running test suites fast on your own hardware (laptop, bare-metal Linux server, self-hosted CI, or your own Cloudflare account). It contains no multi-tenant SaaS, billing, or hosted control-plane code.
 - **`testfaf.dev`** is a separate managed hosted service maintained outside this repository.
 
+## Contributing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for setup, tests and oracles, design docs, and commit style. The [CHANGELOG](./CHANGELOG.md) lists notable changes. Report security issues privately as described in [SECURITY.md](./SECURITY.md).
+
 ## License
 
 MIT
