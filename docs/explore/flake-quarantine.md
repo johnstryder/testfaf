@@ -1,6 +1,6 @@
 # Flake detection & quarantine — exploration
 
-Status: design only, no code changed. Date: 2026-12-18.
+Status: §6 step 2 shipped in #27 (doubtful reds rerun ×2, `flakeStatus` per shard); the rest is design only. Date: 2026-12-18, updated 2026-12-19.
 
 **The problem.** testfaf exists to give agents a fast, *deterministic* signal. A flaky test teaches an agent that "red" is negotiable. Once it learns that, it reruns until green, adds skips, or stops trusting real failures. Today testfaf makes this worse in two ways: it caches a lucky pass of a flaky test (since #13 it no longer caches failures), and it gives the agent no way to tell "known flake" from "you broke it".
 
@@ -28,7 +28,7 @@ Status: design only, no code changed. Date: 2026-12-18.
 - The cache key includes the *sorted file set* (`cache.ts:46`), so changing shard composition (a different `shards` value) gives a miss. That is good for detection, but it means a pass in one grouping says nothing about another grouping.
 - `snapshotHash` covers file contents, executable bits and in-project links (`fingerprint.ts:42-70`), and since #13 the cache key adds a fingerprint of linked folders such as `node_modules` (`fingerprint.ts:79-156`). It does not cover the rest of the environment (runtime version, image, time). The cache treats "same content" as "same outcome", and that equivalence is the thing flakes violate.
 - Side bug found while reading (fixed in #13): for `cargo-nextest` every bucket gets the full file list (`orchestrator.ts:251-254`) and partitions by `--partition count:i/n` (`detector.ts:703-704`). The cache key ignored `shardIndex/shardCount`, so **all nextest shards shared one cache key** and a warm run returned the same shard result N times. `computeKey` now includes `partition` (`orchestrator.ts:278`, `cache.ts:50`).
-- `AGENT.md:86` already tells agents to use `noCache` "when diagnosing flaky tests". So the workaround is documented and the feature is not.
+- ~~`AGENT.md:86` already tells agents to use `noCache` "when diagnosing flaky tests". So the workaround is documented and the feature is not.~~ `AGENT.md` now says to trust `flakeStatus` and not rerun.
 
 ---
 
@@ -92,7 +92,7 @@ Rules for the agent:
 - `ok` means **"you broke nothing"**. The agent never reruns to get green. testfaf has already done the reruns.
 - Add **`regression` vs. parent revision**. testfaf already tracks `parent_revision_id`, so "this passed before your edit" is the strongest signal an agent can get. A cheap version: on failure, look up history or the cache for the same test on the parent hash.
 - New tools: `flake_status(workspaceId, test?)` (read-only) and `propose_quarantine(test, reason)` (creates a pending item for a human, does not change `ok`).
-- Update `AGENT.md:86`: remove "use `noCache` for flaky tests" and replace it with "trust `flakeStatus`; do not rerun".
+- ~~Update `AGENT.md:86`: remove "use `noCache` for flaky tests" and replace it with "trust `flakeStatus`; do not rerun".~~ Done with §6 step 2.
 
 ---
 
@@ -116,7 +116,7 @@ The agent should not read a dashboard. Everything it needs goes in the `run_test
 ## 6. Recommended first slice
 
 1. ~~**Stop caching unconfirmed failures**, and fix the nextest cache-key bug.~~ Done in #13: only passes are cached, and the cache key includes the nextest `partition`. The "pinned red" problem is gone; "pinned green" (cache rule 3) is not.
-2. **Auto-rerun doubtful failing files ×2** (flake history or a green parent revision; file-level) and add `flakeStatus: failed | flaky | timeout` per shard. Still no per-test parsing.
+2. ~~**Auto-rerun doubtful failing files ×2** (flake history or a green parent revision; file-level) and add `flakeStatus: failed | flaky | timeout` per shard. Still no per-test parsing.~~ Done: a red shard is rerun as-is (same files, fresh sandbox) up to `FLAKE_RERUNS = 2` times, stopping at the first pass, when a file in it is in `flaky_files` or the parent revision is green and the file did not change in this revision (an edited or new test file has no baseline). Every failing shard gets `flakeStatus` and `attempts`. A `flaky` shard keeps `ok: false` and its first attempt's output, is never cached and does not mark the revision green, and each of its files gets a `flaky_files` row (file-level, so siblings too, as D1 accepts). Timeouts are not rerun. `flaky_files` is keyed on workspace until step 3 adds `repoId`.
 3. **Stable `repo_id`** on workspaces (from the git remote, or an explicit `repo` on `upload_test`), plus **`runs` + `shard_runs` history tables** (append-only, keyed on repo id + snapshot hash + file set + isolation, in the server's SQLite).
 4. **File-level quarantine** (applied with the admin token, auto-proposed by the system). Excluded from `ok` unless the diff touches it, still executed.
 5. **One dashboard page**: quarantine list with age plus a leaderboard plus the wasted-reruns counter, all from tables 3 and 4.
