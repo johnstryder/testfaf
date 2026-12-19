@@ -1,6 +1,6 @@
 # Flake detection & quarantine — exploration
 
-Status: §6 step 2 shipped on `feat/flake-status` (doubtful reds rerun ×2, `flakeStatus` per shard); the rest is design only. Date: 2026-12-18, updated 2026-12-19.
+Status: §6 step 2 shipped in #27 (doubtful reds rerun ×2, `flakeStatus` per shard); the rest is design only. Date: 2026-12-18, updated 2026-12-19.
 
 **The problem.** testfaf exists to give agents a fast, *deterministic* signal. A flaky test teaches an agent that "red" is negotiable. Once it learns that, it reruns until green, adds skips, or stops trusting real failures. Today testfaf makes this worse in two ways: it caches a lucky pass of a flaky test (since #13 it no longer caches failures), and it gives the agent no way to tell "known flake" from "you broke it".
 
