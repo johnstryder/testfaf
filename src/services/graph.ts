@@ -106,7 +106,7 @@ const CONFIG_FILE =
   /(?:^|\/)(?:[^/]*\.config\.(?:[cm]?[jt]s|json)|vitest\.(?:workspace|projects)\.(?:[cm]?[jt]s|json)|bunfig\.toml|\.[^/]*rc(?:\.(?:json|[cm]?js|ya?ml))?)$/;
 
 /** Runners whose tests reach the code through JS/TS imports, which is all the graph can read. */
-const GRAPH_RUNNERS = new Set<RunnerKind>(["bun", "vitest", "jest", "node-test"]);
+export const GRAPH_RUNNERS = new Set<RunnerKind>(["bun", "vitest", "jest", "node-test"]);
 
 /** Files that test runners load by themselves, without any import. */
 const LOADED_BY_RUNNER =

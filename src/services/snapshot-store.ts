@@ -114,6 +114,33 @@ export interface SnapshotStoreService {
     runner: RunnerKind,
   ) => Effect.Effect<ReadonlyArray<string> | null>;
 
+  /**
+   * The build without the fix, for fail-before: the closest strict ancestor that is green for
+   * `runner`, else the upload. `delta` is every file changed from there to `revision`. Null
+   * for the upload itself, which has nothing before it.
+   */
+  readonly beforeRevision: (
+    revision: RevisionRecord,
+    runner: RunnerKind,
+  ) => Effect.Effect<{ readonly before: RevisionRecord; readonly delta: ReadonlyArray<string> } | null>;
+
+  /**
+   * A synthetic revision: `before` with `after`'s copy of `paths` laid over it (a path gone
+   * from `after` is removed). It never becomes latest and is not counted as a revision of the
+   * workspace. The same `before`, `after` and `key` give back the same overlay.
+   */
+  readonly forkOverlay: (opts: {
+    readonly before: RevisionRecord;
+    readonly after: RevisionRecord;
+    readonly paths: ReadonlyArray<string>;
+    /** What else decided `paths`, such as the runner. */
+    readonly key: string;
+  }) => Effect.Effect<RevisionRecord, SnapshotStoreError>;
+
+  /** A remembered fail-before result for `key`, if any. */
+  readonly getFailBeforeMemo: (key: string) => Effect.Effect<unknown>;
+  readonly putFailBeforeMemo: (key: string, workspaceId: string, value: unknown) => Effect.Effect<void>;
+
   /** Records that every test of this revision is known to pass under `runner`. */
   readonly markGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<void>;
 
@@ -455,6 +482,22 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
     CREATE INDEX IF NOT EXISTS idx_runs_revision
       ON runs(revision_id, runner, mode, finished_at);
 
+    CREATE TABLE IF NOT EXISTS overlays (
+      overlay_revision_id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      before_revision_id TEXT NOT NULL,
+      after_revision_id TEXT NOT NULL,
+      overlay_key TEXT NOT NULL,
+      UNIQUE (after_revision_id, before_revision_id, overlay_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS fail_before_memo (
+      memo_key TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS shard_cache (
       cache_key TEXT PRIMARY KEY,
       result_json TEXT NOT NULL,
@@ -478,6 +521,10 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   }
   return db;
 };
+
+/** Revisions of a workspace, not counting fail-before overlays. */
+const REVISION_COUNT = `SELECT COUNT(*) AS n FROM revisions WHERE workspace_id = ?1
+  AND id NOT IN (SELECT overlay_revision_id FROM overlays WHERE workspace_id = ?1)`;
 
 export class TestfafDb extends Context.Service<TestfafDb, Database>()(
   "TestfafDb",
@@ -788,6 +835,112 @@ export const LocalSnapshotStoreLive = Layer.effect(
           return [...changed].sort();
         }),
 
+      beforeRevision: (revision, runner) =>
+        Effect.sync(() => {
+          const isGreen = db.query("SELECT 1 FROM green_runs WHERE revision_id = ?1 AND runner = ?2");
+          const load = db.query("SELECT * FROM revisions WHERE id = ?1 AND workspace_id = ?2");
+          const parentOf = (r: RevisionRecord) =>
+            r.parentRevisionId ? (load.get(r.parentRevisionId, r.workspaceId) as RevisionRow | null) : null;
+          const delta = new Set(revision.changedFiles);
+          let row = parentOf(revision);
+          if (!row) return null;
+          let current = rowToRevision(row);
+          while (!isGreen.get(current.revisionId, runner)) {
+            row = parentOf(current);
+            if (!row) break;
+            for (const file of current.changedFiles) delta.add(file);
+            current = rowToRevision(row);
+          }
+          return { before: current, delta: [...delta].sort() };
+        }),
+
+      forkOverlay: ({ before, after, paths, key }) =>
+        Effect.gen(function* () {
+          const known = db
+            .query(
+              `SELECT r.* FROM overlays o JOIN revisions r ON r.id = o.overlay_revision_id
+               WHERE o.after_revision_id = ?1 AND o.before_revision_id = ?2 AND o.overlay_key = ?3`,
+            )
+            .get(after.revisionId, before.revisionId, key) as RevisionRow | null;
+          if (known && Fs.existsSync(known.root_dir)) return rowToRevision(known);
+
+          const revisionId = `rev_${Crypto.randomBytes(6).toString("hex")}`;
+          const revDir = Path.join(workspacesRoot, before.workspaceId, revisionId);
+          const changedFiles = [...paths].sort();
+          const snapshotHash = yield* Effect.try({
+            try: () => {
+              cloneDirFast(before.rootDir, revDir);
+              for (const rel of changedFiles) {
+                const landed = ownPath(revDir, rel);
+                const dst = Path.join(revDir, landed);
+                const src = Path.join(after.rootDir, rel);
+                // Break the hardlink first, so before stays untouched.
+                Fs.rmSync(dst, { force: true });
+                if (Fs.statSync(src, { throwIfNoEntry: false })?.isFile()) {
+                  Fs.mkdirSync(Path.dirname(dst), { recursive: true });
+                  Fs.copyFileSync(src, dst, Fs.constants.COPYFILE_FICLONE);
+                }
+              }
+              return computeSnapshotHash(revDir).hash;
+            },
+            catch: (e) => {
+              Fs.rmSync(revDir, { recursive: true, force: true });
+              return new SnapshotStoreError({
+                operation: "forkOverlay",
+                message: e instanceof Error ? e.message : String(e),
+              });
+            },
+          });
+          const detected = yield* detector.detect(revDir, after.detected.chosen ? after.detected.kind : undefined);
+          const now = new Date().toISOString();
+          db.transaction(() => {
+            if (known) db.query("DELETE FROM overlays WHERE overlay_revision_id = ?1").run(known.id);
+            db.query(
+              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+            ).run(
+              revisionId,
+              before.workspaceId,
+              before.revisionId,
+              revDir,
+              snapshotHash,
+              JSON.stringify(changedFiles),
+              JSON.stringify(detected),
+              now,
+            );
+            db.query(
+              `INSERT INTO overlays (overlay_revision_id, workspace_id, before_revision_id, after_revision_id, overlay_key)
+               VALUES (?1, ?2, ?3, ?4, ?5)`,
+            ).run(revisionId, before.workspaceId, before.revisionId, after.revisionId, key);
+          })();
+          return {
+            workspaceId: before.workspaceId,
+            revisionId,
+            parentRevisionId: before.revisionId,
+            rootDir: revDir,
+            snapshotHash,
+            changedFiles,
+            detected,
+            createdAt: now,
+          };
+        }),
+
+      getFailBeforeMemo: (key) =>
+        Effect.sync(() => {
+          const row = db.query("SELECT result_json FROM fail_before_memo WHERE memo_key = ?1").get(key) as {
+            result_json: string;
+          } | null;
+          return row ? (JSON.parse(row.result_json) as unknown) : null;
+        }),
+
+      putFailBeforeMemo: (key, workspaceId, value) =>
+        Effect.sync(() => {
+          db.query(
+            `INSERT OR REPLACE INTO fail_before_memo (memo_key, workspace_id, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)`,
+          ).run(key, workspaceId, JSON.stringify(value), new Date().toISOString());
+        }),
+
       markGreen: (revision, runner) =>
         Effect.sync(() => {
           db.query(
@@ -851,7 +1004,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
             return yield* new WorkspaceNotFound({ workspaceId });
           }
           const countRow = db
-            .query("SELECT COUNT(*) AS n FROM revisions WHERE workspace_id = ?1")
+            .query(REVISION_COUNT)
             .get(workspaceId) as { n: number };
 
           return {
@@ -878,7 +1031,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
               .get(ws.latest_revision_id) as RevisionRow | null;
             if (!rev) continue;
             const countRow = db
-              .query("SELECT COUNT(*) AS n FROM revisions WHERE workspace_id = ?1")
+              .query(REVISION_COUNT)
               .get(ws.id) as { n: number };
             out.push({
               workspaceId: ws.id,
@@ -904,6 +1057,8 @@ export const LocalSnapshotStoreLive = Layer.effect(
           }
           db.query("DELETE FROM green_runs WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM runs WHERE workspace_id = ?1").run(workspaceId);
+          db.query("DELETE FROM overlays WHERE workspace_id = ?1").run(workspaceId);
+          db.query("DELETE FROM fail_before_memo WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM revisions WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM workspaces WHERE id = ?1").run(workspaceId);
           Fs.rmSync(Path.join(workspacesRoot, workspaceId), {

@@ -1,6 +1,8 @@
 # Fail-before / pass-after: engine side
 
-Status: exploration only, no code changed. Written 2026-12-18 and revised the same day after the Q&A (§6).
+Status: first slice shipped for **bun** (#30, 2026-12-19): per-test JUnit results, `forkOverlay`, the automatic
+before-run with signals 1 and 3, and the memo table. Still open: §7. Written 2026-12-18 and revised the same day
+after the Q&A (§6).
 Terms follow `docs/GLOSSARY.md`.
 
 **The idea.** When a revision adds or changes tests, also run those tests on the build *without* the fix. If a
@@ -151,3 +153,20 @@ tests that `passes_on_both` or to give `fails_correctly` more confidence.
 3. **Overlay contents:** fixtures, conftest, testdata and helpers are copied; snapshot files are not.
 4. *Defaults I set:* "before" = the last green revision (§2.1); the `expect` hint is optional (§2.4); verdicts are memoized per
    snapshot pair (§2.5).
+
+---
+
+## 7. What the first slice left for later (2026-12-19)
+
+- **Per-test results for vitest, jest and pytest.** Only bun asks for a JUnit report so far; other runners get
+  `failBefore.skipped: "unsupported_runner"`. jest can use `--json` (its normal output goes to stderr), vitest a
+  second `junit` reporter, pytest `--junitxml`, each written to a temp file and printed after the run the way bun's is.
+- **Signal 2 (where it failed).** bun's JUnit `<failure>` for an assertion carries no stack frame, so the place
+  of the failing assertion inside the added hunk is not checked yet.
+- **Signal 4, the `expect` hint**, and `againstRevisionId` on `run_test` (§2.1).
+- **Judging unchanged test IDs inside a changed file** by hunk overlap (§2.2 step 4): every test in a changed
+  test file is judged for now.
+- **Running the before-side in parallel with the after-run.** It runs after the suite, so it adds its time to
+  `wallTimeMs` on runs that select a changed test file (only the first time: the memo answers repeats).
+- **Flake analytics from the rerun (§3)**: the rerun only labels `flaky_on_before`; nothing is recorded.
+

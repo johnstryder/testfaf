@@ -5,6 +5,7 @@ Every term testfaf uses, what it means, and whether it exists yet.
 - **main**: in the code on `main` (as of PR #13 and the Cloudflare commits, 2026-12-18).
 - **#13**: on `main`, new in PR #13 (the stack of #3–#12).
 - **proposed**: only in a design doc under `docs/explore/`. No code yet.
+- **#30**: on the `feat/fail-before-pass-after` branch: the first slice of fail-before / pass-after (bun only).
 
 Citations name a symbol and its file, not a line number, so they survive edits.
 
@@ -17,7 +18,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **workspace** (`workspaceId`, `ws_…`) | main | One uploaded project. Holds a chain of revisions. Made by `upload_test`, deleted by `deleteWorkspace` or the workspace GC. For now, one workspace is also one **session** (see §9). |
 | **revision** (`revisionId`) | main | A full, immutable directory snapshot of the workspace at one point. Every edit forks a new revision from a parent (`parentRevisionId`); the base is never touched. Built as a hardlink/reflink clone (`cloneDirFast`, `snapshot-store.ts`). |
 | **root revision** | main | The revision made by the upload. Its `changedFiles` is empty. |
-| **latest** (`latestRevisionId`) | main | The newest revision of a workspace. Every new revision becomes latest. |
+| **latest** (`latestRevisionId`) | main | The newest revision of a workspace. Every new revision becomes latest, except a fail-before **overlay** (#30). |
 | **`snapshotHash`** | main / #13 | Hash of everything a test can see in a revision: every file, whether it is executable, and where in-project links point (`computeSnapshotHash`, `fingerprint.ts`). |
 | **`linkedFingerprint`** / `linked` | #13 | Hash of what a revision only *links* to, such as `node_modules`, using sizes and times, not contents. Read before every run because installed packages can change after upload. `null` means something was unreadable, and then no cached result may answer (`fingerprint.ts`). Tool caches such as `.vite`, `.pytest_cache` and `Testing` are ignored. |
 | **`detected`** | main | What the detector found on upload: the runner, the test files (`detected.testFiles`) and, in polyglot repos, `suites[]`. Since #15, `all` and `affected` run **every** detected suite, not just the primary. |
@@ -33,7 +34,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`send_code_diff`** | #13 | `modify_test` + `run_test` in one call. Takes a unified `diff`, an optional `baseRevisionId` and `mode` (`affected` by default, or `all`). Returns the new `revisionId`, `applyMs`, `ok` (= `run.ok`) and the full `run`. MCP tool and `POST /v0/send_code_diff`. |
 | **`testfaf ci`** | #13 (#9/#11) | CLI command (`runRemoteCi`, `src/ci.ts`). Collects the working tree (limits: 2 MiB per file, 15 MiB total, 20k files), uploads it to a remote testfaf, runs, prints the result and cleans up the workspace unless `keepWorkspace`. |
 | **GitHub Action** (`action.yml`) | #13 | Wraps `testfaf ci`. Writes a job summary (`formatGithubSummary`), error annotations (`formatGithubAnnotations`) and outputs (`emitGithubActionsOutputs`). The token is passed by env, and test output cannot issue Actions commands. |
-| **oracle** (`oracles/*.oracle.ts`) | #13 | An executable spec. It states numbered **LAWs** (e.g. cache LAW 1, "no stale result"), runs the real server against the real tests and checks the laws. Each oracle names its authority (you, with a date). Oracles exist for `affected`, `cache`, `cpp`, `edits` and `no-tests`. |
+| **oracle** (`oracles/*.oracle.ts`) | #13 | An executable spec. It states numbered **LAWs** (e.g. cache LAW 1, "no stale result"), runs the real server against the real tests and checks the laws. Each oracle names its authority (you, with a date). Oracles exist for `affected`, `cache`, `cpp`, `edits`, `no-tests` and (#30) `fail-before`. |
 
 ## 3. Run modes and selection
 
@@ -57,8 +58,9 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`partitionIntoShards`** | main | Deals files round-robin (`idx % count`) in detector order and ignores durations. |
 | **shard count** | main | `min(req.shards ?? maxConcurrency, maxConcurrency, selected tests)`. `maxConcurrency` defaults to the **local** CPU count, even for remote backends. `cargo-test`, `zig-test`, `ctest` and `gtest` always get 1 shard (`supportsShardingFor`); ctest runs `-j` inside it. |
 | **splits itself** / **`partition`** | #13 | `cargo-nextest` gets the full file list in every shard and split it themselves (`--partition count:i/N`). `partition` (`"i/N"`) goes into the cache key so the shards no longer collide (this was the nextest cache bug). |
-| **cache key** (`computeKey`, `cache.ts`) | #13 | sha256 of `{v:3, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`. Any change to a shard's file set is a cache miss. |
+| **cache key** (`computeKey`, `cache.ts`) | #13 | sha256 of `{v:4, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`. Any change to a shard's file set is a cache miss. |
 | **`allFiles`** | #13 | False when the caller picked only some files. Some runners run less then, so it is part of the key. |
+| **`ShardResult.tests`** | #30 | Each test case of a shard (`id`, `file`, `name`, `status`, failure `kind`, `message` ≤300 chars, `line`), read from the runner's JUnit report (`parseJunit`, `test-report.ts`). Only bun so far: its shard command writes the report to a temp file and prints it after its own output, and the report is taken off `stdout`. A file that fails to load has no test cases. |
 | **`shard_cache`** | main | The only table of shard results: one row per cache key, overwritten (`INSERT OR REPLACE`). It holds **no history**. |
 | **only passes are cached** | #13 | Failed or timed-out shards are never cached, so a flaky failure can clear on the next run (cache oracle LAW 3). |
 | **exit 124** | main | The timeout convention. A timed-out shard reports exit code 124 and `timedOut: true`. |
@@ -141,14 +143,19 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Meaning |
 |---|---|
+**Shipped in #30 for bun** (rows marked *proposed* are not yet).
+
+| Term | Meaning |
+|---|---|
 | **fail-before / pass-after** | Prove a new regression test guards the fix: it must pass **after** and fail **before**. |
-| **before / after** | *after* is the revision being run. *before* is the build without the fix: by default, the last green revision on the chain (where `changesSinceGreen` stops), with the upload root as fallback. |
-| **`testDelta` / `srcDelta`** | Changed files that are tests or test-support files / the rest. An empty `srcDelta` gives `no_source_change`. |
-| **overlay** / **`forkOverlay`** | A *synthetic* revision: *before*'s source plus *after*'s tests. It never becomes `latest`. |
-| **test verdict** | `fails_correctly` (fails before on an assertion, in the right place), `passes_on_both` (doesn't guard the change), `fails_wrong_reason`, `errors_on_before` (won't compile or collect, or a snapshot-only failure, so no conclusion), `fails_after`, `flaky_on_before`. Analytics labels only: never affects `ok`. This is the only place "verdict" is used. |
-| **`expect`** | Optional hint of the failure message the test should produce. The strongest signal. |
-| **`failBefore`** | Proposed optional block on `run_test` with the test verdicts, computed automatically. Replaces the dropped `verify_tests` tool idea. |
-| **diff-scoped mutation** | Mutate only `srcDelta` lines and check the new tests catch it. A later step. |
+| **before / after** | *after* is the revision being run. *before* is the build without the fix: the closest **strict ancestor** that is green for the runner (`beforeRevision`, `snapshot-store.ts`), with the upload root as fallback. A strict ancestor, so a second `run_test` of an already green revision keeps the same *before*. *(proposed: `againstRevisionId` to override it.)* |
+| **`testDelta` / `srcDelta`** | Changed files from *before* to *after* that are tests or test-support files (detected test files, `conftest.py`, files under `test/`, `tests/`, `__tests__/`, `fixtures/`, `testdata/` and the like, `test-utils.*`-style helpers) / the rest. Snapshot files are in neither and never copied (`splitDelta`, `fail-before.ts`). An empty `srcDelta` gives `skipped: "no_source_change"`. |
+| **overlay** / **`forkOverlay`** | A *synthetic* revision: *before*'s source plus *after*'s `testDelta`. It never becomes `latest`, is not counted in `revisionCount`, and is reused for the same (*before*, *after*, runner) via the `overlays` table. |
+| **test verdict** | `fails_correctly` (fails before on an assertion), `passes_on_both` (doesn't guard the change), `fails_wrong_reason` (a crash, `TypeError` or timeout), `errors_on_before` (won't load, missing symbol, skipped, or a snapshot-only failure, so no conclusion), `fails_after`, `flaky_on_before` (failed on before, passed on the one rerun). With `confidence` (`fails_correctly` is `medium` when the test's import closure reaches a `srcDelta` file, else `low`) and a `reason`. Analytics labels only: never affects `ok`. This is the only place "verdict" is used (`classifyTest`, `fail-before.ts`). *(proposed: signal 2, the failing assertion's place in the added hunk.)* |
+| **`expect`** | *Proposed.* Optional hint of the failure message the test should produce. The strongest signal. |
+| **`failBefore`** | Optional block on `run_test`, on each `suites[]` entry and, for the primary suite, at the top: `before`, `overlayRevisionId`, `testDelta`, `srcDelta`, `tests[]`, and `skipped` (`no_source_change`, `unsupported_runner`, `before_run_failed`) when nothing was judged. Computed automatically when a run selects a `testDelta` test file. Replaces the dropped `verify_tests` tool idea. |
+| **`fail_before_memo`** | Table of *before*-side results per (*before* `snapshotHash`, overlay `snapshotHash`, runner, `linked`, filter, files), so asking again does not rerun the old build. `noCache` skips reading it. It holds no history of verdicts. |
+| **diff-scoped mutation** | *Proposed.* Mutate only `srcDelta` lines and check the new tests catch it. A later step. |
 
 ### flake-quarantine.md
 
