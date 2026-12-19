@@ -15,6 +15,8 @@ import {
 import { SandboxBackend } from "../sandbox/backend.ts";
 import type {
   DetectedRunner,
+  Integrity,
+  IntegrityNote,
   DetectedSuite,
   IsolationMode,
   ModifyTestRequest,
@@ -34,6 +36,7 @@ import { ResultCache } from "./cache.ts";
 import { matchedNoTests, RunnerDetector } from "./detector.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { DependencyGraph } from "./graph.ts";
+import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
 import { type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 
 export interface TestOrchestratorService {
@@ -421,6 +424,79 @@ export const TestOrchestratorLive = Layer.effect(
         return result;
       });
 
+    const integrityOf = (baseRevisionId: string, notes: Array<IntegrityNote>): Integrity | undefined =>
+      notes.length > 0 ? { baseRevisionId, notes } : undefined;
+
+    /** The red -> test-only edit -> green trajectory ending at `rev`, which just went green. */
+    const trajectory = (rev: RevisionRecord): Effect.Effect<IntegrityNote | null> =>
+      Effect.gen(function* () {
+        const chain = yield* store.revisionChain(rev);
+        const links = [];
+        for (const r of chain) {
+          links.push({
+            revisionId: r.revisionId,
+            changedFiles: r.changedFiles,
+            testFiles: testFilesOf(r.detected),
+            runs: yield* store.runsOf(r.revisionId),
+          });
+        }
+        return trajectoryNote(links);
+      });
+
+    /**
+     * Findings for a full run of `rev`: compared with the last green revision before it (else
+     * the upload), the base's last full run of each suite, the trajectory and a narrowing filter.
+     */
+    const runIntegrity = (
+      rev: RevisionRecord,
+      req: RunTestRequest,
+      results: ReadonlyArray<SuiteRunResult>,
+    ): Effect.Effect<Integrity | undefined> =>
+      Effect.gen(function* () {
+        const chain = yield* store.revisionChain(rev);
+        let base = chain[chain.length - 1]!;
+        const changed = new Set<string>();
+        for (let i = 0; i < chain.length - 1; i++) {
+          for (const f of chain[i]!.changedFiles) changed.add(f);
+          if (yield* store.isGreen(chain[i + 1]!.revisionId, rev.detected.kind)) {
+            base = chain[i + 1]!;
+            break;
+          }
+        }
+
+        const notes: Array<IntegrityNote> = [];
+        const filtered = req.filter !== undefined;
+        if (filtered) {
+          notes.push({
+            code: "gate_narrowed",
+            pattern: "I",
+            message: `This all run used filter "${req.filter}", so it is not the whole suite.`,
+          });
+        }
+        if (!filtered && results.every((r) => r.ok)) {
+          const note = yield* trajectory(rev);
+          if (note) notes.push(note);
+        }
+        if (!filtered && base.revisionId !== rev.revisionId) {
+          const baseRuns = yield* store.runsOf(base.revisionId);
+          for (const r of results) {
+            const full = baseRuns.find((b) => b.runner === r.runner && b.mode === "all" && !b.filtered);
+            if (full) notes.push(...countNotes(full, r));
+          }
+        }
+        notes.push(
+          ...compareTestFiles({
+            baseDir: base.rootDir,
+            headDir: rev.rootDir,
+            baseTests: testFilesOf(base.detected),
+            headTests: testFilesOf(rev.detected),
+            paths: [...changed],
+            baseRevisionId: base.revisionId,
+          }),
+        );
+        return integrityOf(base.revisionId, notes);
+      });
+
     const service: TestOrchestratorService = {
       uploadTest: (req) =>
         Effect.gen(function* () {
@@ -460,6 +536,18 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.patch !== undefined ? { patch: req.patch } : {}),
             ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
           });
+          const parent = yield* store.getRevision(req.workspaceId, modified.parentRevisionId);
+          const integrity = integrityOf(
+            parent.revisionId,
+            compareTestFiles({
+              baseDir: parent.rootDir,
+              headDir: modified.revision.rootDir,
+              baseTests: testFilesOf(parent.detected),
+              headTests: testFilesOf(modified.revision.detected),
+              paths: modified.changedFiles,
+              baseRevisionId: parent.revisionId,
+            }),
+          );
 
           return {
             workspaceId: req.workspaceId,
@@ -470,6 +558,7 @@ export const TestOrchestratorLive = Layer.effect(
             deletedFiles: modified.deletedFiles,
             detected: modified.revision.detected,
             durationMs: Math.round(performance.now() - startedAt),
+            ...(integrity ? { integrity } : {}),
           };
         }),
 
@@ -494,6 +583,7 @@ export const TestOrchestratorLive = Layer.effect(
             results.push(yield* runSuite(runId, rev, suite, req, mode, isolation, timeoutMs));
           }
 
+          const integrity = mode === "all" ? yield* runIntegrity(rev, req, results) : undefined;
           const primary = results[0]!;
           const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
           const failing = results.filter((r) => !r.ok && r.message !== undefined);
@@ -525,6 +615,7 @@ export const TestOrchestratorLive = Layer.effect(
             summedShardMs: sum((r) => r.summedShardMs),
             shards: results.flatMap((r) => r.shards),
             suites: results,
+            ...(integrity ? { integrity } : {}),
           };
         }),
 
@@ -555,6 +646,14 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
           });
 
+          const notes = [...(applied.integrity?.notes ?? [])];
+          if (run.ok && req.filter === undefined) {
+            const rev = yield* store.getRevision(req.workspaceId, applied.revisionId);
+            const note = yield* trajectory(rev);
+            if (note) notes.unshift(note);
+          }
+          const integrity = integrityOf(applied.parentRevisionId, notes);
+
           return {
             workspaceId: req.workspaceId,
             revisionId: applied.revisionId,
@@ -564,6 +663,7 @@ export const TestOrchestratorLive = Layer.effect(
             ok: run.ok,
             applyMs: applied.durationMs,
             run,
+            ...(integrity ? { integrity } : {}),
           };
         }),
     };
