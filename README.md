@@ -24,7 +24,7 @@ bun run serve
 
 ## CI & GitHub Actions
 
-Attach `testfaf` to any public or private repository in GitHub Actions with `action.yml`:
+Add `testfaf` to any public or private repository in GitHub Actions with `action.yml`. With no `url`, the Action starts a `testfaf` server inside the runner on `127.0.0.1`, shards across the runner's CPUs, and keeps the shard cache between runs with `actions/cache`, so there is no server to set up:
 
 ```yaml
 name: Tests
@@ -36,11 +36,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: johnstryder/testfaf@main
+```
+
+To shard across more hardware than one runner, point the Action at your own `testfaf` server (self-hosted, or your own Cloudflare account):
+
+```yaml
+      - uses: johnstryder/testfaf@main
         with:
           url: ${{ vars.TESTFAF_URL }}
           token: ${{ secrets.TESTFAF_API_TOKEN }}
           shards: 16
 ```
+
+In local mode, `shards` defaults to the runner's CPU count, `local-port` (default `8787`) picks the loopback port, and `local-cache: false` turns off the `actions/cache` save and restore. Set `no-cache: true` to skip the shard cache altogether.
 
 Or run the remote CI client directly from any CI provider (GitLab CI, Buildkite, CircleCI, local terminal) against your `testfaf` server:
 
