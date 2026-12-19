@@ -33,6 +33,8 @@ export interface SandboxExecResult {
   readonly stderr: string;
   readonly durationMs: number;
   readonly timedOut: boolean;
+  /** `performance.now()` when the isolation was up and the command started, when known. */
+  readonly readyAt?: number;
 }
 
 export interface SandboxBackendService {
@@ -81,6 +83,7 @@ const runSpawnWithTimeout = async (
     };
   }
 
+  const readyAt = performance.now();
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
@@ -105,6 +108,7 @@ const runSpawnWithTimeout = async (
       ),
       durationMs: Math.round(performance.now() - startedAt),
       timedOut,
+      readyAt,
     };
   } finally {
     clearTimeout(timer);

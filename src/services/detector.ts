@@ -22,6 +22,62 @@ export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: num
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(output)) ||
   (runner === "pytest" && exitCode === 5);
 
+const round2 = (ms: number) => Math.round(ms * 100) / 100;
+const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
+
+/**
+ * How long each of a shard's files took, in ms, from the runner's own report. Only `bun`
+ * (the sum of each file's test times), `vitest` (each file line) and `go-test` (each package
+ * line) report it; any other runner, or a report without it, gives `{}`. Only `files` appear.
+ */
+export const parseFileTimings = (
+  runner: RunnerKind,
+  stdout: string,
+  stderr: string,
+  files: ReadonlyArray<string>,
+): Record<string, number> => {
+  const ours = new Set(files);
+  const out: Record<string, number> = {};
+  const add = (file: string, ms: number) => {
+    if (ours.has(file) && Number.isFinite(ms)) out[file] = round2((out[file] ?? 0) + ms);
+  };
+  const lines = Bun.stripANSI(`${stdout}\n${stderr}`).split("\n");
+
+  if (runner === "bun") {
+    // "a.test.ts:" starts a file; "(pass) name [30.31ms]" is one of its tests.
+    let current: string | null = null;
+    for (const line of lines) {
+      const header = line.match(/^(\S.*\.[cm]?[jt]sx?):$/);
+      if (header) {
+        current = header[1]!;
+        continue;
+      }
+      const t = line.match(/^\((?:pass|fail)\) .* \[([\d.]+)(ms|s)\]$/);
+      if (t && current !== null) add(current, toMs(t[1]!, t[2]!));
+    }
+  } else if (runner === "vitest") {
+    // " ✓ test/a.test.ts (2 tests) 31ms", " ❯ test/b.test.ts (2 tests | 1 failed) 1.20s"
+    for (const line of lines) {
+      const m = line.match(/^ [✓❯×↓] (?:\|[^|]+\| )?(\S+) \(\d+ tests?[^)]*\) ([\d.]+)(ms|s)\s*$/);
+      if (m) add(m[1]!, toMs(m[2]!, m[3]!));
+    }
+  } else if (runner === "go-test") {
+    // "ok  \texample.com/m/pkg\t0.153s" or "FAIL\texample.com/m/pkg\t0.012s"; "(cached)" took no time.
+    const dirs = files.filter((f) => f !== "./").map((f) => [f, f.replace(/^\.\//, "").replace(/\/$/, "")] as const);
+    for (const line of lines) {
+      const m = line.match(/^(?:ok|FAIL)\s+(\S+)\s+([\d.]+)s\b/);
+      if (!m) continue;
+      const pkg = m[1]!;
+      const match = dirs
+        .filter(([, d]) => pkg === d || pkg.endsWith(`/${d}`))
+        .sort((a, b) => b[1].length - a[1].length)[0];
+      const file = match?.[0] ?? (ours.has("./") && out["./"] === undefined ? "./" : null);
+      if (file !== null) add(file, toMs(m[2]!, "s"));
+    }
+  }
+  return out;
+};
+
 export interface RunnerDetectorService {
   readonly detect: (
     rootDir: string,
@@ -660,10 +716,13 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "bun": {
       const cmd = ["bun", "test", ...files];
       if (filter) cmd.push("-t", filter);
-      return { cmd, env };
+      // Bun hides passing tests when it thinks an agent reads its output. testfaf reads it, and
+      // needs each test's time for the per-file durations (`parseFileTimings`).
+      return { cmd, env: { ...env, CLAUDECODE: "0", AGENT: "0" } };
     }
     case "vitest": {
-      const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", ...files];
+      // The default reporter prints each file's time, even when vitest thinks an agent is reading.
+      const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", "--reporter=default", ...files];
       if (filter) cmd.push("-t", filter);
       return { cmd, env };
     }
