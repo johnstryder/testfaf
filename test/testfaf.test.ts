@@ -304,6 +304,99 @@ describe("RunnerDetector auto-detection", () => {
       }).pipe(Effect.provide(RunnerDetectorLive)),
     );
   });
+
+  test("parses outputs for bun, go-test, cargo-nextest, cargo-test, and gradle", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const d = yield* RunnerDetector;
+
+        // bun
+        expect(
+          d.parseOutput(
+            "bun",
+            "bun test v1.3.5\n\ntest/a.test.ts:\n✓ adds numbers [0.12ms]\n» skips one\n\n 1 pass\n 1 skip\n 1 expect() calls\nRan 2 tests across 1 file. [15.00ms]\n",
+            "",
+            0,
+          ),
+        ).toEqual({ passed: 1, failed: 0, skipped: 1 });
+        expect(
+          d.parseOutput(
+            "bun",
+            " 2 pass\n 1 fail\n 3 expect() calls\nRan 3 tests across 1 file. [20.00ms]\n",
+            "",
+            1,
+          ),
+        ).toEqual({ passed: 2, failed: 1, skipped: 0 });
+
+        // go-test
+        expect(
+          d.parseOutput(
+            "go-test",
+            "=== RUN   TestOne\n--- PASS: TestOne (0.00s)\n=== RUN   TestTwo\n--- PASS: TestTwo (0.00s)\nPASS\nok  \texample.com/calc\t0.004s\n",
+            "",
+            0,
+          ),
+        ).toEqual({ passed: 2, failed: 0, skipped: 0 });
+        expect(
+          d.parseOutput(
+            "go-test",
+            "=== RUN   TestAdd\n--- PASS: TestAdd (0.00s)\n=== RUN   TestSub\n--- FAIL: TestSub (0.00s)\n    calc_test.go:12: expected 2, got 3\n=== RUN   TestPending\n--- SKIP: TestPending (0.00s)\nFAIL\nexit status 1\n",
+            "",
+            1,
+          ),
+        ).toEqual({ passed: 1, failed: 1, skipped: 1 });
+
+        // cargo-nextest
+        expect(
+          d.parseOutput(
+            "cargo-nextest",
+            "",
+            "    Starting 3 tests across 1 binary\n        PASS [   0.004s] bench::t_1 test_case_1\n        PASS [   0.003s] bench::t_2 test_case_2\n        SKIP [   0.000s] bench::t_3 test_case_3\n────────────\n     Summary [   0.010s] 2 tests run: 2 passed, 1 skipped\n",
+            0,
+          ),
+        ).toEqual({ passed: 2, failed: 0, skipped: 1 });
+        expect(
+          d.parseOutput(
+            "cargo-nextest",
+            "",
+            "    Starting 3 tests across 1 binary\n        PASS [   0.004s] bench::t_1 test_case_1\n        FAIL [   0.012s] bench::t_2 test_case_2\n────────────\n     Summary [   0.020s] 2 tests run: 1 passed, 1 failed, 1 skipped\n",
+            100,
+          ),
+        ).toEqual({ passed: 1, failed: 1, skipped: 1 });
+
+        // cargo-test
+        expect(
+          d.parseOutput(
+            "cargo-test",
+            "running 4 tests\ntest result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+            "",
+            101,
+          ),
+        ).toEqual({ passed: 2, failed: 1, skipped: 1 });
+
+        // gradle (with testLogging and without testLogging)
+        expect(
+          d.parseOutput(
+            "gradle",
+            "> Task :test\ncom.example.AppTest > testAdd() PASSED\ncom.example.AppTest > testSub() PASSED\ncom.example.AppTest > testSkip() SKIPPED\n\nBUILD SUCCESSFUL in 2s\n",
+            "",
+            0,
+          ),
+        ).toEqual({ passed: 2, failed: 0, skipped: 1 });
+        expect(
+          d.parseOutput(
+            "gradle",
+            "> Task :test\ncom.example.AppTest > testAdd() PASSED\ncom.example.AppTest > testFail() FAILED\n",
+            "FAILURE: Build failed with an exception.\n",
+            1,
+          ),
+        ).toEqual({ passed: 1, failed: 1, skipped: 0 });
+        expect(
+          d.parseOutput("gradle", "> Task :test\n\nBUILD SUCCESSFUL in 1s\n", "", 0),
+        ).toEqual({ passed: 1, failed: 0, skipped: 0 });
+      }).pipe(Effect.provide(RunnerDetectorLive)),
+    );
+  });
 });
 
 describe("testfaf HTTP + MCP end-to-end", () => {
