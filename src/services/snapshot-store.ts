@@ -185,11 +185,31 @@ export interface SnapshotStoreService {
   /** Forgets that this revision was green under `runner`: a full run of it failed. */
   readonly unmarkGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<void>;
 
+  /** Whether this revision is proven green under `runner`. */
+  readonly isGreen: (revisionId: string, runner: RunnerKind) => Effect.Effect<boolean>;
+
   /**
    * Test files that escaped an `affected` selection of `runner` on this revision or on an
    * ancestor since the closest green one: the same chain `changesSinceGreen` walks.
    */
   readonly escapedSinceGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<Array<string>>;
+
+  /**
+   * Flake history: the subset of `files` that have flipped red to green on a rerun of the same
+   * content in this workspace under `runner`.
+   */
+  readonly flakyFiles: (
+    workspaceId: string,
+    runner: RunnerKind,
+    files: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlySet<string>>;
+
+  /** Records a red-to-green flip of a shard holding `files` (file-level, so every file of it). */
+  readonly recordFlip: (
+    workspaceId: string,
+    runner: RunnerKind,
+    files: ReadonlyArray<string>,
+  ) => Effect.Effect<void>;
 
   /** Appends one suite's part of a `run_test` call to the `runs` log. */
   readonly recordRun: (run: RunRecord) => Effect.Effect<void>;
@@ -199,6 +219,12 @@ export interface SnapshotStoreService {
     revisionId: string,
     runner: RunnerKind,
   ) => Effect.Effect<{ readonly runId: string; readonly selected: ReadonlyArray<string> } | null>;
+
+  /** The revision and its ancestors back to the upload, newest first. */
+  readonly revisionChain: (revision: RevisionRecord) => Effect.Effect<Array<RevisionRecord>>;
+
+  /** Every logged run row of a revision, one per suite, newest first. */
+  readonly runsOf: (revisionId: string) => Effect.Effect<Array<RunRecord>>;
 
   readonly getWorkspaceSummary: (
     workspaceId: string,
@@ -468,6 +494,50 @@ const rowToRevision = (row: RevisionRow): RevisionRecord => ({
   createdAt: row.created_at,
 });
 
+interface RunRow {
+  run_id: string;
+  runner: string;
+  workspace_id: string;
+  revision_id: string;
+  snapshot_hash: string;
+  mode: string;
+  isolation: string;
+  filtered: number;
+  ok: number;
+  coverage: string;
+  reason: string;
+  selected_json: string;
+  total_tests: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  started_at: string;
+  finished_at: string;
+  escaped_json: string | null;
+}
+
+const rowToRun = (row: RunRow): RunRecord => ({
+  runId: row.run_id,
+  workspaceId: row.workspace_id,
+  revisionId: row.revision_id,
+  snapshotHash: row.snapshot_hash,
+  runner: row.runner as RunnerKind,
+  mode: row.mode as RunMode,
+  isolation: row.isolation as IsolationMode,
+  filtered: row.filtered === 1,
+  ok: row.ok === 1,
+  coverage: row.coverage as SelectionCoverage,
+  reason: row.reason,
+  selected: JSON.parse(row.selected_json) as Array<string>,
+  totalTests: row.total_tests,
+  passed: row.passed,
+  failed: row.failed,
+  skipped: row.skipped,
+  startedAt: row.started_at,
+  finishedAt: row.finished_at,
+  escaped: row.escaped_json ? (JSON.parse(row.escaped_json) as Array<string>) : [],
+});
+
 export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   Fs.mkdirSync(cfg.dataDir, { recursive: true });
   const db = new Database(Path.join(cfg.dataDir, "testfaf.db"), {
@@ -545,6 +615,15 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       workspace_id TEXT NOT NULL,
       result_json TEXT NOT NULL,
       created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS flaky_files (
+      workspace_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      flips INTEGER NOT NULL,
+      last_flip_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, runner, file)
     );
 
     -- LPT input: a moving average of each file's duration, per repoId and runner. Not a history.
@@ -797,7 +876,14 @@ export const LocalSnapshotStoreLive = Layer.effect(
                   stderr: patchRes.stderr.trim(),
                 });
               }
-              for (const p of pathsInPatch(opts.patch)) changedSet.add(landed.get(p) ?? p);
+              for (const p of pathsInPatch(opts.patch)) {
+                const path = landed.get(p) ?? p;
+                changedSet.add(path);
+                // A path the patch removed (a deletion, or a rename's old name) is a deleted file.
+                if (Fs.existsSync(Path.join(base.rootDir, path)) && !Fs.existsSync(Path.join(revDir, path))) {
+                  deletedFiles.push(path);
+                }
+              }
             }
 
             if (opts.files) {
@@ -1044,6 +1130,13 @@ export const LocalSnapshotStoreLive = Layer.effect(
           db.query("DELETE FROM green_runs WHERE revision_id = ?1 AND runner = ?2").run(revision.revisionId, runner);
         }),
 
+      isGreen: (revisionId, runner) =>
+        Effect.sync(
+          () =>
+            db.query("SELECT 1 FROM green_runs WHERE revision_id = ?1 AND runner = ?2").get(revisionId, runner) !==
+            null,
+        ),
+
       escapedSinceGreen: (revision, runner) =>
         Effect.sync(() => {
           const escaped = new Set<string>();
@@ -1063,6 +1156,24 @@ export const LocalSnapshotStoreLive = Layer.effect(
             current = parent ? rowToRevision(parent) : null;
           }
           return [...escaped].sort();
+        }),
+
+      flakyFiles: (workspaceId, runner, files) =>
+        Effect.sync(() => {
+          const known = db.query("SELECT 1 FROM flaky_files WHERE workspace_id = ?1 AND runner = ?2 AND file = ?3");
+          return new Set(files.filter((f) => known.get(workspaceId, runner, f) !== null));
+        }),
+
+      recordFlip: (workspaceId, runner, files) =>
+        Effect.sync(() => {
+          const at = new Date().toISOString();
+          const flip = db.query(
+            `INSERT INTO flaky_files (workspace_id, runner, file, flips, last_flip_at) VALUES (?1, ?2, ?3, 1, ?4)
+             ON CONFLICT (workspace_id, runner, file) DO UPDATE SET flips = flips + 1, last_flip_at = ?4`,
+          );
+          db.transaction(() => {
+            for (const file of files) flip.run(workspaceId, runner, file, at);
+          })();
         }),
 
       recordRun: (run) =>
@@ -1106,6 +1217,29 @@ export const LocalSnapshotStoreLive = Layer.effect(
             .get(revisionId, runner) as { run_id: string; selected_json: string } | null;
           return row ? { runId: row.run_id, selected: JSON.parse(row.selected_json) as Array<string> } : null;
         }),
+
+      revisionChain: (revision) =>
+        Effect.sync(() => {
+          const load = db.query("SELECT * FROM revisions WHERE id = ?1 AND workspace_id = ?2");
+          const chain = [revision];
+          let current = revision;
+          while (current.parentRevisionId) {
+            const parent = load.get(current.parentRevisionId, current.workspaceId) as RevisionRow | null;
+            if (!parent) break;
+            current = rowToRevision(parent);
+            chain.push(current);
+          }
+          return chain;
+        }),
+
+      runsOf: (revisionId) =>
+        Effect.sync(() =>
+          (
+            db
+              .query("SELECT * FROM runs WHERE revision_id = ?1 ORDER BY finished_at DESC, rowid DESC")
+              .all(revisionId) as Array<RunRow>
+          ).map(rowToRun),
+        ),
 
       getWorkspaceSummary: (workspaceId) =>
         Effect.gen(function* () {
@@ -1177,6 +1311,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           db.query("DELETE FROM runs WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM overlays WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM fail_before_memo WHERE workspace_id = ?1").run(workspaceId);
+          db.query("DELETE FROM flaky_files WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM revisions WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM workspaces WHERE id = ?1").run(workspaceId);
           Fs.rmSync(Path.join(workspacesRoot, workspaceId), {

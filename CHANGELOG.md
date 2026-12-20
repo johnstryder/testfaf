@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to testfaf are recorded in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+Nothing has been released or tagged yet. Everything below will ship as **0.1.0**, the version in `package.json`. It is backfilled from the git history up to 2026-12-18.
+
+### Added
+
+- **Test execution API and MCP server** built on Effect v4, TypeScript and Bun: `POST /v0/upload_test`, `POST /v0/modify_test`, `POST /v0/run_test`, `GET /health`, `GET /openapi.json`, and a Streamable HTTP JSON-RPC MCP endpoint at `POST /mcp`.
+- Immutable revisions: every edit forks a new revision as a hardlink/reflink clone, and the base is never touched.
+- Sharded runs in `all`, `affected` (reverse import-graph selection) and explicit `files` modes, with a content-addressed SQLite shard cache.
+- Pluggable isolation backends: `process`, `namespace` (Linux PID/mount namespaces) and `firecracker` (KVM microVM RAM snapshots).
+- Language adapters for 17 runners: `bun`, `vitest`, `jest`, `node-test`, `playwright`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec` and `phpunit`.
+- Polyglot monorepo detection: `upload_test` reports every suite found in `detected.suites[]`.
+- Multi-language benchmark harness (`bun run bench:langs`) and recorded results in `BENCHMARKS.md`.
+- `cloudflare` isolation backend and Worker (`deploy/cloudflare/`), for running shards in your own Cloudflare account.
+- Optional bearer auth on `/v0/*` and `/mcp` via `TESTFAF_API_TOKEN`.
+- Workspace management (`GET /v0/workspaces`, `GET /v0/workspaces/:id`, `DELETE /v0/workspaces/:id`) and workspace garbage collection.
+- An import-graph cache, and a CI workflow that type-checks and tests every push and pull request.
+- Cloudflare: the 11-language benchmark on Cloudflare Containers (`POST /v0/bench`, `GET /v0/bench/:id`), Firecracker microVMs inside Cloudflare Containers, and shards pinned to warm container slots.
+- `testfaf ci` command and a GitHub Action (`action.yml`) that upload a checked-out working tree to your own testfaf server, run it across shards, and write Job Summaries and failure annotations.
+- `send_code_diff` (`POST /v0/send_code_diff` and an MCP tool): applies a unified diff onto a new revision and runs the tests it can affect, in one call. ([#13](https://github.com/johnstryder/testfaf/pull/13))
+- `run_test` responses carry `selection: { coverage, reason }`, which says how the run chose its tests. ([#14](https://github.com/johnstryder/testfaf/pull/14))
+- `all` and `affected` runs cover every detected suite, not only the primary one, and report each in `suites[]`. ([#15](https://github.com/johnstryder/testfaf/pull/15))
+- Every `run_test` suite is logged to a `runs` table. A failing unfiltered `all` run reports test files that a green `affected` run of the same revision skipped, as `suites[].escape`. ([#20](https://github.com/johnstryder/testfaf/pull/20))
+- Property-based oracles in `oracles/` (`bun run test:oracles`) for affected-mode selection, the cache, edits, C++ runs and runs in which no test ran.
+- Docs: `AGENT.md` (setup guide for coding agents), `SUPPORT.md` (language and snapshot matrix), `docs/GLOSSARY.md`, and design explorations in `docs/explore/` (flake quarantine, shard balancing, E2E selection, fail-before/pass-after, test weakening). ([#16](https://github.com/johnstryder/testfaf/pull/16), [#17](https://github.com/johnstryder/testfaf/pull/17), [#18](https://github.com/johnstryder/testfaf/pull/18), [#19](https://github.com/johnstryder/testfaf/pull/19), [#21](https://github.com/johnstryder/testfaf/pull/21))
+- Contributor docs: `CONTRIBUTING.md`, this changelog, issue and pull request templates, `CODE_OF_CONDUCT.md` and `SECURITY.md`.
+
+### Changed
+
+- The project was renamed from snaptest to testfaf.
+- The README and `AGENTS.md` set out the boundary between open-source testfaf and the separate hosted testfaf.dev. ([#10](https://github.com/johnstryder/testfaf/pull/10))
+- Cloudflare: each shard now takes one container exec, and an optional small Bun-only image (`TESTFAF_CF_IMAGE=bun`) cuts cold starts.
+- A runner that is not installed fails its shard with exit code 127 instead of failing the request with a 500. ([#15](https://github.com/johnstryder/testfaf/pull/15))
+
+### Fixed
+
+- vitest runs with `--maxWorkers=1` inside a shard, cargo-nextest shards from a lockless archive, and Playwright gets the right detection priority.
+- **Affected mode** no longer skips tests a change can break. ([#2](https://github.com/johnstryder/testfaf/pull/2)) In detail:
+  - It runs everything when it cannot see a config file or an import it could not parse.
+  - It compares with the last green run per runner.
+  - It is green only when an unfiltered run proves it.
+- **Cache**: it no longer reports old passes, and separate uploads no longer share files. Unreadable linked folders skip the cache instead of failing the run.
+- **Edits**:
+  - A `modify_test` through a broken link returns 400 and leaves no revision directory.
+  - Tests run against the edited copy of a project's own packages.
+  - Project links are followed into heavy folders, and testfaf records where edits land.
+  - The runner you chose is kept after an edit.
+- **C++**: projects are rebuilt before testing. Runs that crash early, skip the build or reuse a narrower pass now fail.
+- **Runs that ran no tests**: a run in which no test ran is not green. Outputs from dotnet, phpunit and Playwright in which nothing ran count no tests.
+- **CI**: test output can no longer issue GitHub Actions workflow commands, and the API token is passed through the environment.
+
+[Unreleased]: https://github.com/johnstryder/testfaf/commits/main

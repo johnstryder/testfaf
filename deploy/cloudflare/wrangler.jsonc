@@ -11,11 +11,12 @@
     {
       "class_name": "Sandbox",
       "scheduling_policy": "durable_object",
-      // Built from ./Dockerfile (sandbox) and ./Dockerfile.bun (bun) with podman and pushed digest-pinned (see push-image.sh);
+      // Built from ./Dockerfile (sandbox) and ./Dockerfile.bun (bun) with podman and pushed digest-pinned by push-image.sh,
+      // which also fills in your CLOUDFLARE_ACCOUNT_ID;
       // wrangler's own build step can't read podman's pushed digest.
       "images": {
-        "sandbox": { "image": "registry.cloudflare.com/467186dcf513faef7afa1e4223c556d9/testfaf-sandbox@sha256:618ca5e8412a162011fa9808683dde3b647bba878b2ee7581f7dbaf49e5a843e" },
-        "bun": { "image": "registry.cloudflare.com/467186dcf513faef7afa1e4223c556d9/testfaf-bun@sha256:a83a70871361b3c2cf7fc5e497566b1267766169f045d871a8a663df2a11b69c" }
+        "sandbox": { "image": "registry.cloudflare.com/YOUR_CLOUDFLARE_ACCOUNT_ID/testfaf-sandbox@sha256:618ca5e8412a162011fa9808683dde3b647bba878b2ee7581f7dbaf49e5a843e" },
+        "bun": { "image": "registry.cloudflare.com/YOUR_CLOUDFLARE_ACCOUNT_ID/testfaf-bun@sha256:a83a70871361b3c2cf7fc5e497566b1267766169f045d871a8a663df2a11b69c" }
       }
     }
   ],

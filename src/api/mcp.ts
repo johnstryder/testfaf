@@ -72,7 +72,7 @@ const MCP_TOOLS = [
   {
     name: "modify_test",
     description:
-      "Apply file updates, deletions, or a unified git diff onto a workspace snapshot without mutating its parent.",
+      "Apply file updates, deletions, or a unified git diff onto a workspace snapshot without mutating its parent. `integrity.notes[]`, when present, flags edits that may weaken tests (skipped, deleted or loosened tests; a failure turned green by editing only tests); it never changes `ok`.",
     inputSchema: {
       type: "object",
       required: ["workspaceId"],
@@ -92,7 +92,7 @@ const MCP_TOOLS = [
   {
     name: "run_test",
     description:
-      "Run tests in parallel shards with content-addressed caching and optional affected-test selection.",
+      "Run tests in parallel shards with content-addressed caching and optional affected-test selection. Every failing shard has `flakeStatus` (`failed`, `flaky` or `timeout`) and `attempts`: testfaf already reruns doubtful reds, so do not rerun to get green. `integrity.notes[]`, when present, flags edits that may weaken tests (skipped, deleted or loosened tests; a failure turned green by editing only tests); it never changes `ok`.",
     inputSchema: {
       type: "object",
       required: ["workspaceId"],
@@ -121,7 +121,7 @@ const MCP_TOOLS = [
   {
     name: "send_code_diff",
     description:
-      "Apply a unified git diff (app code and/or tests) onto a new workspace revision, then run the tests it can affect, in one call. Returns the new revisionId and the run result.",
+      "Apply a unified git diff (app code and/or tests) onto a new workspace revision, then run the tests it can affect, in one call. Returns the new revisionId and the run result. `integrity.notes[]`, when present, flags edits that may weaken tests (skipped, deleted or loosened tests; a failure turned green by editing only tests); it never changes `ok`.",
     inputSchema: {
       type: "object",
       required: ["workspaceId", "diff"],
