@@ -39,6 +39,10 @@ testfaf used `process` isolation and 20 shards. Medians of 3 runs, after one sto
 
 *\*`cargo-nextest` already runs all 16 pre-archived test binaries concurrently across all 56 cores even on 1 shard; multi-shard partitioning pays off once suites span multiple hosts or Firecracker VMs.*
 
+Additional fixtures in [`bench/run-language-benchmarks.ts`](./bench/run-language-benchmarks.ts) (run with `--only rspec,phpunit`; skipped automatically when `rspec` / `phpunit` are not installed):
+- **Ruby (`rspec`)** — `rspec` (`spec/*_spec.rb`, 150 ms per file)
+- **PHP (`phpunit`)** — `phpunit` (`tests/*Test.php`, 150 ms per file)
+
 ### Key Engineering Findings from Running on 56 Cores
 - **Vitest worker explosion fixed:** without `--maxWorkers=1`, 16 shards on a 56-core host spawned 800+ nested Vite worker processes (`6.1s`); capping per-shard workers dropped it to **`1.35s` (6.4x speedup)**.
 - **Cargo `target/` lock eliminated:** `cargo nextest archive --archive-file target/nextest.tar.zst` lets parallel Rust shards run lock-free.

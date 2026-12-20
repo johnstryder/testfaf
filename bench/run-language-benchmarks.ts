@@ -455,6 +455,68 @@ pub fn build(b: *std.Build) void {
       write(dir, "src/main.zig", `${tests.join("\n")}\n`);
     },
   },
+  {
+    id: "rspec",
+    label: "Ruby (RSpec)",
+    runner: "rspec",
+    requiredBin: "rspec",
+    setup: (dir, n) => {
+      write(dir, ".rspec", "--format progress\n");
+      write(dir, "Gemfile", 'source "https://rubygems.org"\ngem "rspec"\n');
+      for (let i = 1; i <= n; i++) {
+        write(
+          dir,
+          `spec/mod_${i}_spec.rb`,
+          `RSpec.describe "mod_${i}" do
+  it "computes and sleeps" do
+    sleep 0.15
+    expect(${i} * 2).to eq(${i * 2})
+  end
+end
+`,
+        );
+      }
+    },
+  },
+  {
+    id: "phpunit",
+    label: "PHP (PHPUnit)",
+    runner: "phpunit",
+    requiredBin: "phpunit",
+    setup: (dir, n) => {
+      write(
+        dir,
+        "phpunit.xml",
+        `<?xml version="1.0" encoding="UTF-8"?>
+<phpunit>
+  <testsuites>
+    <testsuite name="bench">
+      <directory>tests</directory>
+    </testsuite>
+  </testsuites>
+</phpunit>
+`,
+      );
+      for (let i = 1; i <= n; i++) {
+        write(
+          dir,
+          `tests/Mod${i}Test.php`,
+          `<?php
+use PHPUnit\\Framework\\TestCase;
+
+final class Mod${i}Test extends TestCase
+{
+    public function testCompute${i}(): void
+    {
+        usleep(150000);
+        $this->assertSame(${i * 2}, ${i} * 2);
+    }
+}
+`,
+        );
+      }
+    },
+  },
 ];
 
 const main = async () => {
