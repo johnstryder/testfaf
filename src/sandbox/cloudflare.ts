@@ -59,8 +59,8 @@ const listBoundedFiles = (rootDir: string, limit: number): Array<string> | null 
 };
 
 /**
- * Executes a test shard inside a Cloudflare Sandbox (Firecracker microVM container
- * backed by a Cloudflare Worker + Durable Object).
+ * Executes a test shard inside a Cloudflare Container, run by the Worker and Durable
+ * Object in deploy/cloudflare/ (one plain container exec per shard; no KVM needed).
  *
  * Streams only the minimal shard import closure on large monorepos so payloads stay
  * compact and sub-second over HTTP.

@@ -92,6 +92,26 @@ describe("cached results", () => {
     expect((await post("/v0/run_test", { workspaceId })).executedShards).toBe(1);
   });
 
+  test("a tool cache in a node_modules that links into the project does not force a rerun", async () => {
+    const root = tempDir();
+    write(root, {
+      "a.test.ts": reads("x.txt", "1"),
+      "x.txt": "1",
+      "packages/lib/index.js": "",
+      "node_modules/dep/index.js": "",
+      "node_modules/.vite/vitest/results.json": "{}",
+    });
+    // A workspace package, as pnpm links it: node_modules is then cloned entry by entry.
+    Fs.symlinkSync("../packages/lib", Path.join(root, "node_modules/lib"));
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", { sourceDir: root });
+    await post("/v0/run_test", { workspaceId });
+    write(root, { "node_modules/.vite/vitest/results.json": `{"run":2}` });
+    expect((await post("/v0/run_test", { workspaceId })).executedShards).toBe(0);
+    write(root, { "node_modules/dep/index.js": "changed" });
+    expect((await post("/v0/run_test", { workspaceId })).executedShards).toBe(1);
+  });
+
   test("a package folder named like a tool cache still counts", async () => {
     const root = tempDir();
     write(root, { "a.test.ts": reads("x.txt", "1"), "x.txt": "1", "node_modules/pkg/target/index.js": "" });

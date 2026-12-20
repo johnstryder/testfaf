@@ -6,9 +6,6 @@
     "deploy": "./push-image.sh && wrangler deploy",
     "dev": "./stage.sh && wrangler dev"
   },
-  "dependencies": {
-    "@cloudflare/sandbox": "^1.0.3"
-  },
   "devDependencies": {
     "wrangler": "^4.174.0"
   }

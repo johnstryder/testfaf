@@ -58,6 +58,12 @@ export type DetectedRunner = typeof DetectedRunner.Type;
 
 export const UploadTestRequest = Schema.Struct({
   name: Schema.optionalKey(Schema.String),
+  /**
+   * Stable identity of the project across uploads (`repoId`), e.g. `acme/app`. It keys per-file
+   * durations, so shard balancing outlives the workspace. Defaults to the normalized `gitUrl`,
+   * else `name`.
+   */
+  repo: Schema.optionalKey(Schema.String),
   /** Inline file map `{ "src/add.ts": "...", "test/add.test.ts": "..." }`. */
   files: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   /** Existing local directory to snapshot (CoW/hardlink-friendly). */
@@ -75,6 +81,8 @@ export const UploadTestResponse = Schema.Struct({
   workspaceId: Schema.String,
   revisionId: Schema.String,
   name: Schema.String,
+  /** The project's identity across uploads; see `repo`. */
+  repoId: Schema.String,
   snapshotHash: Schema.String,
   fileCount: Schema.Number,
   detected: DetectedRunner,
@@ -129,8 +137,25 @@ export const RunTestRequest = Schema.Struct({
   noCache: Schema.optionalKey(Schema.Boolean),
   /** Per-shard timeout in milliseconds (default 60000). */
   timeoutMs: Schema.optionalKey(Schema.Number),
+  /**
+   * Version of whatever outside the workspace the boundary tests reach, e.g. the commit SHA of
+   * the app an E2E suite drives. It goes into their cache key; without it their passes are
+   * never reused, since the outside app may have changed.
+   */
+  externalRef: Schema.optionalKey(Schema.String),
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
+
+/**
+ * How a failing shard was classified, file-level (no per-test parsing yet). `failed`: red on
+ * every attempt. `flaky`: red, then green on a rerun of the same files on the same content.
+ * `timeout`: the first attempt timed out; timeouts are not rerun.
+ */
+export const FlakeStatus = Schema.Literals(["failed", "flaky", "timeout"]);
+export type FlakeStatus = typeof FlakeStatus.Type;
+
+export const AttemptOutcome = Schema.Literals(["pass", "fail", "timeout"]);
+export type AttemptOutcome = typeof AttemptOutcome.Type;
 
 export const ShardResult = Schema.Struct({
   shardIndex: Schema.Number,
@@ -147,8 +172,46 @@ export const ShardResult = Schema.Struct({
   isolation: IsolationMode,
   stdout: Schema.String,
   stderr: Schema.String,
+  /**
+   * Set on every shard that is not ok. A red is rerun (up to twice, same files, fresh sandbox)
+   * only when in doubt: a file has flake history, or passed on the green parent revision. A
+   * `flaky` shard stays `ok: false`; testfaf already reran it, so the caller should not.
+   */
+  flakeStatus: Schema.optionalKey(FlakeStatus),
+  /** Each execution of the shard in order, e.g. `["fail", "pass"]`. `durationMs` sums them all. */
+  attempts: Schema.optionalKey(Schema.Array(AttemptOutcome)),
+  /**
+   * Phase timestamps, in ms since the `run_test` call began. `dispatchedAt`: handed to the
+   * backend (or looked up in the cache). `readyAt`: the isolation is up (process spawned,
+   * microVM restored); not reported by `cloudflare`. `workStartAt`: test work began, from the
+   * runner's own per-file times (`bun`, `vitest`, `go-test`); startup is `workStartAt −
+   * dispatchedAt`. `endAt`: the result is back.
+   */
+  dispatchedAt: Schema.Number,
+  readyAt: Schema.optionalKey(Schema.Number),
+  workStartAt: Schema.optionalKey(Schema.Number),
+  endAt: Schema.Number,
+  /** On a cache hit, the shard's original `durationMs` (`durationMs` itself is 0). */
+  cachedFromMs: Schema.optionalKey(Schema.Number),
 });
 export type ShardResult = typeof ShardResult.Type;
+
+/**
+ * How even a suite's executed shards were, each timed `endAt − dispatchedAt`. Absent when every
+ * shard came from the cache.
+ */
+export const Imbalance = Schema.Struct({
+  /** Slowest shard over the mean shard; 1 is perfectly even. */
+  maxOverMean: Schema.Number,
+  /** `N · max − Σ shard ms`: shard time spent waiting on the slowest shard. */
+  tailWasteMs: Schema.Number,
+  /**
+   * The longest single file, when the runner reported per-file times. No split beats it, so
+   * imbalance near it is fixed by fewer shards or a split file, not by repartitioning.
+   */
+  floorMs: Schema.optionalKey(Schema.Number),
+});
+export type Imbalance = typeof Imbalance.Type;
 
 /**
  * How a run chose its tests. `full`: every test of the suite. `graph`: the tests the import
@@ -181,6 +244,7 @@ export const SuiteRunResult = Schema.Struct({
   executedShards: Schema.Number,
   summedShardMs: Schema.Number,
   shards: Schema.Array(ShardResult),
+  imbalance: Schema.optionalKey(Imbalance),
   /**
    * Set on a failing unfiltered `all` run when an earlier `affected` run of the same revision
    * was green: `files` are test files that run skipped and that sit in a failing shard here.
@@ -214,6 +278,8 @@ export const RunTestResponse = Schema.Struct({
   summedShardMs: Schema.Number,
   /** Every suite's shards, in suite order. */
   shards: Schema.Array(ShardResult),
+  /** The primary suite's `imbalance`; `suites[]` has each suite's own (suites run one after another). */
+  imbalance: Schema.optionalKey(Imbalance),
   /**
    * Each suite that ran, primary first. `mode: "all"` and `"affected"` run every detected suite
    * whose test files no earlier suite owns, unless a runner was chosen; the fields above sum them.
@@ -245,6 +311,8 @@ export const SendCodeDiffRequest = Schema.Struct({
   isolation: Schema.optionalKey(IsolationMode),
   noCache: Schema.optionalKey(Schema.Boolean),
   timeoutMs: Schema.optionalKey(Schema.Number),
+  /** See `RunTestRequest.externalRef`. */
+  externalRef: Schema.optionalKey(Schema.String),
 });
 export type SendCodeDiffRequest = typeof SendCodeDiffRequest.Type;
 

@@ -13,6 +13,9 @@
  * The real server runs the real tests. The expected answer is arithmetic over the
  * generated project: each module adds its own number to the module it uses, and each
  * test expects the total it had at the start.
+ *
+ * Amended 2026-12-19 (docs/explore/e2e-selection.md): a test may also reach a module over
+ * HTTP, through a server no import leads to, while another test imports the edited module.
  */
 import { differs, type Observation, oracleProperty, pass } from "@tanstack/oracles";
 import fc from "fast-check";
@@ -22,7 +25,11 @@ const MODULES = 4;
 const TESTS = 3;
 const PLAIN = ["import", "reexport", "dynamic"] as const;
 const HIDDEN = ["alias", "fs"] as const;
-type Link = (typeof PLAIN)[number] | (typeof HIDDEN)[number];
+/**
+ * `http`: the test asks a server for the module's value. The server is spawned by a bun preload
+ * and loads modules by name, so no import links the test, or anything a test imports, to it.
+ */
+type Link = (typeof PLAIN)[number] | (typeof HIDDEN)[number] | "http";
 
 interface History {
   /** Module i uses module `to % i`; module 0 uses nothing. */
@@ -112,6 +119,7 @@ const use = (link: Link, to: number): string =>
     reexport: `import { v as d } from "./r${to}";`,
     dynamic: `const { v: d } = await import("./m${to}");`,
     alias: `import { v as d } from "@/m${to}";`,
+    http: `const d = await (await fetch(process.env.APP_URL + "/${to}")).json();`,
     fs: `import { readFileSync } from "node:fs"; const d = Number(readFileSync(import.meta.dir + "/m${to}.ts", "utf8").match(/own = (\\d+)/)![1]);`,
   })[link];
 const moduleSource = (plan: Plan, i: number, own: number): string => {
@@ -133,6 +141,27 @@ const driver = async (plan: Plan, observe: (checkpoint: string, value: unknown) 
     files[`m${i}.ts`] = moduleSource(plan, i, START);
     files[`r${i}.ts`] = `export * from "./m${i}";`;
   });
+  if (plan.tests.some((t) => t.link === "http")) {
+    files["bunfig.toml"] = `[test]\npreload = ["./serve.ts"]\n`;
+    files["serve.ts"] = [
+      `const app = Bun.spawn([process.execPath, "server.ts", String(process.pid)], { cwd: import.meta.dir, stdout: "pipe", stderr: "ignore" });`,
+      `app.unref();`,
+      `const reader = app.stdout.getReader();`,
+      `const { value } = await reader.read();`,
+      `reader.releaseLock();`,
+      `app.stdout.cancel();`,
+      `process.env.APP_URL = "http:/" + "/127.0.0.1:" + new TextDecoder().decode(value).trim();`,
+    ].join("\n");
+    files["server.ts"] = [
+      `const server = Bun.serve({ port: 0, fetch: async (req) => {`,
+      `  const name = "./m" + new URL(req.url).pathname.slice(1) + ".ts";`,
+      `  try { return Response.json((await import(name)).v); } catch { return new Response("gone", { status: 500 }); }`,
+      `} });`,
+      `console.log(server.port);`,
+      `// Stop with the test process that started it.`,
+      `setInterval(() => { try { process.kill(Number(process.argv[2]), 0); } catch { process.exit(0); } }, 50);`,
+    ].join("\n");
+  }
   plan.tests.forEach(({ link, to }, i) => {
     const want = link === "fs" ? START : totals[to]!;
     files[`t${i}.test.ts`] = `import { expect, test } from "bun:test";\n${use(link, to)}\ntest("t", () => expect(d).toBe(${want}));`;
@@ -158,6 +187,7 @@ const driver = async (plan: Plan, observe: (checkpoint: string, value: unknown) 
 type Run = { op: string; ok: boolean; failed: number; selected: number };
 const runsOf = (trace: ReadonlyArray<Observation>) => trace.map((o) => o.value as Run);
 const link = fc.constantFrom<Link>("import", "import", "reexport", "dynamic", "alias", "fs");
+const testLink = fc.constantFrom<Link>("import", "import", "reexport", "dynamic", "alias", "fs", "http");
 const s = (op: History["steps"][number]["op"], module = 0, value = 2) => ({ op, module, value });
 const plain = (h: History): History => ({
   ...h,
@@ -172,12 +202,12 @@ oracleProperty<History, Expected, Plan>({
       "An affected run reports every test that would fail if everything ran; and when all links are plain imports, only the tests that use an edited file run.",
     authority: "John (@johnstryder), 2026-12-17: when unsure run everything; compare with the last fully green run",
     limits:
-      "Small TypeScript projects under bun test; caching off; single edits and deletes by file. Workspace packages, patches, config files and other languages are covered by unit tests, not here.",
+      "Small TypeScript projects under bun test; caching off; single edits and deletes by file; HTTP only to a server the preload starts from the workspace. Workspace packages, patches, config files and other languages are covered by unit tests, not here.",
   },
   histories: {
     arbitrary: fc.record({
       modules: fc.array(fc.record({ link, to: fc.nat(3), alone: fc.boolean() }), { minLength: MODULES, maxLength: MODULES }),
-      tests: fc.array(fc.record({ link, to: fc.nat(3) }), { minLength: TESTS, maxLength: TESTS }),
+      tests: fc.array(fc.record({ link: testLink, to: fc.nat(3) }), { minLength: TESTS, maxLength: TESTS }),
       steps: fc.array(
         fc.record({
           op: fc.constantFrom("edit", "edit", "delete", "affected", "all"),
@@ -190,7 +220,7 @@ oracleProperty<History, Expected, Plan>({
     runs: 40,
     fixedSeeds: [1],
     bases: 2,
-    states: ["hidden link", "deleted", "several edits", "still broken", "skips a test"],
+    states: ["hidden link", "over HTTP", "deleted", "several edits", "still broken", "skips a test"],
     constructed: [
       {
         name: "path alias",
@@ -201,6 +231,11 @@ oracleProperty<History, Expected, Plan>({
         name: "file read as data, also imported elsewhere",
         enters: ["hidden link"],
         build: (h) => ({ ...plain(h), tests: [1, 0, 1].map((to, i) => ({ link: i ? "import" : "fs", to })), steps: [s("edit", 1)] }),
+      },
+      {
+        name: "reached over HTTP while another test imports the edit",
+        enters: ["over HTTP"],
+        build: (h) => ({ ...plain(h), tests: [1, 1, 0].map((to, i) => ({ link: i ? "import" : "http", to })), steps: [s("edit", 1)] }),
       },
       { name: "deleted file", enters: ["deleted"], build: (h) => ({ ...plain(h), steps: [s("delete", 0)] }) },
       { name: "two edits, the first one breaks", enters: ["several edits"], build: (h) => ({ ...plain(h), steps: [s("edit", 0), s("edit", 1, 1)] }) },
@@ -214,6 +249,7 @@ oracleProperty<History, Expected, Plan>({
     const edits = plan.steps.filter((x) => x.op === "edit" || x.op === "delete");
     return [
       ...([...plan.tests, ...plan.modules.filter((m) => m.to !== null)].some((x) => x.link === "alias" || x.link === "fs") ? ["hidden link"] : []),
+      ...(plan.tests.some((x) => x.link === "http") ? ["over HTTP"] : []),
       ...(plan.steps.some((x) => x.op === "delete") ? ["deleted"] : []),
       ...(edits.length > 1 ? ["several edits"] : []),
       ...(expected.runs.filter((r) => r.failed > 0).length > 1 ? ["still broken"] : []),

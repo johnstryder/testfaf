@@ -14,7 +14,9 @@ import {
 } from "../errors.ts";
 import { SandboxBackend } from "../sandbox/backend.ts";
 import type {
+  AttemptOutcome,
   DetectedRunner,
+  FlakeStatus,
   DetectedSuite,
   IsolationMode,
   ModifyTestRequest,
@@ -31,9 +33,11 @@ import type {
   UploadTestResponse,
 } from "../schema.ts";
 import { ResultCache } from "./cache.ts";
-import { matchedNoTests, RunnerDetector } from "./detector.ts";
+import { matchedNoTests, parseFileTimings, RunnerDetector } from "./detector.ts";
+import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { DependencyGraph } from "./graph.ts";
+import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 
 export interface TestOrchestratorService {
@@ -83,19 +87,8 @@ export class TestOrchestrator extends Context.Service<
   TestOrchestratorService
 >()("TestOrchestrator") {}
 
-const partitionIntoShards = (
-  items: ReadonlyArray<string>,
-  requestedShards: number,
-): Array<Array<string>> => {
-  if (items.length === 0) return [];
-  const count = Math.max(1, Math.min(requestedShards, items.length));
-  const buckets: Array<Array<string>> = Array.from({ length: count }, () => []);
-  items.forEach((item, idx) => {
-    buckets[idx % count]!.push(item);
-  });
-  return buckets.filter((b) => b.length > 0);
-};
-
+/** How many times a doubtful red is rerun (flake-quarantine decision D2). */
+export const FLAKE_RERUNS = 2;
 /**
  * The suites a run covers, primary first. A whole-workspace run covers every detected suite, so
  * an E2E or second-language suite is not skipped for not being the primary. A suite whose test
@@ -128,9 +121,48 @@ export const TestOrchestratorLive = Layer.effect(
     const graph = yield* DependencyGraph;
     const cache = yield* ResultCache;
     const sandbox = yield* SandboxBackend;
+    const durations = yield* FileDurations;
 
-    /** Runs one suite of a revision: picks its tests, runs them in shards, records green. */
+    /**
+     * Splits a suite's files into shards: the frozen split of this `repoId` + runner + shard
+     * count, repacked with LPT from past per-file durations only when it is too uneven (see
+     * `planShards`) and not already cached whole. The split is remembered, so asking again
+     * keeps every shard's cache key.
+     */
+    const partitionIntoShards = (
+      repoId: string,
+      runner: DetectedSuite["kind"],
+      files: ReadonlyArray<string>,
+      requestedShards: number,
+      isCached: (shardFiles: ReadonlyArray<string>) => Effect.Effect<boolean>,
+    ): Effect.Effect<Array<Array<string>>> =>
+      Effect.gen(function* () {
+        const unique = [...new Set(files)];
+        if (unique.length === 0) return [];
+        const count = Math.max(1, Math.min(requestedShards, unique.length));
+        const plan = planShards({
+          files: unique,
+          count,
+          estimates: yield* durations.estimates(repoId, runner, unique),
+          layout: yield* durations.layout(repoId, runner, count),
+        });
+        const keepFrozen =
+          plan.repacked &&
+          plan.frozen.length === plan.buckets.length &&
+          JSON.stringify(plan.frozen) !== JSON.stringify(plan.buckets) &&
+          (yield* Effect.forEach(plan.frozen, isCached)).every(Boolean);
+        const buckets = keepFrozen ? plan.frozen : plan.buckets;
+        yield* durations.saveLayout(repoId, runner, buckets);
+        return buckets;
+      });
+
+    /**
+     * Runs one suite of a revision: picks its tests, runs them in shards, records green.
+     * `runStart` is `performance.now()` when the `run_test` call began; shard phases count from it.
+     */
     const pickAndRun = (
+      runStart: number,
+      repoId: string,
       rev: RevisionRecord,
       suite: DetectedSuite,
       req: RunTestRequest,
@@ -159,7 +191,13 @@ export const TestOrchestratorLive = Layer.effect(
                 allTests,
                 changedFiles,
               });
-              selectedTests = sel.selected;
+              // A test that escaped an earlier selection is run again until a run is green, so
+              // the same blind spot cannot report the same red revision green twice.
+              const picked = new Set(sel.selected);
+              const escaped = yield* store.escapedSinceGreen(rev, runner);
+              const readded = escaped.filter((f) => !picked.has(f) && allTests.includes(f));
+              for (const f of readded) picked.add(f);
+              selectedTests = allTests.filter((f) => picked.has(f));
               selection = {
                 coverage:
                   changedFiles.length === 0
@@ -167,7 +205,10 @@ export const TestOrchestratorLive = Layer.effect(
                     : selectedTests.length === allTests.length
                       ? "full"
                       : "graph",
-                reason: sel.reason,
+                reason:
+                  readded.length > 0
+                    ? `${sel.reason}, plus ${readded.length} test(s) that escaped an earlier selection`
+                    : sel.reason,
               };
             } else {
               selectedTests = [...allTests];
@@ -229,6 +270,34 @@ export const TestOrchestratorLive = Layer.effect(
               )
             : 1;
 
+          const allFiles = mode !== "files";
+          // `null` when a linked folder could not be fully read: run, and remember nothing.
+          const linked = yield* Effect.tryPromise(() => linkedFingerprint(rev.rootDir)).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          const useCache = !req.noCache && linked !== null;
+          // A boundary test may reach an app outside the workspace, which the snapshot hash does
+          // not cover: its pass is reused only for the same `externalRef`.
+          const boundary = new Set(
+            useCache ? yield* graph.boundaryTests({ rootDir: rev.rootDir, runner, allTests }) : [],
+          );
+          const isCacheable = (files: ReadonlyArray<string>) =>
+            useCache && (req.externalRef !== undefined || !files.some((f) => boundary.has(f)));
+          const keyOf = (files: ReadonlyArray<string>, partition?: string) => {
+            const crosses = files.some((f) => boundary.has(f));
+            return cache.computeKey({
+              snapshotHash: rev.snapshotHash,
+              linked: linked ?? "",
+              runner,
+              files,
+              ...(req.filter !== undefined ? { filter: req.filter } : {}),
+              isolation,
+              allFiles,
+              ...(partition !== undefined ? { partition } : {}),
+              ...(crosses && req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
+            });
+          };
+
           // nextest splits the tests itself, so every shard gets the same files.
           const splitsItself = runner === "cargo-nextest";
           const buckets =
@@ -236,40 +305,54 @@ export const TestOrchestratorLive = Layer.effect(
               ? Array.from({ length: desiredShards }, () => selectedTests)
               : buildsAll
                 ? [[]]
-                : partitionIntoShards(selectedTests, desiredShards);
-          const allFiles = mode !== "files";
+                : yield* partitionIntoShards(repoId, runner, selectedTests, desiredShards, (files) =>
+                    isCacheable(files)
+                      ? cache.get(keyOf(files)).pipe(Effect.map((hit) => hit !== null))
+                      : Effect.succeed(false),
+                  );
 
-          // `null` when a linked folder could not be fully read: run, and remember nothing.
-          const linked = yield* Effect.tryPromise(() => linkedFingerprint(rev.rootDir)).pipe(
-            Effect.orElseSucceed(() => null),
-          );
-          const useCache = !req.noCache && linked !== null;
+          const sinceStart = (t: number) => Math.round(t - runStart);
 
-          const shardResults = yield* Effect.forEach(
+          // A red is rerun only when in doubt (D2): a file has flake history, or it passed on
+          // the parent revision, which holds when the parent is green and the file itself did
+          // not change since. Anything else reports at once, so real failures stay fast.
+          const parentGreen = rev.parentRevisionId
+            ? yield* store.isGreen(rev.parentRevisionId, runner)
+            : false;
+          const changedHere = new Set(rev.changedFiles);
+          const inDoubt = (files: ReadonlyArray<string>) =>
+            Effect.gen(function* () {
+              if (parentGreen && files.some((f) => !changedHere.has(f))) return true;
+              return (yield* store.flakyFiles(rev.workspaceId, runner, files)).size > 0;
+            });
+
+          const shardRuns = yield* Effect.forEach(
             buckets,
             (shardFiles, shardIndex) =>
               Effect.gen(function* () {
-                const cacheKey = cache.computeKey({
-                  snapshotHash: rev.snapshotHash,
-                  linked: linked ?? "",
-                  runner,
-                  files: shardFiles,
-                  ...(req.filter !== undefined ? { filter: req.filter } : {}),
-                  isolation,
-                  allFiles,
-                  ...(splitsItself ? { partition: `${shardIndex + 1}/${buckets.length}` } : {}),
-                });
+                const dispatched = performance.now();
+                const cacheable = isCacheable(shardFiles);
+                const cacheKey = keyOf(
+                  shardFiles,
+                  splitsItself ? `${shardIndex + 1}/${buckets.length}` : undefined,
+                );
 
-                if (useCache) {
+                if (cacheable) {
                   const hit = yield* cache.get(cacheKey);
                   if (hit) {
-                    return {
-                      ...hit,
+                    // The phases stored with the hit belong to the run that made it.
+                    const { readyAt: _r, workStartAt: _w, cachedFromMs: _c, ...stored } = hit;
+                    const result: ShardResult = {
+                      ...stored,
                       shardIndex,
                       shardCount: buckets.length,
                       cached: true,
                       durationMs: 0,
-                    } satisfies ShardResult;
+                      cachedFromMs: hit.durationMs,
+                      dispatchedAt: sinceStart(dispatched),
+                      endAt: sinceStart(performance.now()),
+                    };
+                    return { result, timings: {} };
                   }
                 }
 
@@ -284,46 +367,101 @@ export const TestOrchestratorLive = Layer.effect(
                   jobs: Math.min(req.shards ?? cfg.maxConcurrency, cfg.maxConcurrency),
                 });
 
-                const exec = yield* sandbox.execute({
-                  rootDir: rev.rootDir,
-                  cmd,
-                  env,
-                  isolation,
-                  timeoutMs,
-                  shardFiles,
-                  shardIndex,
+                const attempt = Effect.gen(function* () {
+                  const exec = yield* sandbox.execute({
+                    rootDir: rev.rootDir,
+                    cmd,
+                    env,
+                    isolation,
+                    timeoutMs,
+                    shardFiles,
+                    shardIndex,
+                  });
+                  const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
+                  const outcome: AttemptOutcome = exec.timedOut
+                    ? "timeout"
+                    : exec.exitCode === 0 || noMatch
+                      ? "pass"
+                      : "fail";
+                  return { exec, noMatch, outcome };
                 });
 
-                const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
+                const first = yield* attempt;
+                const { exec, noMatch } = first;
+                const firstEnded = performance.now();
+                const timings = parseFileTimings(runner, exec.stdout, exec.stderr, shardFiles);
+                const testWorkMs = Object.values(timings).reduce((a, b) => a + b, 0);
+                const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), firstEnded) : undefined;
+                // Test work is what the runner timed; everything before it in the shard is startup.
+                const workStart =
+                  Object.keys(timings).length > 0 ? Math.max(ready ?? dispatched, firstEnded - testWorkMs) : undefined;
                 const counts = noMatch
                   ? { passed: 0, failed: 0, skipped: 0 }
                   : detector.parseOutput(runner, exec.stdout, exec.stderr, exec.exitCode);
+
+                // A red keeps its first attempt's output and counts, so the failure stays readable.
+                const attempts: Array<AttemptOutcome> = [first.outcome];
+                let durationMs = exec.durationMs;
+                if (first.outcome === "fail" && (yield* inDoubt(shardFiles))) {
+                  for (let i = 0; i < FLAKE_RERUNS && attempts.at(-1) !== "pass"; i++) {
+                    const rerun = yield* attempt;
+                    attempts.push(rerun.outcome);
+                    durationMs += rerun.exec.durationMs;
+                  }
+                }
+                const flakeStatus: FlakeStatus | undefined =
+                  first.outcome === "pass"
+                    ? undefined
+                    : first.outcome === "timeout"
+                      ? "timeout"
+                      : attempts.includes("pass")
+                        ? "flaky"
+                        : "failed";
+                if (flakeStatus === "flaky") yield* store.recordFlip(rev.workspaceId, runner, shardFiles);
 
                 const result: ShardResult = {
                   shardIndex,
                   shardCount: buckets.length,
                   files: shardFiles,
-                  ok: exec.exitCode === 0 || noMatch,
+                  // A rerun that passed does not make the shard ok: it is reported as flaky.
+                  ok: first.outcome === "pass",
                   exitCode: exec.exitCode,
                   cached: false,
                   cacheKey,
                   passed: counts.passed,
                   failed: counts.failed,
                   skipped: counts.skipped,
-                  durationMs: exec.durationMs,
+                  durationMs,
                   isolation,
                   stdout: exec.stdout,
                   stderr: exec.stderr,
+                  ...(flakeStatus !== undefined ? { flakeStatus, attempts } : {}),
+                  dispatchedAt: sinceStart(dispatched),
+                  ...(ready !== undefined ? { readyAt: sinceStart(ready) } : {}),
+                  ...(workStart !== undefined ? { workStartAt: sinceStart(workStart) } : {}),
+                  endAt: sinceStart(attempts.length > 1 ? performance.now() : firstEnded),
                 };
 
-                // Only passes are remembered, so a flaky failure can clear on the next run.
-                if (result.ok && useCache && !exec.timedOut) {
+                // Only passes are remembered, never a failure, even one a rerun turned green
+                // (cache oracle LAW 3), so a flaky failure can clear on the next run.
+                if (result.ok && cacheable && !exec.timedOut) {
                   yield* cache.put(cacheKey, result);
                 }
 
-                return result;
+                // A filtered run times only some of a file's tests, which says nothing about the file.
+                if (req.filter === undefined && !exec.timedOut && Object.keys(timings).length > 0) {
+                  yield* durations.record(repoId, runner, timings);
+                }
+
+                return { result, timings };
               }),
             { concurrency: desiredShards },
+          );
+          const shardResults = shardRuns.map((r) => r.result);
+          const executed = shardRuns.filter((r) => !r.result.cached);
+          const imbalance = imbalanceOf(
+            executed.map((r) => r.result.endAt - r.result.dispatchedAt),
+            Object.assign({}, ...executed.map((r) => r.timings)),
           );
 
           const passed = shardResults.reduce((a, s) => a + s.passed, 0);
@@ -340,6 +478,8 @@ export const TestOrchestratorLive = Layer.effect(
           const noneRan = shardResults.every((s) => s.ok) && passed + failed === 0;
           const ok = shardResults.every((s) => s.ok) && !noneRan;
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
+          // A failed full run proves the revision red, whatever an earlier selection said.
+          if (!ok && provesGreen && mode === "all") yield* store.unmarkGreen(rev, runner);
 
           const result: SuiteRunResult = {
             runner,
@@ -364,6 +504,7 @@ export const TestOrchestratorLive = Layer.effect(
             executedShards,
             summedShardMs,
             shards: shardResults,
+            ...(imbalance !== undefined ? { imbalance } : {}),
           };
           return { selected: selectedTests, result };
       });
@@ -374,6 +515,8 @@ export const TestOrchestratorLive = Layer.effect(
      * the selection let a regression through.
      */
     const runSuite = (
+      runStart: number,
+      repoId: string,
       runId: string,
       rev: RevisionRecord,
       suite: DetectedSuite,
@@ -384,7 +527,7 @@ export const TestOrchestratorLive = Layer.effect(
     ): Effect.Effect<SuiteRunResult, SandboxError> =>
       Effect.gen(function* () {
         const startedAt = new Date().toISOString();
-        const { result: run, selected } = yield* pickAndRun(rev, suite, req, mode, isolation, timeoutMs);
+        const { result: run, selected } = yield* pickAndRun(runStart, repoId, rev, suite, req, mode, isolation, timeoutMs);
         const filtered = req.filter !== undefined;
 
         let result: SuiteRunResult = run;
@@ -411,6 +554,7 @@ export const TestOrchestratorLive = Layer.effect(
           coverage: result.selection.coverage,
           reason: result.selection.reason,
           selected,
+          escaped: result.escape?.files ?? [],
           totalTests: result.totalTestsInRepo,
           passed: result.passed,
           failed: result.failed,
@@ -427,6 +571,7 @@ export const TestOrchestratorLive = Layer.effect(
           const startedAt = performance.now();
           const created = yield* store.createWorkspace({
             ...(req.name !== undefined ? { name: req.name } : {}),
+            ...(req.repo !== undefined ? { repo: req.repo } : {}),
             ...(req.files !== undefined ? { files: req.files } : {}),
             ...(req.sourceDir !== undefined ? { sourceDir: req.sourceDir } : {}),
             ...(req.gitUrl !== undefined ? { gitUrl: req.gitUrl } : {}),
@@ -438,6 +583,7 @@ export const TestOrchestratorLive = Layer.effect(
             workspaceId: created.workspaceId,
             revisionId: created.revision.revisionId,
             name: created.name,
+            repoId: created.repoId,
             snapshotHash: created.revision.snapshotHash,
             fileCount: created.fileCount,
             detected: created.revision.detected,
@@ -478,6 +624,7 @@ export const TestOrchestratorLive = Layer.effect(
           const startedAt = performance.now();
           const runId = `run_${Crypto.randomBytes(6).toString("hex")}`;
           const rev = yield* store.getRevision(req.workspaceId, req.revisionId);
+          const repoId = yield* store.repoIdOf(rev.workspaceId);
 
           const detected =
             req.runner && req.runner !== rev.detected.kind
@@ -491,7 +638,7 @@ export const TestOrchestratorLive = Layer.effect(
 
           const results: Array<SuiteRunResult> = [];
           for (const suite of suitesToRun(detected, mode, req.runner !== undefined)) {
-            results.push(yield* runSuite(runId, rev, suite, req, mode, isolation, timeoutMs));
+            results.push(yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs));
           }
 
           const primary = results[0]!;
@@ -524,6 +671,7 @@ export const TestOrchestratorLive = Layer.effect(
             wallTimeMs: Math.round(performance.now() - startedAt),
             summedShardMs: sum((r) => r.summedShardMs),
             shards: results.flatMap((r) => r.shards),
+            ...(primary.imbalance !== undefined ? { imbalance: primary.imbalance } : {}),
             suites: results,
           };
         }),
@@ -553,6 +701,7 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.isolation !== undefined ? { isolation: req.isolation } : {}),
             ...(req.noCache !== undefined ? { noCache: req.noCache } : {}),
             ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+            ...(req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
           });
 
           return {

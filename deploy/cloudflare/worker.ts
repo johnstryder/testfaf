@@ -1,5 +1,7 @@
 /**
- * testfaf on Cloudflare Containers (@cloudflare/sandbox 1.x).
+ * testfaf on Cloudflare Containers, via the native Durable Object container API
+ * (`extends DurableObject` + `this.ctx.container`). It does not use the legacy
+ * `Container` / `Sandbox` base classes, whose maintenance ends 2026-12-31.
  *
  * Routes (all except /health need `Authorization: Bearer $SANDBOX_TOKEN` when set):
  *   GET  /health

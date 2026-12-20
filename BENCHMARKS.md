@@ -1,8 +1,27 @@
 # `testfaf` Multi-Language Benchmarks
 
-Real numbers measured on bare-metal **Dell PowerEdge R630** (`rmeh-r630`, 56 vCPU Xeon, 125 GB RAM) using `bun run bench:langs --shards 16 --files 16` (16 test files/packages with 150ms work per file unless noted; 8 for Maven & Playwright).
+Real numbers measured on a bare-metal **Dell PowerEdge R630** host (56 vCPU Xeon, 125 GB RAM) using `bun run bench:langs --shards 16 --files 16` (16 test files/packages with 150ms work per file unless noted; 8 for Maven & Playwright).
 
-## 1. All 11 Languages & Runners on `rmeh-r630` (11/11 Passing)
+## Real repositories, full suites (2026-12-19)
+
+Full unit suites of two well-known projects at pinned commits, next to each project's own command.
+Hardware: one 12-core / 20-thread desktop CPU (Intel Core i7-12700K), 32 GB RAM, Linux, Node 26, Bun 1.4.
+testfaf used `process` isolation and 20 shards. Medians of 3 runs, after one stock warm-up. Reproduce with
+`bun run bench:real` ([script](./bench/run-real-repo-benchmarks.ts), [raw results](./bench/results/real-repos-2026-12-19.json),
+[write-up](./docs/blog/2026-12-real-repo-benchmarks.md)).
+
+| Repo (runner) | Tests | Stock full suite | testfaf cold | testfaf warm cache | One-file change: stock related mode | One-file change: testfaf `affected` |
+|---|---:|---:|---:|---:|---:|---:|
+| Vue 3 core `c4718f1` (vitest) | 4,420 | 6.7 s | 10.8 s (1.6x slower) | **165 ms** (41x) | 5.9 s (107 / 185 files) | 10.5 s (ran all) |
+| Prettier `505faaa` (jest) | 34,692 | 35.7 s | 38.3 s (1.07x slower) | 6.3 s\* / **189 ms** green (189x) | 1.8 s (3 files, misses regressions) | 38.4 s (ran all) |
+
+- **The warm cache is where testfaf wins.** Asking about a revision that has already passed takes ~200 ms, with full per-shard output.
+- **Cold, on one machine, testfaf is slower.** vitest and jest already use every core. Twenty shards means twenty runner processes, each repeating transforms and environment setup.
+- **`affected` ran every test on both repos.** The import graph's "named in a config" check is too broad. It matched `src/index.ts` in Vue's `rollup.config.js`, and the word `"ternary"` in Prettier's `eslint.config.js`. Prettier's format tests also load Prettier at runtime, which no static graph can follow. `jest --findRelatedTests` is fast but picks 3 files and misses a real bug planted in the ternary printer, which 33 format tests catch.
+- \*Three Prettier integration tests fail under testfaf only: fixture folders named `node_modules` are cloned as symlinks, and Prettier's CLI glob doesn't follow them. Failing shards aren't cached, so 3 of 20 shards rerun. Without those 3 files (1,598 files in `files` mode) the cache answers in 189 ms. testfaf's own file patterns also miss about 190 of jest's tests (`tests/unit/*.js`). See the write-up.
+- Before this benchmark, the warm cache missed every shard on pnpm workspaces such as Vue: vitest's `node_modules/.vite` results file changed the dependency fingerprint on every run. That is now fixed.
+
+## 1. All 11 Languages & Runners on the 56-vCPU R630 (11/11 Passing)
 
 | Language / Runner | Auto-Detected | Files / Passed | 1-Shard Baseline | Parallel Sharded | Speedup | Warm Cache |
 |---|---|---:|---:|---:|---:|---:|
@@ -25,7 +44,7 @@ Real numbers measured on bare-metal **Dell PowerEdge R630** (`rmeh-r630`, 56 vCP
 - **Cargo `target/` lock eliminated:** `cargo nextest archive --archive-file target/nextest.tar.zst` lets parallel Rust shards run lock-free.
 - **JVM & Chromium cold starts dominate Java & Playwright:** Java Maven (4.1s) and Playwright Chromium (2.9s) spend ~80% of wall time booting the JVM / headless browser — confirming why **pre-warmed Firecracker RAM snapshots** are the highest-leverage next step.
 
-## 2. Firecracker v1.18.0 KVM MicroVM Snapshots (`precision-3660`, `/dev/kvm`)
+## 2. Firecracker v1.18.0 KVM MicroVM Snapshots (Dell Precision 3660 workstation, `/dev/kvm`)
 
 | Workload | Isolation | Parallel VMs | Wall Time | Speedup | Cached |
 |---|---|---:|---:|---:|---:|
@@ -34,7 +53,7 @@ Real numbers measured on bare-metal **Dell PowerEdge R630** (`rmeh-r630`, 56 vCP
 | `next.js` 16-file sample | Firecracker KVM (`6.1.155+`) | **8 VMs** | **208 ms** | **2.6x** | **94 ms** |
 | `posthog` 16-file sample | Firecracker KVM (`6.1.155+`) | **8 VMs** | **125 ms** | **3.7x** | **1 ms** |
 
-*(Note: to run Firecracker KVM on `rmeh-r630` as `jhs`, grant `/dev/kvm` access via `sudo usermod -aG kvm jhs`.)*
+*(Note: to run Firecracker KVM as a non-root user, grant `/dev/kvm` access via `sudo usermod -aG kvm $USER`, then log in again.)*
 
 ## Cloudflare Containers (2026-12-16)
 
@@ -86,3 +105,7 @@ stdin, then the test runs. 16-file Bun suite, serial ≈ 2.8 s on one container:
 Before the one-exec change, warm shards spent ~1.1 s on plumbing (1,376 ms total).
 Now the in-Worker overhead is ~15–90 ms per shard. Runs right after a deploy are noisy
 while containers roll over (occasional 1–3 s outliers).
+
+## Head-to-head (vuejs/core, one agent iteration)
+
+testfaf vs `vitest --changed` vs Blacksmith Testbox vs Depot CI vs CircleCI Smarter Testing on the same change: see [`bench/head-to-head/METHOD.md`](bench/head-to-head/METHOD.md) (`bun run bench:h2h`).
