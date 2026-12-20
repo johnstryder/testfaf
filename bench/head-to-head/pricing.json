@@ -1,0 +1,48 @@
+{
+  "snapshotDate": "2026-12-19",
+  "note": "List prices for a ~4 vCPU Linux machine, the class every lane runs on. Cost per iteration = usdPerMinute x billed time of that iteration. Re-check before publishing and bump snapshotDate.",
+  "lanes": {
+    "testfaf": {
+      "machine": "GitHub-hosted ubuntu-latest (4 vCPU on public repos)",
+      "usdPerMinute": 0.012,
+      "billingGranularitySec": 60,
+      "source": "https://docs.github.com/en/billing/reference/actions-runner-pricing",
+      "basis": "linux_4_core list price; free on public repos, priced at the equivalent paid rate"
+    },
+    "vitest-changed": {
+      "machine": "GitHub-hosted ubuntu-latest (4 vCPU on public repos)",
+      "usdPerMinute": 0.012,
+      "billingGranularitySec": 60,
+      "source": "https://docs.github.com/en/billing/reference/actions-runner-pricing",
+      "basis": "linux_4_core list price"
+    },
+    "vitest-full": {
+      "machine": "GitHub-hosted ubuntu-latest (4 vCPU on public repos)",
+      "usdPerMinute": 0.012,
+      "billingGranularitySec": 60,
+      "source": "https://docs.github.com/en/billing/reference/actions-runner-pricing",
+      "basis": "linux_4_core list price"
+    },
+    "blacksmith-testbox": {
+      "machine": "Blacksmith Ubuntu x64 4 vCPU",
+      "usdPerMinute": 0.008,
+      "billingGranularitySec": 60,
+      "source": "https://www.blacksmith.sh/pricing",
+      "basis": "Testbox is billed per minute at runner prices (docs.blacksmith.sh/blacksmith-testbox/overview)"
+    },
+    "depot-ci": {
+      "machine": "depot-ubuntu-24.04-4 (4 vCPU / 16 GB)",
+      "usdPerMinute": 0.012,
+      "billingGranularitySec": 1,
+      "source": "https://depot.dev/docs/ci/overview",
+      "basis": "$0.00005 per vCPU-second, per-second billing, no minimum"
+    },
+    "circleci-smarter": {
+      "machine": "CircleCI Docker large (4 vCPU)",
+      "usdPerMinute": 0.012,
+      "billingGranularitySec": 60,
+      "source": "https://circleci.com/pricing/price-list/",
+      "basis": "20 credits/min x $0.0006/credit ($15 per 25,000). Per-minute rounding UNVERIFIED. Test-atom fees above the plan allowance are not included."
+    }
+  }
+}

@@ -86,3 +86,7 @@ stdin, then the test runs. 16-file Bun suite, serial ≈ 2.8 s on one container:
 Before the one-exec change, warm shards spent ~1.1 s on plumbing (1,376 ms total).
 Now the in-Worker overhead is ~15–90 ms per shard. Runs right after a deploy are noisy
 while containers roll over (occasional 1–3 s outliers).
+
+## Head-to-head (vuejs/core, one agent iteration)
+
+testfaf vs `vitest --changed` vs Blacksmith Testbox vs Depot CI vs CircleCI Smarter Testing on the same change: see [`bench/head-to-head/METHOD.md`](bench/head-to-head/METHOD.md) (`bun run bench:h2h`).
