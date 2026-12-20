@@ -1,6 +1,6 @@
 # testfaf on Cloudflare Containers: every toolchain the 11-language benchmark needs.
-# The donor image ships sandbox-shim (used by @cloudflare/sandbox Files). Keep the tag
-# equal to the installed @cloudflare/sandbox version.
+# The donor image ships sandbox-shim. The Worker no longer depends on @cloudflare/sandbox,
+# so this tag is pinned on its own.
 ARG SANDBOX_TOOLS_IMAGE=docker.io/cloudflare/sandbox:1.0.3
 FROM ${SANDBOX_TOOLS_IMAGE} AS sandbox-tools
 

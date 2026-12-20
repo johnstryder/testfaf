@@ -135,16 +135,17 @@ TESTFAF_API_TOKEN=... bun run src/cli.ts ci . --url http://127.0.0.1:8787 --shar
 | `process` | Zero-setup local dev & CI | Default |
 
 ### Optional Auth & Workspace Lifecycle
-- Set `TESTFAF_API_TOKEN=<secret>` to require `Authorization: Bearer <secret>` on `/v0/*` and `/mcp` (`/health` stays public).
+- Set `TESTFAF_API_TOKEN=<secret>` to require it on `/v0/*` and `/mcp` (`/health` stays public). Send it as `Authorization: Bearer <secret>` or `X-API-Key: <secret>`, whichever your agent's MCP config supports.
+- `/mcp` rejects browser requests whose `Origin` isn't loopback, to block DNS rebinding. Allow more with `TESTFAF_MCP_ALLOWED_ORIGINS=https://a.example,https://b.example` (`*` allows any). Requests with no `Origin` (agents, CLIs) are unaffected.
 - Manage workspaces via `GET /v0/workspaces`, `GET /v0/workspaces/:id`, and `DELETE /v0/workspaces/:id` (cleans SQLite + snapshot disk dirs).
 
 ## API & MCP Reference
 
 - `POST /v0/upload_test` — snapshot inline `files`, `sourceDir`, or `gitUrl`; auto-detects **all** suites in polyglot monorepos across **17 runners** (`bun`, `vitest`, `playwright`, `jest`, `node-test`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`).
 - `POST /v0/modify_test` — fork an immutable revision with updated `files`, `deletePaths`, or unified git `patch` (works for both app code and tests).
-- `POST /v0/run_test` — execute `all`, `affected` (reverse import-graph selection), or explicit `files` across parallel shards with content-addressed SQLite shard caching and pluggable isolation (`process`, `namespace`, `firecracker`).
+- `POST /v0/run_test` — execute `all`, `affected` (reverse import-graph selection, plus boundary tests that reach the code over the network), or explicit `files` across parallel shards with content-addressed SQLite shard caching and pluggable isolation (`process`, `namespace`, `firecracker`).
 - `POST /v0/send_code_diff` — apply a unified git `diff` onto a new revision and run the tests it can affect (`affected` by default, or `all`), in one call. Returns the new `revisionId` plus the full `run` result.
-- `POST /mcp` — Streamable HTTP JSON-RPC MCP endpoint exposing `upload_test`, `modify_test`, `run_test`, and `send_code_diff`.
+- `POST /mcp` — Streamable HTTP JSON-RPC MCP endpoint exposing `upload_test`, `modify_test`, `run_test`, and `send_code_diff`. Speaks MCP `2026-07-28` (stateless, `server/discover`) and still accepts `initialize` from `2025-03-26`, `2025-06-18` and `2025-11-25` clients. JSON responses only, so `GET`/`DELETE /mcp` return `405`.
 - `GET /health` & `GET /openapi.json`.
 
 See [AGENT.md](./AGENT.md) for the full agent guide, [SUPPORT.md](./SUPPORT.md) for the full language & snapshot matrix, and [BENCHMARKS.md](./BENCHMARKS.md) for real 56-core `r630` + Firecracker KVM numbers.

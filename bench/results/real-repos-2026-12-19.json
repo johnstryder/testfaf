@@ -1,0 +1,167 @@
+{
+  "hardware": "20 threads (12th Gen Intel(R) Core(TM) i7-12700K), 31 GB RAM, Linux 7.3, Node 26.3.0, Bun 1.4.5",
+  "shards": 20,
+  "repeat": 3,
+  "results": [
+    {
+      "id": "vue-core",
+      "label": "Vue 3 core (vitest)",
+      "sha": "c4718f17f1b168317f326c916419ca26696ffced",
+      "testFiles": 195,
+      "stock": {
+        "ms": 6703,
+        "runs": [
+          6652,
+          6704,
+          6703
+        ],
+        "passed": 4420,
+        "failed": 0
+      },
+      "upload": {
+        "ms": 52,
+        "fileCount": 708
+      },
+      "cold": {
+        "firstMs": 10824,
+        "ms": 10824,
+        "runs": [
+          10824,
+          10626,
+          10894
+        ],
+        "passed": 4420,
+        "failed": 0,
+        "shards": 20,
+        "ok": true
+      },
+      "warm": {
+        "ms": 165,
+        "runs": [
+          173,
+          162,
+          165
+        ],
+        "cachedShards": 20,
+        "shards": 20
+      },
+      "affected": {
+        "file": "packages/compiler-core/src/transforms/vIf.ts",
+        "describe": "a line appended to the compiler's v-if transform",
+        "ms": 10482,
+        "runs": [
+          10728,
+          10482,
+          10464
+        ],
+        "selected": 195,
+        "reason": "packages/compiler-core/src/transforms/vIf.ts is used by packages/compiler-core/src/index.ts, which the test config loads; running all tests",
+        "passed": 4420,
+        "ok": true
+      },
+      "related": {
+        "ms": 5877,
+        "runs": [
+          5909,
+          5872,
+          5877
+        ],
+        "files": 107,
+        "passed": 2789
+      },
+      "graph": {
+        "selected": 195,
+        "reason": "packages/compiler-core/src/transforms/vIf.ts is used by packages/compiler-core/src/index.ts, which the test config loads; running all tests"
+      }
+    },
+    {
+      "id": "prettier",
+      "label": "Prettier (jest)",
+      "sha": "505faaa05e184559a406a2adc8597c838d64c2d1",
+      "testFiles": 1601,
+      "stock": {
+        "ms": 35672,
+        "runs": [
+          35278,
+          36803,
+          35672
+        ],
+        "passed": 34692,
+        "failed": 0
+      },
+      "upload": {
+        "ms": 228,
+        "fileCount": 9837
+      },
+      "cold": {
+        "firstMs": 38278,
+        "ms": 38278,
+        "runs": [
+          38278,
+          38596,
+          37656
+        ],
+        "passed": 34498,
+        "failed": 3,
+        "shards": 20,
+        "ok": false
+      },
+      "warm": {
+        "ms": 6251,
+        "runs": [
+          6239,
+          6251,
+          6262
+        ],
+        "cachedShards": 17,
+        "shards": 20
+      },
+      "affected": {
+        "file": "src/language-js/print/ternary.js",
+        "describe": "a line appended to the JavaScript ternary printer",
+        "ms": 38413,
+        "runs": [
+          37930,
+          38413,
+          38584
+        ],
+        "selected": 1601,
+        "reason": "No green run of jest yet; running all tests",
+        "passed": 34498,
+        "ok": false
+      },
+      "related": {
+        "ms": 1777,
+        "runs": [
+          1787,
+          1777,
+          1766
+        ],
+        "files": 3,
+        "passed": 57
+      },
+      "graph": {
+        "selected": 1601,
+        "reason": "src/language-js/print/ternary.js is used by src/language-js/print/ternary.js, which the test config loads; running all tests"
+      },
+      "greenSubset": {
+        "excluded": [
+          "tests/integration/__tests__/patterns-glob.js",
+          "tests/integration/__tests__/patterns.js",
+          "tests/integration/__tests__/with-node-modules.js"
+        ],
+        "files": 1598,
+        "coldMs": 36737,
+        "ok": true,
+        "warmMs": 189,
+        "warmRuns": [
+          188,
+          194,
+          189
+        ],
+        "cachedShards": 20,
+        "shards": 20
+      }
+    }
+  ]
+}

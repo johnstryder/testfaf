@@ -22,7 +22,7 @@ Register the Streamable HTTP MCP server in your agent client:
 }
 ```
 
-See the [README quickstart](./README.md#2-connect-your-agent) for exact Claude Code, Cursor and Codex configs, including the optional `TESTFAF_API_TOKEN` bearer header.
+If the server sets `TESTFAF_API_TOKEN`, add the token as a header: `"headers": { "Authorization": "Bearer <token>" }`, or `"X-API-Key": "<token>"` for clients that only take a key header. See the [README quickstart](./README.md#2-connect-your-agent) for exact Claude Code, Cursor and Codex configs.
 
 ## 2. The Agent Loop
 
@@ -88,5 +88,8 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
 - **Keep caching on:** omit `noCache` so unchanged shards return in ~1ms (`cached: true`); only set `noCache: true` when diagnosing flaky tests.
 - **Every suite runs:** `mode: "all"` and `"affected"` run every detected suite (e.g. vitest, Playwright and pytest in one repo), unless you pass `runner`. `ok` is true only if every suite passed; `suites[]` has each suite's own `ok`, `selection` and `shards`. A runner that is not installed fails its suite with exit code 127.
 - **Check how tests were chosen:** `selection.coverage` is `full` (every test ran), `graph` (only tests the import graph links to your change), `unchanged` (nothing changed since the last green run) or `files` (the files you named); `selection.reason` says why. A `graph` green covers only what imports reach: before finishing, run `mode: "all"`.
-- **Escapes:** when a `mode: "all"` run fails a file that an earlier green `affected` run of the same revision skipped, that suite's `suites[].escape` names the files and the `affectedRunId`. The `affected` green was wrong for those files, so don't trust a `graph` green for that kind of change.
+- **Boundary tests:** a test that reaches the code over the network (HTTP, WebSocket, a client such as `supertest` or `axios`, a `localhost` URL), itself or through a helper only tests use, runs under `affected` whenever any non-test file changed, even if the import graph does not link it to the change. Playwright tests always count. If a test reaches the app in a way testfaf cannot see (a server started elsewhere, gRPC, a database), put `// @testfaf-boundary` (or `# @testfaf-boundary` in Python) in the test or its helper.
+- **Apps outside the workspace:** a boundary test's pass is never reused from the cache, because the app it drives may have changed. If that app has a version, pass it as `externalRef` (e.g. its commit SHA): passes are then reused for the same `externalRef` only.
+- **Escapes:** when a `mode: "all"` run fails a file that an earlier green `affected` run of the same revision skipped, that suite's `suites[].escape` names the files and the `affectedRunId`. The `affected` green was wrong for those files, so don't trust a `graph` green for that kind of change. A failed unfiltered `all` run also un-marks the revision green, and later `affected` runs select the escaped files again until a run is green.
 - **Read structured failures:** inspect `shards[].ok`, `shards[].failed`, and `shards[].stderr` to fix failing assertions, then loop `modify_test` → `run_test`.
+- **Read shard timing:** each shard has `dispatchedAt`, `readyAt`, `workStartAt` and `endAt` (ms since the call began; `workStartAt − dispatchedAt` is startup), and `cachedFromMs` on a cache hit. `imbalance.maxOverMean` well above 1 means one shard held the run up. If `imbalance.floorMs` is close to the slowest shard, a single file sets the floor, so use fewer shards or split that file. Pass the same `repo` to `upload_test` on every upload so testfaf learns per-file durations and balances shards across uploads.
