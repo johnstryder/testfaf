@@ -35,6 +35,8 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
 
 **Shortcut:** **`send_code_diff`** does steps 2 and 3 in one call: send your `git diff` and get back the new `revisionId` and the result of the tests that diff can affect.
 
+4. **`mutate_diff`** *(once green, before finishing)* — Checks that your tests actually guard your change. It mutates only the JS/TS lines your revision changed and runs the whole suite against each mutant. Each **surviving mutant** is a change to your code that no test notices, usually a missing assertion or a mock standing in for the code under test. Add or tighten tests until the survivors that matter are gone.
+
 ## 3. Exact Payloads (MCP `tools/call` or HTTP `POST /v0/<tool>`)
 
 ### Upload a local repo or inline files
@@ -79,6 +81,16 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
 }
 ```
 *(`mode` defaults to `"affected"`: every test this diff, or anything changed since the last green run, can break. Pass `"mode": "all"` for the final gate. Read `ok` and `run.shards[]` exactly as for `run_test`; a diff that does not apply returns `400` and no revision.)*
+
+### Check that your tests guard the change
+```json
+// POST /v0/mutate_diff  (or MCP tool: mutate_diff)
+{
+  "workspaceId": "ws_abc123",
+  "minScore": 0.8
+}
+```
+*(Mutates the latest revision's changed lines against its parent; pass `revisionId` / `againstRevisionId` to pick others, e.g. the revision before your whole fix attempt. Read `score` and `hunks[].survivors[]`: each has `file`, `line`, `operator`, `original → replacement` and the `mutatedLine`. `timeout` mutants (usually infinite loops) count as caught. If the unmodified revision fails its own tests, `ok` is false and nothing is scored. `operators` narrows the groups: `relational`, `equality`, `arithmetic`, `logical`, `literal`, `statement`.)*
 
 ## 4. Agent Rules of Thumb
 - **Upload once, reuse `workspaceId`:** never re-upload the whole repo between edits; always use `modify_test`.

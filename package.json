@@ -11,6 +11,7 @@
     "serve": "bun run src/cli.ts serve",
     "cli": "bun run src/cli.ts",
     "bench:langs": "bun run bench/run-language-benchmarks.ts",
+    "bench:mutate": "bun run bench/mutate-diff-fanout.ts",
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
     "test:oracles": "vitest run"

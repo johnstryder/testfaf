@@ -263,6 +263,119 @@ export const SendCodeDiffResponse = Schema.Struct({
 });
 export type SendCodeDiffResponse = typeof SendCodeDiffResponse.Type;
 
+/** JS/TS mutation operator groups. Each mutates only tokens on changed lines. */
+export const MutationOperator = Schema.Literals([
+  /** `<` ↔ `<=`, `>` ↔ `>=` (binary, spaced, so generics are left alone). */
+  "relational",
+  /** `===` ↔ `!==`, `==` ↔ `!=`. */
+  "equality",
+  /** `+` ↔ `-`, `*` ↔ `/`, `%` → `*`, `+=` ↔ `-=`, `++` ↔ `--`. */
+  "arithmetic",
+  /** `&&` ↔ `||`, `??` → `&&`, a prefix `!` dropped. */
+  "logical",
+  /** `true` ↔ `false`, `0` → `1`, `1` → `0`, `n` → `n+1`, a non-empty string → `""`. */
+  "literal",
+  /** A call statement `foo(x);` → `;`, `return expr` → `return undefined`. */
+  "statement",
+]);
+export type MutationOperator = typeof MutationOperator.Type;
+
+export const MutateDiffRequest = Schema.Struct({
+  workspaceId: Schema.String,
+  /** Revision whose changed lines are mutated (defaults to the workspace's latest). */
+  revisionId: Schema.optionalKey(Schema.String),
+  /**
+   * An ancestor revision to diff against (defaults to the parent). The changed lines are the
+   * lines added or changed on the way from it to `revisionId`.
+   */
+  againstRevisionId: Schema.optionalKey(Schema.String),
+  /** Operator groups to apply (defaults to all). */
+  operators: Schema.optionalKey(Schema.Array(MutationOperator)),
+  /** At most this many mutants run, spread evenly over the diff (default 200). */
+  maxMutants: Schema.optionalKey(Schema.Number),
+  /** When set (0–1), `ok` is false if the mutation score is below it. */
+  minScore: Schema.optionalKey(Schema.Number),
+  /** How many mutants run at once (defaults to the server's max concurrency). */
+  concurrency: Schema.optionalKey(Schema.Number),
+  isolation: Schema.optionalKey(IsolationMode),
+  /** Per-mutant timeout in ms (default: 4× the baseline run plus 2 s, capped at the server's timeout). */
+  timeoutMs: Schema.optionalKey(Schema.Number),
+});
+export type MutateDiffRequest = typeof MutateDiffRequest.Type;
+
+/**
+ * `killed`: some suite failed. `timeout`: the suite ran past the timeout, often a mutant-made
+ * infinite loop; counted as killed. `survived`: every suite still passed.
+ */
+export const MutantStatus = Schema.Literals(["killed", "survived", "timeout"]);
+export type MutantStatus = typeof MutantStatus.Type;
+
+export const MutantResult = Schema.Struct({
+  id: Schema.String,
+  file: Schema.String,
+  line: Schema.Number,
+  column: Schema.Number,
+  operator: MutationOperator,
+  original: Schema.String,
+  replacement: Schema.String,
+  /** The mutated line, trimmed. */
+  mutatedLine: Schema.String,
+  status: MutantStatus,
+  durationMs: Schema.Number,
+});
+export type MutantResult = typeof MutantResult.Type;
+
+export const MutatedHunk = Schema.Struct({
+  file: Schema.String,
+  /** Changed lines of the new file, inclusive. */
+  startLine: Schema.Number,
+  endLine: Schema.Number,
+  /** Mutants run in this hunk (sampling may leave some out). */
+  mutants: Schema.Number,
+  killed: Schema.Number,
+  survived: Schema.Number,
+  /** `(killed + timeout) / mutants`, or null when no mutant ran here. */
+  score: Schema.NullOr(Schema.Number),
+  /** Mutants no test caught: each is a change to this hunk the tests would let through. */
+  survivors: Schema.Array(MutantResult),
+});
+export type MutatedHunk = typeof MutatedHunk.Type;
+
+export const MutateDiffResponse = Schema.Struct({
+  workspaceId: Schema.String,
+  revisionId: Schema.String,
+  againstRevisionId: Schema.String,
+  isolation: IsolationMode,
+  /**
+   * False when the unmutated revision fails its own tests (nothing can be scored), or when
+   * `minScore` was given and the score is below it.
+   */
+  ok: Schema.Boolean,
+  message: Schema.optionalKey(Schema.String),
+  /** `(killed + timeout) / mutantsRun`, or null when no mutant ran. */
+  score: Schema.NullOr(Schema.Number),
+  /** Candidates that parsed and change the emitted JS. */
+  mutantsGenerated: Schema.Number,
+  mutantsRun: Schema.Number,
+  killed: Schema.Number,
+  survived: Schema.Number,
+  timedOut: Schema.Number,
+  /** Candidates dropped before running: did not parse, or emit the same JS as another. */
+  droppedInvalid: Schema.Number,
+  droppedEquivalent: Schema.Number,
+  /** Changed files left out, with why (not JS/TS source, a test file, deleted). */
+  skippedFiles: Schema.Array(Schema.Struct({ file: Schema.String, reason: Schema.String })),
+  hunks: Schema.Array(MutatedHunk),
+  /** The suites each mutant runs, whole. */
+  runners: Schema.Array(RunnerKind),
+  baselineMs: Schema.Number,
+  /** Time spent preparing worker-slot forks and swapping mutated files in and out. */
+  forkMs: Schema.Number,
+  summedMutantMs: Schema.Number,
+  wallTimeMs: Schema.Number,
+});
+export type MutateDiffResponse = typeof MutateDiffResponse.Type;
+
 export const WorkspaceSummary = Schema.Struct({
   workspaceId: Schema.String,
   name: Schema.String,

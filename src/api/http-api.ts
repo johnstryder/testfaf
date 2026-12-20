@@ -8,6 +8,8 @@ import {
   HealthResponse,
   ModifyTestRequest,
   ModifyTestResponse,
+  MutateDiffRequest,
+  MutateDiffResponse,
   RunTestRequest,
   RunTestResponse,
   SendCodeDiffRequest,
@@ -74,6 +76,20 @@ export const SendCodeDiffEndpoint = HttpApiEndpoint.post(
   },
 );
 
+export const MutateDiffEndpoint = HttpApiEndpoint.post(
+  "mutateDiff",
+  "/v0/mutate_diff",
+  {
+    payload: MutateDiffRequest,
+    success: MutateDiffResponse,
+    error: [
+      HttpApiError.BadRequest,
+      HttpApiError.NotFound,
+      HttpApiError.InternalServerError,
+    ],
+  },
+);
+
 export const ListWorkspacesEndpoint = HttpApiEndpoint.get(
   "listWorkspaces",
   "/v0/workspaces",
@@ -108,6 +124,7 @@ export class TestfafGroup extends HttpApiGroup.make("Testfaf")
   .add(ModifyTestEndpoint)
   .add(RunTestEndpoint)
   .add(SendCodeDiffEndpoint)
+  .add(MutateDiffEndpoint)
   .add(ListWorkspacesEndpoint)
   .add(GetWorkspaceEndpoint)
   .add(DeleteWorkspaceEndpoint) {}

@@ -8,7 +8,8 @@ Open-source, self-hosted sharded & snapshot-cached test execution API and MCP se
 - `POST /v0/modify_test` — fork an immutable revision with updated `files`, `deletePaths`, or unified git `patch` (works for both app code and tests).
 - `POST /v0/run_test` — execute `all`, `affected` (reverse import-graph selection), or explicit `files` across parallel shards with content-addressed SQLite shard caching and pluggable isolation (`process`, `namespace`, `firecracker`).
 - `POST /v0/send_code_diff` — apply a unified git `diff` onto a new revision and run the tests it can affect (`affected` by default, or `all`), in one call. Returns the new `revisionId` plus the full `run` result.
-- `POST /mcp` — Streamable HTTP JSON-RPC MCP endpoint exposing `upload_test`, `modify_test`, `run_test`, and `send_code_diff`.
+- `POST /v0/mutate_diff` — mutate only the JS/TS lines a revision changed (relational, equality, arithmetic, logical, literal and statement/return operators), run the whole suite against each mutant in parallel forks of the revision, and return the mutation score plus the surviving mutants per changed hunk. Optional `minScore` gate.
+- `POST /mcp` — Streamable HTTP JSON-RPC MCP endpoint exposing `upload_test`, `modify_test`, `run_test`, `send_code_diff`, and `mutate_diff`.
 - `GET /health` & `GET /openapi.json`.
 
 See [AGENT.md](./AGENT.md) for copy-paste coding-agent & MCP instructions, [SUPPORT.md](./SUPPORT.md) for the full language & snapshot matrix, and [BENCHMARKS.md](./BENCHMARKS.md) for real 56-core `r630` + Firecracker KVM numbers.

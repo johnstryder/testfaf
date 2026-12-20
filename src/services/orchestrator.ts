@@ -1,4 +1,6 @@
 import * as Crypto from "node:crypto";
+import * as Fs from "node:fs";
+import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -8,7 +10,7 @@ import {
   type InvalidPathError,
   type PatchApplyError,
   type RevisionNotFound,
-  type SandboxError,
+  SandboxError,
   type SnapshotStoreError,
   type WorkspaceNotFound,
 } from "../errors.ts";
@@ -19,6 +21,11 @@ import type {
   IsolationMode,
   ModifyTestRequest,
   ModifyTestResponse,
+  MutantResult,
+  MutateDiffRequest,
+  MutateDiffResponse,
+  MutatedHunk,
+  MutationOperator,
   RunMode,
   RunTestRequest,
   RunTestResponse,
@@ -34,7 +41,17 @@ import { ResultCache } from "./cache.ts";
 import { matchedNoTests, RunnerDetector } from "./detector.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { DependencyGraph } from "./graph.ts";
-import { type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
+import {
+  applyMutant,
+  candidateMutants,
+  changedLines,
+  loaderFor,
+  type MutantCandidate,
+  spreadSample,
+  toHunks,
+  vetMutants,
+} from "./mutate.ts";
+import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 
 export interface TestOrchestratorService {
   readonly uploadTest: (
@@ -75,6 +92,17 @@ export interface TestOrchestratorService {
     | PatchApplyError
     | SnapshotStoreError
     | SandboxError
+  >;
+
+  /**
+   * Mutate the lines a revision changed, run each mutant against the whole suite in a fork of
+   * the revision, and report the mutation score and surviving mutants per changed hunk.
+   */
+  readonly mutateDiff: (
+    req: MutateDiffRequest,
+  ) => Effect.Effect<
+    MutateDiffResponse,
+    WorkspaceNotFound | RevisionNotFound | InvalidInputError | SandboxError
   >;
 }
 
@@ -118,6 +146,18 @@ export const suitesToRun = (
   }
   return picked;
 };
+
+const DEFAULT_MAX_MUTANTS = 200;
+const ALL_OPERATORS: ReadonlyArray<MutationOperator> = [
+  "relational",
+  "equality",
+  "arithmetic",
+  "logical",
+  "literal",
+  "statement",
+];
+/** Test files the detector may not list, such as helpers beside the tests. */
+const TEST_PATH = /(^|\/)(__tests__|__mocks__|tests?)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
 
 export const TestOrchestratorLive = Layer.effect(
   TestOrchestrator,
@@ -421,7 +461,282 @@ export const TestOrchestratorLive = Layer.effect(
         return result;
       });
 
+    /**
+     * Mutates the changed lines of a revision and runs every mutant against the whole suite.
+     *
+     * Fan-out: one fork of the revision per worker slot, made once (`cloneDirFast` hardlinks, so
+     * a fork costs a directory walk, not a copy). For each mutant a slot swaps in the mutated
+     * file, runs every suite until one fails, and links the original back. A mutant never sees
+     * another's edit, and N mutants cost `slots` forks, not N.
+     */
+    const mutateDiff = (
+      req: MutateDiffRequest,
+    ): Effect.Effect<
+      MutateDiffResponse,
+      WorkspaceNotFound | RevisionNotFound | InvalidInputError | SandboxError
+    > =>
+      Effect.gen(function* () {
+        const startedAt = performance.now();
+        const invalid = (message: string) => Effect.fail(new InvalidInputError({ message }));
+        const maxMutants = req.maxMutants ?? DEFAULT_MAX_MUTANTS;
+        if (!Number.isInteger(maxMutants) || maxMutants < 1) {
+          return yield* invalid("mutate_diff `maxMutants` must be a positive integer");
+        }
+        if (req.minScore !== undefined && !(req.minScore >= 0 && req.minScore <= 1)) {
+          return yield* invalid("mutate_diff `minScore` must be between 0 and 1");
+        }
+        if (req.concurrency !== undefined && !(Number.isInteger(req.concurrency) && req.concurrency >= 1)) {
+          return yield* invalid("mutate_diff `concurrency` must be a positive integer");
+        }
+
+        const rev = yield* store.getRevision(req.workspaceId, req.revisionId);
+        const againstId = req.againstRevisionId ?? rev.parentRevisionId;
+        if (againstId === null) {
+          return yield* invalid(
+            "mutate_diff needs a diff: this revision has no parent, so pass `againstRevisionId` or mutate a later revision",
+          );
+        }
+        const against = yield* store.getRevision(req.workspaceId, againstId);
+
+        // Every file changed on the way from `against` to `rev`.
+        const changed = new Set<string>();
+        let walk: RevisionRecord = rev;
+        while (walk.revisionId !== against.revisionId) {
+          for (const f of walk.changedFiles) changed.add(f);
+          if (walk.parentRevisionId === null) {
+            return yield* invalid(
+              `mutate_diff: revision ${against.revisionId} is not an ancestor of ${rev.revisionId}`,
+            );
+          }
+          walk = yield* store.getRevision(req.workspaceId, walk.parentRevisionId);
+        }
+
+        const operators = new Set<MutationOperator>(req.operators ?? ALL_OPERATORS);
+        const testFiles = new Set([
+          ...rev.detected.testFiles,
+          ...rev.detected.suites.flatMap((s) => s.testFiles),
+        ]);
+        const skippedFiles: Array<{ file: string; reason: string }> = [];
+        const fileHunks: Array<{ file: string; hunks: Array<[number, number]> }> = [];
+        const sources = new Map<string, string>();
+        let generated: Array<MutantCandidate & { file: string }> = [];
+        let droppedInvalid = 0;
+        let droppedEquivalent = 0;
+
+        for (const file of [...changed].sort()) {
+          const abs = Path.join(rev.rootDir, file);
+          const loader = loaderFor(file);
+          if (!Fs.existsSync(abs)) skippedFiles.push({ file, reason: "deleted" });
+          else if (testFiles.has(file) || TEST_PATH.test(file)) skippedFiles.push({ file, reason: "test file" });
+          else if (loader === null) skippedFiles.push({ file, reason: "not JS/TS source" });
+          else {
+            const after = Fs.readFileSync(abs, "utf8");
+            const beforePath = Path.join(against.rootDir, file);
+            const before = Fs.existsSync(beforePath) ? Fs.readFileSync(beforePath, "utf8") : null;
+            const lines = changedLines(before, after);
+            if (lines.length === 0) continue;
+            fileHunks.push({ file, hunks: toHunks(lines) });
+            sources.set(file, after);
+            const vetted = vetMutants(after, loader, candidateMutants(after, new Set(lines), operators));
+            droppedInvalid += vetted.invalid;
+            droppedEquivalent += vetted.equivalent;
+            generated = generated.concat(vetted.mutants.map((m) => ({ ...m, file })));
+          }
+        }
+
+        const selected = spreadSample(generated, maxMutants);
+        const suites = suitesToRun(rev.detected, "all", false);
+        const isolation: IsolationMode = req.isolation ?? cfg.defaultIsolation;
+
+        const report = (
+          results: ReadonlyArray<MutantResult>,
+          extra: { ok?: boolean; message?: string; baselineMs: number; forkMs: number },
+        ): MutateDiffResponse => {
+          const caught = (r: MutantResult) => r.status !== "survived";
+          const killed = results.filter((r) => r.status === "killed").length;
+          const timedOut = results.filter((r) => r.status === "timeout").length;
+          const survived = results.length - killed - timedOut;
+          const score = results.length === 0 ? null : (killed + timedOut) / results.length;
+          const hunks: Array<MutatedHunk> = fileHunks.flatMap(({ file, hunks }) =>
+            hunks.map(([startLine, endLine]) => {
+              const mine = results.filter((r) => r.file === file && r.line >= startLine && r.line <= endLine);
+              const k = mine.filter(caught).length;
+              return {
+                file,
+                startLine,
+                endLine,
+                mutants: mine.length,
+                killed: k,
+                survived: mine.length - k,
+                score: mine.length === 0 ? null : k / mine.length,
+                survivors: mine.filter((r) => !caught(r)),
+              };
+            }),
+          );
+          const belowMin = req.minScore !== undefined && score !== null && score < req.minScore;
+          const message =
+            extra.message ??
+            (belowMin
+              ? `Mutation score ${score!.toFixed(2)} is below minScore ${req.minScore}: ${survived} mutant(s) survived.`
+              : generated.length === 0
+                ? "No mutants: the diff changes no mutable JS/TS source lines."
+                : undefined);
+          return {
+            workspaceId: rev.workspaceId,
+            revisionId: rev.revisionId,
+            againstRevisionId: against.revisionId,
+            isolation,
+            ok: (extra.ok ?? true) && !belowMin,
+            ...(message !== undefined ? { message } : {}),
+            score,
+            mutantsGenerated: generated.length,
+            mutantsRun: results.length,
+            killed,
+            survived,
+            timedOut,
+            droppedInvalid,
+            droppedEquivalent,
+            skippedFiles,
+            hunks,
+            runners: suites.map((s) => s.kind),
+            baselineMs: extra.baselineMs,
+            forkMs: extra.forkMs,
+            summedMutantMs: results.reduce((a, r) => a + r.durationMs, 0),
+            wallTimeMs: Math.round(performance.now() - startedAt),
+          };
+        };
+
+        if (selected.length === 0) return report([], { baselineMs: 0, forkMs: 0 });
+
+        /** Runs every suite whole in `rootDir`, stopping at the first that fails. */
+        const runSuites = (rootDir: string, timeoutMs: number) =>
+          Effect.gen(function* () {
+            let durationMs = 0;
+            let slowestMs = 0;
+            for (const suite of suites) {
+              const { cmd, env } = detector.buildShardCommand({
+                rootDir,
+                runner: suite.kind,
+                files: suite.testFiles,
+                shardIndex: 0,
+                shardCount: 1,
+                allFiles: true,
+              });
+              const exec = yield* sandbox.execute({
+                rootDir,
+                cmd,
+                env,
+                isolation,
+                timeoutMs,
+                shardFiles: suite.testFiles,
+              });
+              durationMs += exec.durationMs;
+              slowestMs = Math.max(slowestMs, exec.durationMs);
+              if (exec.timedOut || exec.exitCode !== 0) {
+                return { ok: false, timedOut: exec.timedOut, durationMs, slowestMs, runner: suite.kind, exec };
+              }
+            }
+            return { ok: true, timedOut: false, durationMs, slowestMs, runner: null, exec: null };
+          });
+
+        // The unmutated revision must pass, or a failing mutant proves nothing.
+        const baseline = yield* runSuites(rev.rootDir, req.timeoutMs ?? cfg.defaultTimeoutMs);
+        if (!baseline.ok) {
+          const tail = `${baseline.exec?.stdout ?? ""}\n${baseline.exec?.stderr ?? ""}`.trim().slice(-2000);
+          return report([], {
+            ok: false,
+            message: `The unmutated revision fails its own ${baseline.runner} suite, so no mutant can be scored. Fix the tests first.\n${tail}`,
+            baselineMs: baseline.durationMs,
+            forkMs: 0,
+          });
+        }
+        const timeoutMs =
+          req.timeoutMs ?? Math.min(cfg.defaultTimeoutMs, baseline.slowestMs * 4 + 2000);
+
+        const slotCount = Math.min(req.concurrency ?? cfg.maxConcurrency, selected.length);
+        const slotsRoot = Path.join(cfg.dataDir, "mutants", `mut-${Crypto.randomBytes(6).toString("hex")}`);
+        let forkMs = 0;
+        const timed = <T>(fn: () => T): T => {
+          const t0 = performance.now();
+          try {
+            return fn();
+          } finally {
+            forkMs += performance.now() - t0;
+          }
+        };
+
+        const results: Array<MutantResult> = new Array(selected.length);
+        let nextIndex = 0;
+
+        const work = Effect.gen(function* () {
+          const slots = yield* Effect.try({
+            try: () =>
+              timed(() =>
+                Array.from({ length: slotCount }, (_, k) => {
+                  const dir = Path.join(slotsRoot, `slot-${k}`);
+                  cloneDirFast(rev.rootDir, dir);
+                  return dir;
+                }),
+              ),
+            catch: (e) =>
+              new SandboxError({ isolation, message: `mutate_diff could not fork the revision: ${String(e)}` }),
+          });
+
+          yield* Effect.forEach(
+            slots,
+            (slotDir) =>
+              Effect.gen(function* () {
+                while (nextIndex < selected.length) {
+                  const index = nextIndex++;
+                  const m = selected[index]!;
+                  const target = Path.join(slotDir, m.file);
+                  const mutated = applyMutant(sources.get(m.file)!, m);
+                  // Unlink first: the slot's file is a hardlink to the revision's own.
+                  timed(() => {
+                    Fs.rmSync(target, { force: true });
+                    Fs.writeFileSync(target, mutated);
+                  });
+                  const run = yield* runSuites(slotDir, timeoutMs).pipe(
+                    Effect.ensuring(
+                      Effect.sync(() =>
+                        timed(() => {
+                          Fs.rmSync(target, { force: true });
+                          try {
+                            Fs.linkSync(Path.join(rev.rootDir, m.file), target);
+                          } catch {
+                            Fs.copyFileSync(Path.join(rev.rootDir, m.file), target);
+                          }
+                        }),
+                      ),
+                    ),
+                  );
+                  const lineText = mutated.split("\n")[m.line - 1] ?? "";
+                  results[index] = {
+                    id: `m${index + 1}`,
+                    file: m.file,
+                    line: m.line,
+                    column: m.column,
+                    operator: m.operator,
+                    original: m.original,
+                    replacement: m.replacement,
+                    mutatedLine: lineText.trim().slice(0, 300),
+                    status: run.ok ? "survived" : run.timedOut ? "timeout" : "killed",
+                    durationMs: run.durationMs,
+                  };
+                }
+              }),
+            { concurrency: "unbounded", discard: true },
+          );
+        }).pipe(
+          Effect.ensuring(Effect.sync(() => Fs.rmSync(slotsRoot, { recursive: true, force: true }))),
+        );
+        yield* work;
+
+        return report(results, { baselineMs: baseline.durationMs, forkMs: Math.round(forkMs) });
+      });
+
     const service: TestOrchestratorService = {
+      mutateDiff,
       uploadTest: (req) =>
         Effect.gen(function* () {
           const startedAt = performance.now();

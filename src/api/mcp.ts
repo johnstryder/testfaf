@@ -5,6 +5,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Schema from "effect/Schema";
 import {
   ModifyTestRequest,
+  MutateDiffRequest,
   RunTestRequest,
   SendCodeDiffRequest,
   UploadTestRequest,
@@ -139,6 +140,45 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "mutate_diff",
+    description:
+      "Check that the tests guard a change: mutate only the JS/TS lines a revision changed (operators, literals, call statements, returns), run the whole suite against each mutant in parallel snapshot forks, and return the mutation score plus the surviving mutants per changed hunk. A survivor is a change to your code that no test notices, often a sign of over-mocking or missing assertions.",
+    inputSchema: {
+      type: "object",
+      required: ["workspaceId"],
+      properties: {
+        workspaceId: { type: "string" },
+        revisionId: {
+          type: "string",
+          description: "Revision whose changed lines are mutated (defaults to the latest)",
+        },
+        againstRevisionId: {
+          type: "string",
+          description: "Ancestor revision to diff against (defaults to the parent)",
+        },
+        operators: {
+          type: "array",
+          items: {
+            type: "string",
+            enum: ["relational", "equality", "arithmetic", "logical", "literal", "statement"],
+          },
+          description: "Operator groups to apply (defaults to all)",
+        },
+        maxMutants: { type: "number", description: "Cap on mutants run (default 200)" },
+        minScore: {
+          type: "number",
+          description: "0-1; when set, ok is false if the mutation score is below it",
+        },
+        concurrency: { type: "number" },
+        isolation: {
+          type: "string",
+          enum: ["process", "namespace", "firecracker", "cloudflare"],
+        },
+        timeoutMs: { type: "number", description: "Per-mutant timeout" },
+      },
+    },
+  },
 ] as const;
 
 const jsonRpcOk = (id: string | number | null | undefined, result: unknown) =>
@@ -163,6 +203,7 @@ const decodeUpload = Schema.decodeUnknownEffect(UploadTestRequest);
 const decodeModify = Schema.decodeUnknownEffect(ModifyTestRequest);
 const decodeRun = Schema.decodeUnknownEffect(RunTestRequest);
 const decodeSendDiff = Schema.decodeUnknownEffect(SendCodeDiffRequest);
+const decodeMutateDiff = Schema.decodeUnknownEffect(MutateDiffRequest);
 
 export const McpRoutesLive = HttpRouter.use((router) =>
   Effect.gen(function* () {
@@ -190,6 +231,11 @@ export const McpRoutesLive = HttpRouter.use((router) =>
       if (toolName === "send_code_diff") {
         return decodeSendDiff(args).pipe(
           Effect.flatMap((p) => orchestrator.sendCodeDiff(p)),
+        );
+      }
+      if (toolName === "mutate_diff") {
+        return decodeMutateDiff(args).pipe(
+          Effect.flatMap((p) => orchestrator.mutateDiff(p)),
         );
       }
       return null;

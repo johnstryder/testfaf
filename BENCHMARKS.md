@@ -86,3 +86,23 @@ stdin, then the test runs. 16-file Bun suite, serial ≈ 2.8 s on one container:
 Before the one-exec change, warm shards spent ~1.1 s on plumbing (1,376 ms total).
 Now the in-Worker overhead is ~15–90 ms per shard. Runs right after a deploy are noisy
 while containers roll over (occasional 1–3 s outliers).
+
+## `mutate_diff` fan-out (2026-12-19, `i7-12700K`, 20 CPUs)
+
+`bun run bench:mutate`: a diff adds 20 small functions to one module, which yields 180 mutants
+after the transpiler check. The suite is 8 Bun test files (~20 ms of work each, ~172 ms per whole-suite
+run), and 2,000 padding files keep forks honest. Every mutant runs the **whole** suite.
+
+| Isolation | Slots | Mutants | Score | Suite ms / mutant | Fork ms (total) | Wall ms | Wall ms / mutant | Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| process | 1 | 180 | 0.56 | 172 | 14 | 31,238 | 173.5 | 1.0x |
+| process | 4 | 180 | 0.56 | 174 | 22 | 8,038 | 44.7 | 3.9x |
+| process | 8 | 180 | 0.56 | 175 | 38 | 4,257 | 23.6 | 7.3x |
+| process | 16 | 180 | 0.56 | 177 | 69 | **2,372** | **13.2** | **13.2x** |
+| namespace | 1 | 180 | 0.56 | 174 | 14 | 32,671 | 181.5 | 1.0x |
+| namespace | 16 | 180 | 0.56 | 179 | 73 | **2,511** | **13.9** | **13.0x** |
+
+- **Fan-out is nearly linear.** Wall time per mutant falls from one suite run (~173 ms) to ~13 ms on 16 slots. Per-mutant suite time barely rises (172 → 177 ms), so the slots do not contend.
+- **Forks are not the cost.** One `cloneDirFast` per slot, then a file swap per mutant: 69 ms in all for 180 mutants. With **20,000 files** in the repo, a fresh clone costs 45 ms. Slots spent 728 ms in total, where a fresh fork per mutant would have spent ~8.1 s (180 × 45 ms).
+- **The suite is the cost.** Mutant cost is whole-suite cost, so large suites want a smaller `maxMutants` (default 200, sampled evenly over the diff) or narrower `operators`.
+- **Firecracker was not measured:** the host has `/dev/kvm` but no `firecracker` binary. Each mutant run goes through `sandbox.execute`, so `isolation: "firecracker"` restores from the warm RAM snapshot (~10–25 ms, §2) per mutant run. Rerun with `--isolation process,namespace,firecracker` on a Firecracker host.

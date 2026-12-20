@@ -125,6 +125,21 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
           );
         }),
       )
+      .handle("mutateDiff", ({ payload }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* TestOrchestrator;
+          return yield* orchestrator.mutateDiff(payload).pipe(
+            Effect.catchTags({
+              WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              InvalidInputError: () =>
+                Effect.fail(new HttpApiError.BadRequest()),
+              SandboxError: () =>
+                Effect.fail(new HttpApiError.InternalServerError()),
+            }),
+          );
+        }),
+      )
       .handle("listWorkspaces", () =>
         Effect.gen(function* () {
           const store = yield* SnapshotStore;
