@@ -881,7 +881,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           // Nothing of a revision that failed half-way is left behind.
           return yield* Effect.gen(function* () {
             const changedSet = new Set<string>();
-            const deletedFiles: Array<string> = [];
+            const deletedSet = new Set<string>();
 
             if (opts.patch) {
               const landed = new Map<string, string>();
@@ -905,7 +905,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 changedSet.add(path);
                 // A path the patch removed (a deletion, or a rename's old name) is a deleted file.
                 if (Fs.existsSync(Path.join(base.rootDir, path)) && !Fs.existsSync(Path.join(revDir, path))) {
-                  deletedFiles.push(path);
+                  deletedSet.add(path);
                 }
               }
             }
@@ -924,6 +924,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 // Break hardlink before overwriting so immutable parent revision stays untouched!
                 Fs.rmSync(abs, { force: true });
                 Fs.writeFileSync(abs, content, "utf-8");
+                deletedSet.delete(landed);
                 changedSet.add(landed);
               }
             }
@@ -935,13 +936,14 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 const landed = yield* own(revDir, safe);
                 if (Fs.existsSync(abs)) {
                   Fs.rmSync(abs, { force: true });
-                  deletedFiles.push(landed);
+                  deletedSet.add(landed);
                   changedSet.add(landed);
                 }
               }
             }
 
             const changedFiles = Array.from(changedSet).sort();
+            const deletedFiles = Array.from(deletedSet).sort();
             const { hash: snapshotHash } = computeSnapshotHash(revDir);
             const detected = yield* detector.detect(
               revDir,
