@@ -44,10 +44,16 @@ export const parseFileTimings = (
   const lines = Bun.stripANSI(`${stdout}\n${stderr}`).split("\n");
 
   if (runner === "bun") {
-    // "a.test.ts:" starts a file; "(pass) name [30.31ms]" is one of its tests.
+    // "a.test.ts:" starts a file (wrapped in "::group::a.test.ts:" under GITHUB_ACTIONS);
+    // "(pass) name [30.31ms]" is one of its tests.
     let current: string | null = null;
     for (const line of lines) {
-      const header = line.match(/^(\S.*\.[cm]?[jt]sx?):$/);
+      if (line === "::endgroup::") {
+        current = null;
+        continue;
+      }
+      if (line.startsWith("::") && !line.startsWith("::group::")) continue;
+      const header = line.match(/^(?:::group::)?(\S.*\.[cm]?[jt]sx?):$/);
       if (header) {
         current = header[1]!;
         continue;

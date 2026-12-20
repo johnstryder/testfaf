@@ -28,6 +28,28 @@ test("bun: each file's time is the sum of its tests' times", () => {
   });
 });
 
+test("bun: parses file headers wrapped in GitHub Actions ::group:: annotations", () => {
+  const stderr = [
+    "bun test v1.4.5 (a7733435c)",
+    "",
+    "::group::a.test.ts:",
+    "(pass) a [30.31ms]",
+    "(pass) b [1.20ms]",
+    "",
+    "::endgroup::",
+    "",
+    "::group::sub/b.test.ts:",
+    "::error file=sub/b.test.ts,line=5,col=1,title=failed in helper.ts::boom",
+    "(fail) c [60.17ms]",
+    "",
+    "::endgroup::",
+  ].join("\n");
+  expect(parseFileTimings("bun", "", stderr, ["a.test.ts", "sub/b.test.ts"])).toEqual({
+    "a.test.ts": 31.51,
+    "sub/b.test.ts": 60.17,
+  });
+});
+
 test("vitest: the file lines of the default reporter", () => {
   const stdout = [
     " RUN  v4.1.12 /repo",
