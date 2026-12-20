@@ -10,14 +10,15 @@ import {
   SendCodeDiffRequest,
   UploadTestRequest,
 } from "../schema.ts";
+import { TestfafConfig } from "../config.ts";
 import { TestOrchestrator } from "../services/orchestrator.ts";
-
-interface JsonRpcRequest {
-  readonly jsonrpc?: string;
-  readonly id?: string | number | null;
-  readonly method?: string;
-  readonly params?: Record<string, unknown>;
-}
+import {
+  forbiddenOrigin,
+  handleMcpPost,
+  isOriginAllowed,
+  type McpReply,
+  methodNotAllowed,
+} from "./mcp-protocol.ts";
 
 const MCP_TOOLS = [
   {
@@ -38,6 +39,11 @@ const MCP_TOOLS = [
           description: "Local directory path to snapshot",
         },
         gitUrl: { type: "string", description: "Git URL to shallow-clone" },
+        repo: {
+          type: "string",
+          description:
+            "Stable project identity across uploads (e.g. `acme/app`). Keys per-file durations for shard balancing; defaults to the normalized gitUrl, else the name.",
+        },
         ref: { type: "string", description: "Optional git ref/branch" },
         runner: {
           type: "string",
@@ -105,6 +111,11 @@ const MCP_TOOLS = [
         },
         noCache: { type: "boolean" },
         timeoutMs: { type: "number" },
+        externalRef: {
+          type: "string",
+          description:
+            "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
       },
     },
   },
@@ -137,6 +148,11 @@ const MCP_TOOLS = [
         },
         noCache: { type: "boolean" },
         timeoutMs: { type: "number" },
+        externalRef: {
+          type: "string",
+          description:
+            "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
       },
     },
   },
@@ -181,64 +197,40 @@ const MCP_TOOLS = [
   },
 ] as const;
 
-const jsonRpcOk = (id: string | number | null | undefined, result: unknown) =>
-  HttpServerResponse.jsonUnsafe({
-    jsonrpc: "2.0",
-    id: id ?? null,
-    result,
-  });
-
-const jsonRpcErr = (
-  id: string | number | null | undefined,
-  code: number,
-  message: string,
-) =>
-  HttpServerResponse.jsonUnsafe({
-    jsonrpc: "2.0",
-    id: id ?? null,
-    error: { code, message },
-  });
-
 const decodeUpload = Schema.decodeUnknownEffect(UploadTestRequest);
 const decodeModify = Schema.decodeUnknownEffect(ModifyTestRequest);
 const decodeRun = Schema.decodeUnknownEffect(RunTestRequest);
 const decodeSendDiff = Schema.decodeUnknownEffect(SendCodeDiffRequest);
 const decodeMutateDiff = Schema.decodeUnknownEffect(MutateDiffRequest);
 
+const toResponse = (reply: McpReply) =>
+  reply.body === undefined
+    ? HttpServerResponse.empty({ status: reply.status, headers: reply.headers })
+    : HttpServerResponse.jsonUnsafe(reply.body, { status: reply.status, headers: reply.headers });
+
 export const McpRoutesLive = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const orchestrator = yield* TestOrchestrator;
+    const cfg = yield* TestfafConfig;
 
     const dispatchTool = (
-      toolName: unknown,
+      toolName: string,
       args: unknown,
     ): Effect.Effect<unknown, unknown> | null => {
-      if (toolName === "upload_test") {
-        return decodeUpload(args).pipe(
-          Effect.flatMap((p) => orchestrator.uploadTest(p)),
-        );
+      switch (toolName) {
+        case "upload_test":
+          return decodeUpload(args).pipe(Effect.flatMap((p) => orchestrator.uploadTest(p)));
+        case "modify_test":
+          return decodeModify(args).pipe(Effect.flatMap((p) => orchestrator.modifyTest(p)));
+        case "run_test":
+          return decodeRun(args).pipe(Effect.flatMap((p) => orchestrator.runTest(p)));
+        case "send_code_diff":
+          return decodeSendDiff(args).pipe(Effect.flatMap((p) => orchestrator.sendCodeDiff(p)));
+        case "mutate_diff":
+          return decodeMutateDiff(args).pipe(Effect.flatMap((p) => orchestrator.mutateDiff(p)));
+        default:
+          return null;
       }
-      if (toolName === "modify_test") {
-        return decodeModify(args).pipe(
-          Effect.flatMap((p) => orchestrator.modifyTest(p)),
-        );
-      }
-      if (toolName === "run_test") {
-        return decodeRun(args).pipe(
-          Effect.flatMap((p) => orchestrator.runTest(p)),
-        );
-      }
-      if (toolName === "send_code_diff") {
-        return decodeSendDiff(args).pipe(
-          Effect.flatMap((p) => orchestrator.sendCodeDiff(p)),
-        );
-      }
-      if (toolName === "mutate_diff") {
-        return decodeMutateDiff(args).pipe(
-          Effect.flatMap((p) => orchestrator.mutateDiff(p)),
-        );
-      }
-      return null;
     };
 
     yield* router.add(
@@ -246,73 +238,17 @@ export const McpRoutesLive = HttpRouter.use((router) =>
       "/mcp",
       Effect.gen(function* () {
         const req = yield* HttpServerRequest.HttpServerRequest;
-        const raw = yield* req.json.pipe(Effect.catch(() => Effect.succeed(null)));
-        if (!raw || typeof raw !== "object") {
-          return jsonRpcErr(null, -32700, "Invalid JSON-RPC payload");
+        if (!isOriginAllowed(req.headers.origin, cfg.mcpAllowedOrigins)) {
+          return toResponse(forbiddenOrigin);
         }
-        const rpc = raw as JsonRpcRequest;
-
-        if (rpc.method === "initialize") {
-          return jsonRpcOk(rpc.id, {
-            protocolVersion: "2025-03-26",
-            capabilities: { tools: {} },
-            serverInfo: { name: "testfaf", version: "0.1.0" },
-          });
-        }
-
-        if (rpc.method === "notifications/initialized") {
-          return HttpServerResponse.empty({ status: 202 });
-        }
-
-        if (rpc.method === "tools/list") {
-          return jsonRpcOk(rpc.id, { tools: MCP_TOOLS });
-        }
-
-        if (rpc.method === "tools/call") {
-          const toolName = rpc.params?.name;
-          const args = rpc.params?.arguments ?? {};
-          const callEffect = dispatchTool(toolName, args);
-
-          if (!callEffect) {
-            return jsonRpcErr(
-              rpc.id,
-              -32601,
-              `Unknown tool: ${String(toolName)}`,
-            );
-          }
-
-          return yield* callEffect.pipe(
-            Effect.map((data) =>
-              jsonRpcOk(rpc.id, {
-                content: [{ type: "text", text: JSON.stringify(data) }],
-                structuredContent: data,
-              }),
-            ),
-            Effect.catch((err) =>
-              Effect.succeed(
-                jsonRpcOk(rpc.id, {
-                  isError: true,
-                  content: [
-                    {
-                      type: "text",
-                      text:
-                        typeof err === "object" && err !== null && "message" in err
-                          ? String((err as { message: unknown }).message)
-                          : String(err),
-                    },
-                  ],
-                }),
-              ),
-            ),
-          );
-        }
-
-        return jsonRpcErr(
-          rpc.id,
-          -32601,
-          `Method not found: ${String(rpc.method)}`,
-        );
+        const raw: unknown = yield* req.json.pipe(Effect.catch(() => Effect.succeed(undefined)));
+        return toResponse(yield* handleMcpPost(req.headers, raw, MCP_TOOLS, dispatchTool));
       }),
     );
+
+    // No server-initiated stream and no sessions: GET and DELETE get 405.
+    for (const method of ["GET", "DELETE"] as const) {
+      yield* router.add(method, "/mcp", Effect.succeed(toResponse(methodNotAllowed)));
+    }
   }),
 );

@@ -1,3 +1,4 @@
+import * as Crypto from "node:crypto";
 import * as Os from "node:os";
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer";
 import * as Effect from "effect/Effect";
@@ -19,6 +20,7 @@ import {
 import { SandboxBackendLive } from "./sandbox/backend.ts";
 import { ResultCache, SqliteResultCacheLive } from "./services/cache.ts";
 import { RunnerDetectorLive } from "./services/detector.ts";
+import { SqliteFileDurationsLive } from "./services/durations.ts";
 import { DependencyGraphLive } from "./services/graph.ts";
 import {
   TestOrchestrator,
@@ -174,6 +176,19 @@ const isPublicPath = (rawUrl: string): boolean => {
   return path === "/health" || path === "/openapi.json";
 };
 
+/** The token from `Authorization: Bearer <t>` or `X-API-Key: <t>`; agent platforms send either. */
+export const presentedToken = (headers: Readonly<Record<string, string | undefined>>): string => {
+  const auth = headers.authorization ?? "";
+  if (/^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, "").trim();
+  return (headers["x-api-key"] ?? "").trim();
+};
+
+const tokensMatch = (presented: string, expected: string): boolean => {
+  const a = Buffer.from(presented);
+  const b = Buffer.from(expected);
+  return a.length === b.length && Crypto.timingSafeEqual(a, b);
+};
+
 const makeAuthMiddleware = (cfg: TestfafConfigData) =>
   HttpRouter.middleware(
     (httpApp) =>
@@ -183,11 +198,13 @@ const makeAuthMiddleware = (cfg: TestfafConfigData) =>
         if (req.method.toUpperCase() === "OPTIONS" || isPublicPath(req.url)) {
           return yield* httpApp;
         }
-        const auth = req.headers.authorization ?? "";
-        if (auth !== `Bearer ${cfg.apiToken}`) {
+        if (!tokensMatch(presentedToken(req.headers), cfg.apiToken)) {
           return HttpServerResponse.jsonUnsafe(
-            { error: "Unauthorized: valid Bearer TESTFAF_API_TOKEN required" },
-            { status: 401 },
+            {
+              error:
+                "Unauthorized: send TESTFAF_API_TOKEN as `Authorization: Bearer <token>` or `X-API-Key: <token>`",
+            },
+            { status: 401, headers: { "www-authenticate": 'Bearer realm="testfaf"' } },
           );
         }
         return yield* httpApp;
@@ -203,6 +220,7 @@ export const makeCoreServicesLayer = (
   const detectorLayer = RunnerDetectorLive;
   const graphLayer = DependencyGraphLive;
   const cacheLayer = SqliteResultCacheLive.pipe(Layer.provide(dbLayer));
+  const durationsLayer = SqliteFileDurationsLive.pipe(Layer.provide(dbLayer));
   const sandboxLayer = SandboxBackendLive.pipe(Layer.provide(configLayer));
   const storeLayer = LocalSnapshotStoreLive.pipe(
     Layer.provide(Layer.mergeAll(configLayer, dbLayer, detectorLayer)),
@@ -215,6 +233,7 @@ export const makeCoreServicesLayer = (
         detectorLayer,
         graphLayer,
         cacheLayer,
+        durationsLayer,
         sandboxLayer,
       ),
     ),

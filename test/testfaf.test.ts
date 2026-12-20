@@ -74,6 +74,46 @@ describe("RunnerDetector auto-detection", () => {
     expect(res.testFiles).toEqual(["tests/test_billing.py"]);
   });
 
+  test("pytest test files are matched by file name, not by a test_ folder", async () => {
+    const res = await detect({
+      "pyproject.toml": "[tool.pytest.ini_options]\n",
+      "tests/test_lazy/__init__.py": "",
+      "tests/test_lazy/type_c.py": "class C: ...\n",
+      "tests/test_lazy/test_types.py": "def test_ok(): assert True\n",
+      "tests/schema_test.py": "def test_ok(): assert True\n",
+    });
+    expect(res.testFiles).toEqual(["tests/schema_test.py", "tests/test_lazy/test_types.py"]);
+  });
+
+  test("pytest testpaths in pyproject.toml scope the suite", async () => {
+    const res = await detect({
+      "pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+      "tests/conftest.py": "",
+      "tests/frame_test.py": "def test_ok(): assert True\n",
+      "tpch/tests/conftest.py": "",
+      "tpch/tests/queries_test.py": "def test_ok(): assert True\n",
+    });
+    expect(res.testFiles).toEqual(["tests/frame_test.py"]);
+  });
+
+  test("pytest testpaths are read from pytest.ini, tox.ini and setup.cfg, globs included", async () => {
+    const files = {
+      "pyproject.toml": "[project]\nname = 'x'\n",
+      "unit/test_a.py": "def test_ok(): assert True\n",
+      "pkg/one/tests/test_b.py": "def test_ok(): assert True\n",
+      "bench/test_c.py": "def test_ok(): assert True\n",
+    };
+    const want = ["pkg/one/tests/test_b.py", "unit/test_a.py"];
+    const ini = "testpaths =\n    unit\n    pkg/*/tests\nmarkers = slow\n";
+    expect((await detect({ ...files, "pytest.ini": `[pytest]\n${ini}` })).testFiles).toEqual(want);
+    expect((await detect({ ...files, "tox.ini": `[tox]\nenvlist = py\n\n[pytest]\n${ini}` })).testFiles).toEqual(want);
+    expect((await detect({ ...files, "setup.cfg": `[metadata]\nname = x\n\n[tool:pytest]\n${ini}` })).testFiles).toEqual(want);
+    // No testpaths anywhere: every test file counts, as a bare `pytest` would collect.
+    expect((await detect(files)).testFiles).toEqual(["bench/test_c.py", ...want]);
+    // A testpaths naming nothing here is ignored rather than leaving the suite empty.
+    expect((await detect({ ...files, "pytest.ini": "[pytest]\ntestpaths = gone\n" })).testFiles).toHaveLength(3);
+  });
+
   test("detects go-test by package dir", async () => {
     const res = await detect({
       "go.mod": "module example.com/demo\n",

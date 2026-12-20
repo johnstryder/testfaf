@@ -4,6 +4,8 @@ Every term testfaf uses, what it means, and whether it exists yet.
 
 - **main**: in the code on `main` (as of PR #13 and the Cloudflare commits, 2026-12-18).
 - **#13**: on `main`, new in PR #13 (the stack of #3–#12).
+- **#31**: new in PR #31 (shard timings and LPT balancing, the first slice of shard-balancing.md).
+- **#32**: new in PR #32 (e2e-selection first slice).
 - **proposed**: only in a design doc under `docs/explore/`. No code yet.
 
 Citations name a symbol and its file, not a line number, so they survive edits.
@@ -27,7 +29,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 
 | Term | Status | Meaning |
 |---|---|---|
-| **`upload_test`** | main | Snapshots a repo (`sourceDir`, inline `files` or `gitUrl`), detects the runner and returns a `workspaceId`. |
+| **`upload_test`** | main / #31 | Snapshots a repo (`sourceDir`, inline `files` or `gitUrl`), detects the runner and returns a `workspaceId`. Since #31 it takes an optional `repo` and returns the `repoId` (§8). |
 | **`modify_test`** | main | Applies `files`, `deletePaths` or a unified `patch` to a revision, which creates a new revision. Returns `changedFiles`, `deletedFiles` and `parentRevisionId`. |
 | **`run_test`** | main | Runs tests on a revision in shards. Returns a `RunTestResponse` with `ok`, counts, shards, `wallTimeMs` and `summedShardMs`. |
 | **`send_code_diff`** | #13 | `modify_test` + `run_test` in one call. Takes a unified `diff`, an optional `baseRevisionId` and `mode` (`affected` by default, or `all`). Returns the new `revisionId`, `applyMs`, `ok` (= `run.ok`) and the full `run`. MCP tool and `POST /v0/send_code_diff`. |
@@ -43,10 +45,11 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | Term | Status | Meaning |
 |---|---|---|
 | **`mode: "all"`** | main | Run every detected test. This is the final gate. |
-| **`mode: "affected"`** | main / #13 | Run only the tests a change can break. Since #13, "the change" is everything changed **since the last green run** for that runner (`changesSinceGreen`), not just the last edit. The import graph only narrows the selection for `bun`, `vitest`, `jest` and `node-test` (`GRAPH_RUNNERS`). Every other runner (Playwright, pytest, Go, …) runs all its tests. It also runs everything when a lockfile or config changes (`GLOBAL_INVALIDATORS`, `LOADED_BY_RUNNER`), when a changed file is gone, or when a changed file reaches no test. |
+| **`mode: "affected"`** | main / #13 / #32 | Run only the tests a change can break. Since #13, "the change" is everything changed **since the last green run** for that runner (`changesSinceGreen`), not just the last edit. The import graph only narrows the selection for `bun`, `vitest`, `jest` and `node-test` (`GRAPH_RUNNERS`). Every other runner (Playwright, pytest, Go, …) runs all its tests. It also runs everything when a lockfile or config changes (`GLOBAL_INVALIDATORS`, `LOADED_BY_RUNNER`), when a changed file is gone, or when a changed file reaches no test. Since #32 it also runs every **boundary test** when any non-test file changed, and every test that escaped a selection since the last green run (`escapedSinceGreen`). |
 | **`mode: "files"`** | main | Run the files you name. It never proves green. |
 | **`filter`** | main | Test-name substring or regex passed to the runner. A filtered run never proves green. |
 | **green / `provesGreen` / `markGreen`** | #13 | A revision is green for a runner only after an **unfiltered, non-`files`** run in which tests really ran and all passed. `markGreen` records that, and `affected` builds on it. |
+| **un-mark green** / `unmarkGreen` | #32 | A failed unfiltered `mode: "all"` run deletes the revision's `green_runs` row for that runner, so `affected` stops building on a revision that is really red. |
 | **`ok`** | main / #13 | True only when the selected tests **ran** and all passed. A run where no test ran is not green (#8). |
 | **`matchedNoTests`** | #13 | Spots a runner that stopped because the name filter matched nothing. That counts as zero tests, not a failure (`detector.ts`). |
 | **DependencyGraph** / **import closure** | main / #13 | The JS/TS import graph `affected` uses (`graph.ts`). A test runs unless the graph shows the change cannot reach it. An import it can't resolve (path alias, bare or dynamic) marks the importer **unclear**, and unclear tests always run. `collectShardClosure` gives a shard's files plus everything they import. |
@@ -57,16 +60,20 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | Term | Status | Meaning |
 |---|---|---|
 | **shard** | main | One runner invocation over a subset of the selected test files. All shards run at once. |
-| **`partitionIntoShards`** | main | Deals files round-robin (`idx % count`) in detector order and ignores durations. |
+| **`partitionIntoShards`** | #31 | Splits files with the **frozen split** of their `repoId` + runner + shard count, and repacks with **LPT** from `file_durations` only when the frozen split leaves a shard empty, or idles more than 20% of shard time (`REPACK_IDLE_SHARE`, i.e. `maxOverMean > 1.25`) and LPT would finish sooner. Never when every frozen shard is already cached. The planning is `planShards` (`shard-balance.ts`). *(On main it dealt files round-robin in detector order.)* |
+| **frozen split** / **`shard_layouts`** | #31 | The shard index each file had last time, per `repoId` + runner + shard count. Files keep it, new files join the least-loaded shard, so reruns keep their cache keys. |
+| **`file_durations`** | #31 | LPT input: a moving average (EMA, α = 0.3) of each file's duration per `repoId` + runner + file, from the runner's own per-file times (`parseFileTimings`: `bun`, `vitest`, `go-test`). Not a run history. Filtered and timed-out shards and cache hits add nothing. Kept when a workspace is deleted. |
+| **duration bucketing** | #31 | LPT weighs each file by its duration rounded to a power of two (`bucketMs`), so small drift between runs does not reshuffle shards. A file with no estimate weighs the median of those that have one. |
 | **shard count** | main | `min(req.shards ?? maxConcurrency, maxConcurrency, selected tests)`. `maxConcurrency` defaults to the **local** CPU count, even for remote backends. `cargo-test`, `zig-test`, `ctest` and `gtest` always get 1 shard (`supportsShardingFor`); ctest runs `-j` inside it. |
 | **splits itself** / **`partition`** | #13 | `cargo-nextest` gets the full file list in every shard and split it themselves (`--partition count:i/N`). `partition` (`"i/N"`) goes into the cache key so the shards no longer collide (this was the nextest cache bug). |
-| **cache key** (`computeKey`, `cache.ts`) | #13 | sha256 of `{v:3, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`. Any change to a shard's file set is a cache miss. |
+| **cache key** (`computeKey`, `cache.ts`) | #13 / #32 | sha256 of `{v:3, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`, plus `externalRef` for a shard holding a boundary test (#32). Any change to a shard's file set is a cache miss. |
+| **`externalRef`** | #32 | Optional `run_test` / `send_code_diff` field (`--external-ref` on `testfaf ci`): a version of whatever outside the workspace the boundary tests reach, such as the app's commit SHA. A shard holding a boundary test skips the cache without it, and keys on it with it. |
 | **`allFiles`** | #13 | False when the caller picked only some files. Some runners run less then, so it is part of the key. |
 | **`shard_cache`** | main | The only table of shard results: one row per cache key, overwritten (`INSERT OR REPLACE`). It holds **no history**. |
-| **only passes are cached** | #13 | Failed or timed-out shards are never cached, so a flaky failure can clear on the next run (cache oracle LAW 3). |
+| **only passes are cached** | #13 | Failed or timed-out shards are never cached, so a flaky failure can clear on the next run (cache oracle LAW 3). Since #32, a boundary test's pass is cached only under an `externalRef`. |
 | **exit 124** | main | The timeout convention. A timed-out shard reports exit code 124 and `timedOut: true`. |
 | **128 KiB truncation** | main | Shard stdout and stderr are each cut at 128 KiB (`MAX_OUTPUT_BYTES`, `backend.ts`). |
-| **`durationMs`** | main | One number per shard whose meaning differs by backend: spawn→exit for process; `max(guest, host)` for Firecracker, which excludes snapshot restore; and Worker-side time for Cloudflare, which excludes the ~150 ms network round trip. It is set to 0 on a cache hit. |
+| **`durationMs`** | main | One number per shard whose meaning differs by backend: spawn→exit for process; `max(guest, host)` for Firecracker, which excludes snapshot restore; and Worker-side time for Cloudflare, which excludes the ~150 ms network round trip. It is set to 0 on a cache hit, and since #31 `cachedFromMs` holds the original. For timing that means the same on every backend, use the phases (§8). |
 | **nested fan-out** | main | N shards × M workers inside each runner. vitest (`--maxWorkers=1`) and jest (`--runInBand`) are capped. Playwright, go-test (`-p`) and nextest (`test-threads`) are not. |
 
 ## 5. Isolation modes (`IsolationMode`)
@@ -90,7 +97,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`runShard`** / **one exec per shard** | main | Files arrive as a tab-separated base64 **stdin manifest**, and one `bash -c` unpacks them and `exec timeout`s the test command. This replaced several round trips: ~1.1 s of overhead became ~15–90 ms. |
 | **`ensureRunning`** | main | Starts the container if it is stopped, with the chosen image and instance. |
 | **inactivity timeout** | main | 20 min. It is per Durable Object instance and not inherited, so it is **re-armed in the constructor** whenever the object wakes, or a warm container gets stopped. |
-| **nested KVM** | main | Cloudflare Containers expose `/dev/kvm`, so Firecracker runs inside them. The sweet spot is 1 VM per vCPU (4 VMs on 4 vCPU). |
+| **nested KVM** | main | Cloudflare Containers currently expose `/dev/kvm`, so Firecracker can run inside them (sweet spot: 1 VM per vCPU, so 4 VMs on 4 vCPU). Cloudflare **does not document this** and could remove it. Nothing in `deploy/cloudflare/` depends on it: `/v0/exec` shards and `/v0/bench` run as plain container execs. Only a manual Firecracker run inside the `sandbox` image (which ships the rootfs) needs it. |
 
 ## 7. Benchmark vocabulary (`BENCHMARKS.md`)
 
@@ -109,9 +116,9 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Doc(s) | Meaning |
 |---|---|---|
-| **`runs`** | all | **Shipped in #20.** Append-only table, one row per suite per `run_test`: run, runner, workspace, revision, `snapshot_hash`, mode, isolation, filtered, `ok`, `coverage`, `reason`, selected tests and counts. No account column. The prerequisite for almost every proposal. |
+| **`runs`** | all | **Shipped in #20.** Append-only table, one row per suite per `run_test`: run, runner, workspace, revision, `snapshot_hash`, mode, isolation, filtered, `ok`, `coverage`, `reason`, selected tests and counts, and (since #32) `escaped_json`, the files that escaped. No account column. The prerequisite for almost every proposal. |
 | **`shard_runs`** | all | One row per shard per run: files, cached, `savedMs`, `timedOut`, `durationMs` and phase timestamps. *(Was `run_shards` in agent-loop-telemetry and `shard_outcomes` in flake-quarantine.)* |
-| **`repoId`** | shard-balancing, flake-quarantine | Stable identity across uploads: the **explicit `repo` field on `upload_test`, else the normalized `gitUrl`, else the upload `name`**. It keys duration and flake history so they outlive workspace GC. |
+| **`repoId`** | shard-balancing, flake-quarantine | **Shipped in #31** (column `workspaces.repo_id`, `repoIdFor`; the gitUrl is normalized to `host/path` without credentials). Stable identity across uploads: the **explicit `repo` field on `upload_test`, else the normalized `gitUrl`, else the upload `name`**. It keys duration and flake history so they outlive workspace GC. |
 | **actor** | fail-before, flake-quarantine | Who made a request, **derived from the bearer token**. Each token has a name and a role: `agent` (`TESTFAF_API_TOKEN`) or `admin` (`TESTFAF_ADMIN_TOKEN`). "A human" means an admin token. The engine has no accounts; testfaf-web maps its tokens to accounts on its side. |
 | **session** | telemetry (testfaf-web) | One workspace by default, or an optional `sessionId` on `run_test` / `modify_test`. |
 
@@ -128,17 +135,19 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Meaning |
 |---|---|
-| **HTTP-boundary gap** | E2E and live-server tests reach the app over the network, not imports, so the import graph can't link them. Since #13 it is much smaller: Playwright, pytest and Go run in full under `affected`. What remains: a JS unit-runner test that hits HTTP, where the graph sees no import path. |
+| **HTTP-boundary gap** | E2E and live-server tests reach the app over the network, not imports, so the import graph can't link them. Since #13 it is much smaller: Playwright, pytest and Go run in full under `affected`. What remained, a JS unit-runner test that hits HTTP where the graph sees no import path, is closed in #32 by boundary tests, except for network use the scan can't see (use `@testfaf-boundary`). |
 | **`selection` block** | **Shipped in #14:** `{coverage, reason}` on every run. `uncoveredChangedFiles` was dropped: since #13 a changed file that reaches no test forces a full run, so the list would always be empty. |
 | **`suites[]`** | **Shipped in #15.** Nested `RunTestResponse` field, one entry per detected suite, each with its own selection and result. A suite whose files an earlier suite owns is left out. |
 | **`selection.coverage`** | **Shipped in #14:** `full`, `graph`, `unchanged` (nothing changed since the last green run) or `files`. `mapped` would arrive with the config map. *(Was called "verdict".)* |
-| **boundary suite** | A suite marked as crossing a process or network boundary (Playwright, or one the user flags). |
+| **boundary suite** | A suite marked as crossing a process or network boundary (Playwright, or one the user flags). Shipped per test file instead: see **boundary test**. |
+| **boundary test** | **Shipped in #32** (`DependencyGraph.boundaryTests`). A test that may reach the code over a process or network boundary: every Playwright test; a JS/TS test that uses the network itself or through a helper only tests use; a pytest test that imports an HTTP client or sits under a `conftest.py` that does; or one marked `@testfaf-boundary`. Runs under `affected` whenever a non-test file changed; its pass is cached only under an `externalRef`. |
+| **`@testfaf-boundary`** | **Shipped in #32.** A comment that marks a test (or a JS helper its tests import) as a boundary test, for network use the scan can't see. |
 | **`boundary-blind`** | A boundary suite with 0 graph hits while non-test source changed. **It can't occur since #13**, because Playwright, pytest and Go are not graph runners and always run in full. So no opt-out flag exists. |
 | **config map** (option B) | Hand-written rules mapping source globs to specs. An unmapped file means run all. |
 | **route extraction** (option C) | Match URLs in specs to server route handlers, then use the handler's import closure. |
-| **escaped regression** / **`suites[].escape`** | A failure that `affected` skipped and a later `all` run on the **same revision** caught. **Shipped in #20.** |
-| **`externalRef`** | Proposed optional `run_test` field: a version of whatever outside the workspace a boundary suite tests (such as the app's commit SHA). It goes into the cache key; without it, boundary suites skip the cache. |
-| **un-mark green** | Proposed: a failed unfiltered `all` run removes the revision's `green_runs` mark, so `affected` stops building on a revision that is really red. |
+| **escaped regression** / **`suites[].escape`** | A failure that `affected` skipped and a later `all` run on the **same revision** caught. **Shipped in #20.** Since #32 the files are kept in `runs.escaped_json`, and `affected` selects them again until a run is green. |
+| **`externalRef`** | **Shipped in #32**; see §4. |
+| **un-mark green** | **Shipped in #32**; see §3. |
 
 ### fail-before-pass-after.md
 
@@ -168,15 +177,27 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Meaning |
 |---|---|
-| **LPT** (longest processing time first) | Sort files by past duration, longest first, and put each on the least-loaded shard. Within 4/3 of optimal. |
+| **LPT** (longest processing time first) | **Shipped in #31** (see `partitionIntoShards`). Sort files by past duration, longest first, and put each on the least-loaded shard. Within 4/3 of optimal. |
 | **floor** | `max(longest file, W/N) + startup`. No partitioning beats it. |
-| **`imbalance`** | Proposed field `{maxOverMean, tailWasteMs, floorMs}`. **Tail waste** = `N·max − Σ` shard time. |
+| **`imbalance`** | **Shipped in #31** on each `suites[]` entry, and at the top for the primary suite: `{maxOverMean, tailWasteMs, floorMs?}` over the executed shards, each timed `endAt − dispatchedAt`. **Tail waste** = `N·max − Σ` shard time. `floorMs` (the longest file) only when the runner reported per-file times. Absent when every shard was cached. |
 | **`s`, `s_cpu`, `W`, `C`** | Startup per shard, startup CPU, total test work, effective cores (remote vCPUs for Cloudflare). |
 | **`suggestedShards`** | Proposed output of the shard-count model (option C). |
 | **calibration shard** | A no-op test run per (runner, isolation). Its wall time *is* `s`. |
-| **phases** | `queued→dispatched`, `isolationReady`, `staged`, `runnerBoot`, `testWork`, `exit→result`. As fields: `dispatchedAt`, `readyAt`, `workStartAt`, `endAt`, plus `cachedFromMs` (original time on a cache hit). |
+| **phases** | `queued→dispatched`, `isolationReady`, `staged`, `runnerBoot`, `testWork`, `exit→result`. As fields: `dispatchedAt`, `readyAt`, `workStartAt`, `endAt`, plus `cachedFromMs` (original time on a cache hit). **Shipped in #31** on every `shards[]` entry, in ms since the `run_test` call began: `readyAt` for process, namespace and Firecracker (not Cloudflare); `workStartAt` = `endAt` − the runner's summed per-file times, for `bun`, `vitest` and `go-test`. `staged`, `runnerBoot` and `exit→result` as separate phases are still proposed. |
 | **work stealing** (option D) | Shards pull batches from a live queue. Needs per-file caching. |
-| **partition churn** | Rebalancing changes a shard's file set, and so its cache key, which costs warm hits. |
+| **partition churn** | Rebalancing changes a shard's file set, and so its cache key, which costs warm hits. Since #31 it is held down by the frozen split, duration bucketing, and keeping a split whose shards are all cached (shard-balance oracle LAW 2). |
+
+### runtime-trace-selection.md
+
+| Term | Meaning |
+|---|---|
+| **trace** | What one shard touched inside the revision while it ran, recorded by wrapping the shard command in `strace --seccomp-bpf`. Three sets: **read** (opened, stat'ed, exec'ed), **probed** (looked for but missing, `ENOENT`), **listed** (directories read). Paths outside the revision, files the shard wrote, and tool caches are left out. `TESTFAF_TRACE=auto\|off`; without strace nothing is recorded. |
+| **trace manifest** / **`traces`** | Proposed table, one row per (workspace, runner, test file): `{read: {path: sha256}, probed: [path], listed: {dir: hash}}`. A shard's trace is given to every file in it. The manifest stores content hashes, so it can be checked against any revision. |
+| **`coverage: "traced"`** | Proposed `selection.coverage` value: some tests were skipped because every input they touched is unchanged. |
+| **full-run file** (`invalidators.ts`) | Proposed replacement for `GLOBAL_INVALIDATORS`: a built-in polyglot list of lockfiles, manifests, configs and migrations. Changing one runs the whole suite. |
+| **lookup key** / **result key** | Proposed two-level cache key (`v:4`). The lookup key drops `snapshotHash` and names the shard's stored manifest. The result key adds that manifest's digest taken on the current revision, so an edit no test in the shard touched still hits. |
+| **`explain`** / **`selection.tests[]`** | Proposed opt-in `run_test` flag (`--explain` on the CLI). Lists every test with `selected` and `why` (`no-trace`, `graph`, `changed`, `input-changed`, `probe-appeared`, `dir-changed`, `full-run`, `unchanged`). |
+| **completeness oracle** | Proposed per-runner check that a file only that runner's test reads is seen by the trace. A runner that fails it stays on full runs. |
 
 ### test-weakening.md
 
