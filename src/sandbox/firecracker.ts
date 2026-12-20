@@ -441,7 +441,9 @@ export const executeInFirecrackerSnapshot = async (
     });
 
     await waitForFile(vsockAbs, 3000);
-    return await execOverVsock(vsockAbs, req);
+    // The microVM is restored and listening: what comes after is the shard's own work.
+    const readyAt = performance.now();
+    return { ...(await execOverVsock(vsockAbs, req)), readyAt };
   } finally {
     try {
       fc.kill("SIGKILL");

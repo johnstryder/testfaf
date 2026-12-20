@@ -26,8 +26,9 @@ const post = async (path: string, body: unknown) =>
     )
   ).json()) as any;
 
+// Reaches the app in a way the boundary scan cannot see, so the selection can still miss it.
 const fetchesApp = (extra = "") =>
-  `import { expect, test } from "bun:test";\n${extra}test("app", async () => expect(await (await fetch("http://127.0.0.1:${app.port}/")).text()).toBe("ok"));\n`;
+  `import { expect, test } from "bun:test";\n${extra}const get = (globalThis as any)["fet" + "ch"];\nconst port = ${app.port};\ntest("app", async () => expect(await (await get("http:/" + "/127.0.0.1:" + port)).text()).toBe("ok"));\n`;
 
 test("an all run that fails a file a green affected run skipped reports the escape", async () => {
   const { workspaceId } = await post("/v0/upload_test", {
@@ -56,6 +57,12 @@ test("an all run that fails a file a green affected run skipped reports the esca
   expect([all.ok, all.failed]).toEqual([false, 2]);
   expect(all.suites[0].escape).toEqual({ affectedRunId: affected.runId, files: ["e2e.test.ts"] });
 
+  // The failed full run un-marked the revision green, so affected no longer trusts the earlier
+  // green run, and it selects the escaped test again until a run is green.
+  const again = await post("/v0/run_test", { workspaceId, mode: "affected", shards: 3, noCache: true });
+  expect([again.ok, again.failed, again.totalTestsSelected]).toEqual([false, 2, 3]);
+  expect(again.selection.reason).toContain("1 test(s) that escaped an earlier selection");
+
   // A filtered run never reports an escape.
   const filtered = await post("/v0/run_test", { workspaceId, mode: "all", filter: "app", shards: 3, noCache: true });
   expect([filtered.ok, filtered.suites[0].escape]).toEqual([false, undefined]);
@@ -70,6 +77,7 @@ test("an all run that fails a file a green affected run skipped reports the esca
     { mode: "all", ok: 1, filtered: 0, coverage: "full", selected_json: everyFile },
     { mode: "affected", ok: 1, filtered: 0, coverage: "graph", selected_json: JSON.stringify(["a.test.ts", "both.test.ts"]) },
     { mode: "all", ok: 0, filtered: 0, coverage: "full", selected_json: everyFile },
+    { mode: "affected", ok: 0, filtered: 0, coverage: "full", selected_json: everyFile },
     { mode: "all", ok: 0, filtered: 1, coverage: "full", selected_json: everyFile },
   ]);
 });

@@ -1,6 +1,6 @@
 # Shard balancing
 
-Status: exploration only, no source changes. Written 2026-12-18 against `aa17010`; code citations re-pointed to `9936eaf` (after #13).
+Status: first slice partly shipped in #31 (2026-12-19): step 1 (phase timestamps, `cachedFromMs`, `imbalance`) and step 4 (per-file durations and LPT with frozen partitions). Steps 2, 3 and 5 are still open. Written 2026-12-18 against `aa17010`; code citations re-pointed to `9936eaf` (after #13). Section 1 describes the code before #31.
 
 ## TL;DR
 
@@ -109,3 +109,11 @@ These are agent-facing fields on every `run_test` response. Storing them across 
 5. **Effective core count C:** a per-backend config value, with a one-time `nproc` probe inside the sandbox when it isn't set.
 6. **Dashboards:** not part of the open-source engine. The engine emits the data (section 4); storage and panels live elsewhere.
 7. **Polyglot suites as separate lanes:** deferred until multi-suite runs exist.
+
+## What shipped in #31
+
+- **Phases.** Every `shards[]` entry has `dispatchedAt` and `endAt`, in ms since the `run_test` call began. Executed shards add `readyAt` (process spawned, namespace overlay up, microVM restored; Cloudflare doesn't report it yet) and, for `bun`, `vitest` and `go-test`, `workStartAt` = `endAt` − the runner's summed per-file times. A cache hit has `cachedFromMs`.
+- **`imbalance`** per suite (and at the top for the primary suite), over executed shards timed `endAt − dispatchedAt`. `floorMs` only when per-file times were reported.
+- **Per-file times** come from the runner's normal console report. Bun and vitest hide it when they detect an agent, so bun shards get `CLAUDECODE=0 AGENT=0` and vitest gets `--reporter=default`.
+- **Duration store** (`file_durations`): EMA per decision 1's key (`repoId` + runner) and file.
+- **Frozen partitions** (`shard_layouts`), per decision 2. "Tail waste passes 20% of wall time" is read as shards idling more than 20% of the run on average: `tailWasteMs / N > 0.2 · max`, i.e. `maxOverMean > 1.25`. The literal `tailWasteMs > 0.2 · wall` would fire on almost any imbalance at N = 16. A repack also needs LPT to finish sooner on the bucketed estimates, so an imbalance no split can fix doesn't churn. A frozen split whose shards are all cached is always kept, so learning durations never costs a warm hit.
