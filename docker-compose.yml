@@ -1,0 +1,37 @@
+# Self-hosted testfaf server:  docker compose up -d   ->  http://127.0.0.1:8787
+# Settings are read from the environment or a `.env` file next to this file.
+services:
+  testfaf:
+    build: .
+    image: testfaf:local
+    restart: unless-stopped
+    ports:
+      # Loopback only by default. Before publishing on other interfaces, set TESTFAF_API_TOKEN.
+      - "${TESTFAF_BIND:-127.0.0.1}:${TESTFAF_PUBLISH_PORT:-8787}:8787"
+    # Passed through from your shell or `.env` only when set; unset ones keep the server defaults
+    # (README "Docker" lists them all).
+    environment:
+      - TESTFAF_API_TOKEN
+      - TESTFAF_ISOLATION
+      - TESTFAF_MAX_CONCURRENCY
+      - TESTFAF_TIMEOUT_MS
+      - TESTFAF_MAX_FILE_BYTES
+    volumes:
+      - testfaf-data:/data
+    # `namespace` isolation: the shard runs in fresh user/PID namespaces and mounts its own /proc,
+    # which Docker's default seccomp/AppArmor profiles and masked /proc paths forbid.
+    # security_opt:
+    #   - seccomp=unconfined
+    #   - apparmor=unconfined
+    #   - systempaths=unconfined
+    # `firecracker` isolation: pass KVM through and mount the artifacts built on the host by
+    # scripts/build-firecracker-rootfs.sh. group_add takes the GID of /dev/kvm (`stat -c %g /dev/kvm`).
+    # devices:
+    #   - /dev/kvm:/dev/kvm
+    # group_add:
+    #   - "${KVM_GID:-992}"
+    # volumes:
+    #   - ./.testfaf/firecracker:/app/.testfaf/firecracker:ro
+
+volumes:
+  testfaf-data:

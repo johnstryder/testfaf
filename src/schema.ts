@@ -190,6 +190,17 @@ export const RunTestRequest = Schema.Struct({
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
 
+/**
+ * How a failing shard was classified, file-level (no per-test parsing yet). `failed`: red on
+ * every attempt. `flaky`: red, then green on a rerun of the same files on the same content.
+ * `timeout`: the first attempt timed out; timeouts are not rerun.
+ */
+export const FlakeStatus = Schema.Literals(["failed", "flaky", "timeout"]);
+export type FlakeStatus = typeof FlakeStatus.Type;
+
+export const AttemptOutcome = Schema.Literals(["pass", "fail", "timeout"]);
+export type AttemptOutcome = typeof AttemptOutcome.Type;
+
 export const ShardResult = Schema.Struct({
   shardIndex: Schema.Number,
   shardCount: Schema.Number,
@@ -205,6 +216,14 @@ export const ShardResult = Schema.Struct({
   isolation: IsolationMode,
   stdout: Schema.String,
   stderr: Schema.String,
+  /**
+   * Set on every shard that is not ok. A red is rerun (up to twice, same files, fresh sandbox)
+   * only when in doubt: a file has flake history, or passed on the green parent revision. A
+   * `flaky` shard stays `ok: false`; testfaf already reran it, so the caller should not.
+   */
+  flakeStatus: Schema.optionalKey(FlakeStatus),
+  /** Each execution of the shard in order, e.g. `["fail", "pass"]`. `durationMs` sums them all. */
+  attempts: Schema.optionalKey(Schema.Array(AttemptOutcome)),
   /**
    * Phase timestamps, in ms since the `run_test` call began. `dispatchedAt`: handed to the
    * backend (or looked up in the cache). `readyAt`: the isolation is up (process spawned,

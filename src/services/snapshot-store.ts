@@ -158,11 +158,31 @@ export interface SnapshotStoreService {
   /** Forgets that this revision was green under `runner`: a full run of it failed. */
   readonly unmarkGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<void>;
 
+  /** Whether this revision is proven green under `runner`. */
+  readonly isGreen: (revisionId: string, runner: RunnerKind) => Effect.Effect<boolean>;
+
   /**
    * Test files that escaped an `affected` selection of `runner` on this revision or on an
    * ancestor since the closest green one: the same chain `changesSinceGreen` walks.
    */
   readonly escapedSinceGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<Array<string>>;
+
+  /**
+   * Flake history: the subset of `files` that have flipped red to green on a rerun of the same
+   * content in this workspace under `runner`.
+   */
+  readonly flakyFiles: (
+    workspaceId: string,
+    runner: RunnerKind,
+    files: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlySet<string>>;
+
+  /** Records a red-to-green flip of a shard holding `files` (file-level, so every file of it). */
+  readonly recordFlip: (
+    workspaceId: string,
+    runner: RunnerKind,
+    files: ReadonlyArray<string>,
+  ) => Effect.Effect<void>;
 
   /** Appends one suite's part of a `run_test` call to the `runs` log. */
   readonly recordRun: (run: RunRecord) => Effect.Effect<void>;
@@ -175,9 +195,6 @@ export interface SnapshotStoreService {
 
   /** The revision and its ancestors back to the upload, newest first. */
   readonly revisionChain: (revision: RevisionRecord) => Effect.Effect<Array<RevisionRecord>>;
-
-  /** Whether an unfiltered run proved the revision green for the runner. */
-  readonly isGreen: (revisionId: string, runner: RunnerKind) => Effect.Effect<boolean>;
 
   /** Every logged run row of a revision, one per suite, newest first. */
   readonly runsOf: (revisionId: string) => Effect.Effect<Array<RunRecord>>;
@@ -556,6 +573,15 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
 
     CREATE INDEX IF NOT EXISTS idx_runs_revision
       ON runs(revision_id, runner, mode, finished_at);
+
+    CREATE TABLE IF NOT EXISTS flaky_files (
+      workspace_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      flips INTEGER NOT NULL,
+      last_flip_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, runner, file)
+    );
 
     -- LPT input: a moving average of each file's duration, per repoId and runner. Not a history.
     CREATE TABLE IF NOT EXISTS file_durations (
@@ -951,6 +977,13 @@ export const LocalSnapshotStoreLive = Layer.effect(
           db.query("DELETE FROM green_runs WHERE revision_id = ?1 AND runner = ?2").run(revision.revisionId, runner);
         }),
 
+      isGreen: (revisionId, runner) =>
+        Effect.sync(
+          () =>
+            db.query("SELECT 1 FROM green_runs WHERE revision_id = ?1 AND runner = ?2").get(revisionId, runner) !==
+            null,
+        ),
+
       escapedSinceGreen: (revision, runner) =>
         Effect.sync(() => {
           const escaped = new Set<string>();
@@ -970,6 +1003,24 @@ export const LocalSnapshotStoreLive = Layer.effect(
             current = parent ? rowToRevision(parent) : null;
           }
           return [...escaped].sort();
+        }),
+
+      flakyFiles: (workspaceId, runner, files) =>
+        Effect.sync(() => {
+          const known = db.query("SELECT 1 FROM flaky_files WHERE workspace_id = ?1 AND runner = ?2 AND file = ?3");
+          return new Set(files.filter((f) => known.get(workspaceId, runner, f) !== null));
+        }),
+
+      recordFlip: (workspaceId, runner, files) =>
+        Effect.sync(() => {
+          const at = new Date().toISOString();
+          const flip = db.query(
+            `INSERT INTO flaky_files (workspace_id, runner, file, flips, last_flip_at) VALUES (?1, ?2, ?3, 1, ?4)
+             ON CONFLICT (workspace_id, runner, file) DO UPDATE SET flips = flips + 1, last_flip_at = ?4`,
+          );
+          db.transaction(() => {
+            for (const file of files) flip.run(workspaceId, runner, file, at);
+          })();
         }),
 
       recordRun: (run) =>
@@ -1027,11 +1078,6 @@ export const LocalSnapshotStoreLive = Layer.effect(
           }
           return chain;
         }),
-
-      isGreen: (revisionId, runner) =>
-        Effect.sync(
-          () => db.query("SELECT 1 FROM green_runs WHERE revision_id = ?1 AND runner = ?2").get(revisionId, runner) !== null,
-        ),
 
       runsOf: (revisionId) =>
         Effect.sync(() =>
@@ -1110,6 +1156,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           }
           db.query("DELETE FROM green_runs WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM runs WHERE workspace_id = ?1").run(workspaceId);
+          db.query("DELETE FROM flaky_files WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM revisions WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM workspaces WHERE id = ?1").run(workspaceId);
           Fs.rmSync(Path.join(workspacesRoot, workspaceId), {

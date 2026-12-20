@@ -14,10 +14,12 @@ import {
 } from "../errors.ts";
 import { SandboxBackend } from "../sandbox/backend.ts";
 import type {
+  AttemptOutcome,
   DetectedRunner,
+  DetectedSuite,
+  FlakeStatus,
   Integrity,
   IntegrityNote,
-  DetectedSuite,
   IsolationMode,
   ModifyTestRequest,
   ModifyTestResponse,
@@ -88,6 +90,8 @@ export class TestOrchestrator extends Context.Service<
   TestOrchestratorService
 >()("TestOrchestrator") {}
 
+/** How many times a doubtful red is rerun (flake-quarantine decision D2). */
+export const FLAKE_RERUNS = 2;
 /**
  * The suites a run covers, primary first. A whole-workspace run covers every detected suite, so
  * an E2E or second-language suite is not skipped for not being the primary. A suite whose test
@@ -312,6 +316,19 @@ export const TestOrchestratorLive = Layer.effect(
 
           const sinceStart = (t: number) => Math.round(t - runStart);
 
+          // A red is rerun only when in doubt (D2): a file has flake history, or it passed on
+          // the parent revision, which holds when the parent is green and the file itself did
+          // not change since. Anything else reports at once, so real failures stay fast.
+          const parentGreen = rev.parentRevisionId
+            ? yield* store.isGreen(rev.parentRevisionId, runner)
+            : false;
+          const changedHere = new Set(rev.changedFiles);
+          const inDoubt = (files: ReadonlyArray<string>) =>
+            Effect.gen(function* () {
+              if (parentGreen && files.some((f) => !changedHere.has(f))) return true;
+              return (yield* store.flakyFiles(rev.workspaceId, runner, files)).size > 0;
+            });
+
           const shardRuns = yield* Effect.forEach(
             buckets,
             (shardFiles, shardIndex) =>
@@ -353,51 +370,83 @@ export const TestOrchestratorLive = Layer.effect(
                   jobs: Math.min(req.shards ?? cfg.maxConcurrency, cfg.maxConcurrency),
                 });
 
-                const exec = yield* sandbox.execute({
-                  rootDir: rev.rootDir,
-                  cmd,
-                  env,
-                  isolation,
-                  timeoutMs,
-                  shardFiles,
-                  shardIndex,
+                const attempt = Effect.gen(function* () {
+                  const exec = yield* sandbox.execute({
+                    rootDir: rev.rootDir,
+                    cmd,
+                    env,
+                    isolation,
+                    timeoutMs,
+                    shardFiles,
+                    shardIndex,
+                  });
+                  const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
+                  const outcome: AttemptOutcome = exec.timedOut
+                    ? "timeout"
+                    : exec.exitCode === 0 || noMatch
+                      ? "pass"
+                      : "fail";
+                  return { exec, noMatch, outcome };
                 });
 
-                const ended = performance.now();
+                const first = yield* attempt;
+                const { exec, noMatch } = first;
+                const firstEnded = performance.now();
                 const timings = parseFileTimings(runner, exec.stdout, exec.stderr, shardFiles);
                 const testWorkMs = Object.values(timings).reduce((a, b) => a + b, 0);
-                const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), ended) : undefined;
+                const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), firstEnded) : undefined;
                 // Test work is what the runner timed; everything before it in the shard is startup.
                 const workStart =
-                  Object.keys(timings).length > 0 ? Math.max(ready ?? dispatched, ended - testWorkMs) : undefined;
-
-                const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
+                  Object.keys(timings).length > 0 ? Math.max(ready ?? dispatched, firstEnded - testWorkMs) : undefined;
                 const counts = noMatch
                   ? { passed: 0, failed: 0, skipped: 0 }
                   : detector.parseOutput(runner, exec.stdout, exec.stderr, exec.exitCode);
+
+                // A red keeps its first attempt's output and counts, so the failure stays readable.
+                const attempts: Array<AttemptOutcome> = [first.outcome];
+                let durationMs = exec.durationMs;
+                if (first.outcome === "fail" && (yield* inDoubt(shardFiles))) {
+                  for (let i = 0; i < FLAKE_RERUNS && attempts.at(-1) !== "pass"; i++) {
+                    const rerun = yield* attempt;
+                    attempts.push(rerun.outcome);
+                    durationMs += rerun.exec.durationMs;
+                  }
+                }
+                const flakeStatus: FlakeStatus | undefined =
+                  first.outcome === "pass"
+                    ? undefined
+                    : first.outcome === "timeout"
+                      ? "timeout"
+                      : attempts.includes("pass")
+                        ? "flaky"
+                        : "failed";
+                if (flakeStatus === "flaky") yield* store.recordFlip(rev.workspaceId, runner, shardFiles);
 
                 const result: ShardResult = {
                   shardIndex,
                   shardCount: buckets.length,
                   files: shardFiles,
-                  ok: exec.exitCode === 0 || noMatch,
+                  // A rerun that passed does not make the shard ok: it is reported as flaky.
+                  ok: first.outcome === "pass",
                   exitCode: exec.exitCode,
                   cached: false,
                   cacheKey,
                   passed: counts.passed,
                   failed: counts.failed,
                   skipped: counts.skipped,
-                  durationMs: exec.durationMs,
+                  durationMs,
                   isolation,
                   stdout: exec.stdout,
                   stderr: exec.stderr,
+                  ...(flakeStatus !== undefined ? { flakeStatus, attempts } : {}),
                   dispatchedAt: sinceStart(dispatched),
                   ...(ready !== undefined ? { readyAt: sinceStart(ready) } : {}),
                   ...(workStart !== undefined ? { workStartAt: sinceStart(workStart) } : {}),
-                  endAt: sinceStart(ended),
+                  endAt: sinceStart(attempts.length > 1 ? performance.now() : firstEnded),
                 };
 
-                // Only passes are remembered, so a flaky failure can clear on the next run.
+                // Only passes are remembered, never a failure, even one a rerun turned green
+                // (cache oracle LAW 3), so a flaky failure can clear on the next run.
                 if (result.ok && cacheable && !exec.timedOut) {
                   yield* cache.put(cacheKey, result);
                 }
