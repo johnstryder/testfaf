@@ -51,6 +51,7 @@ if (command === "ci") {
   const timeoutMs = parsePositiveInt("--timeout-ms");
   const gitUrl = flagValue("--git-url");
   const ref = flagValue("--ref");
+  const externalRef = flagValue("--external-ref");
   const noCache = hasFlag("--no-cache");
   const keepWorkspace = hasFlag("--keep-workspace");
   const asJson = hasFlag("--json");
@@ -76,6 +77,7 @@ if (command === "ci") {
       ...(isolation ? { isolation } : {}),
       ...(noCache ? { noCache: true } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(externalRef ? { externalRef } : {}),
       ...(gitUrl ? { gitUrl } : {}),
       ...(ref ? { ref } : {}),
       ...(keepWorkspace ? { keepWorkspace: true } : {}),
@@ -209,7 +211,7 @@ if (command === "ci") {
   console.log(`testfaf v0 — fast, sharded, snapshot-cached test API & MCP
 
 Commands:
-  testfaf ci [dir] [--url http://127.0.0.1:8787] [--token <token>] [--shards N] [--runner <kind>] [--filter <pat>] [--no-cache] [--json]
+  testfaf ci [dir] [--url http://127.0.0.1:8787] [--token <token>] [--shards N] [--runner <kind>] [--filter <pat>] [--no-cache] [--external-ref <version>] [--json]
   testfaf serve [--host 127.0.0.1] [--port 8787] [--data-dir <path>]
   testfaf upload <dir> [--runner <kind>]
   testfaf run <dir> [--shards N] [--runner <kind>] [--no-cache] [--filter <pat>]

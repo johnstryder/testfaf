@@ -11,6 +11,7 @@
     "serve": "bun run src/cli.ts serve",
     "cli": "bun run src/cli.ts",
     "bench:langs": "bun run bench/run-language-benchmarks.ts",
+    "bench:real": "bun run bench/run-real-repo-benchmarks.ts",
     "bench:h2h": "bun run bench/head-to-head/run.ts",
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
