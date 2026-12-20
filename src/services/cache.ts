@@ -41,7 +41,7 @@ export const SqliteResultCacheLive = Layer.effect(
         const hasher = Crypto.createHash("sha256");
         hasher.update(
           JSON.stringify({
-            v: 3,
+            v: 4,
             snapshotHash,
             linked,
             runner,

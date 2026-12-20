@@ -1,0 +1,51 @@
+name: Head-to-head benchmark
+
+# One agent iteration on vuejs/core, per tool (bench/head-to-head/METHOD.md). Lanes whose secrets
+# are not set are reported as skipped. Results are uploaded as an artifact; publishing them is a
+# separate, manual step in testfaf-web (`bun run benchmarks:publish --file h2h.json`).
+on:
+  workflow_dispatch:
+    inputs:
+      lanes:
+        description: "free, all, or a comma list (testfaf,vitest-changed,vitest-full,blacksmith-testbox,depot-ci,circleci-smarter)"
+        default: all
+      reps:
+        description: Repetitions per lane and scenario (median is published)
+        default: "5"
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      H2H_HOST: github-ubuntu-latest
+      H2H_FORK_SLUG: ${{ secrets.H2H_FORK_SLUG }}
+      H2H_FORK_TOKEN: ${{ secrets.H2H_FORK_TOKEN }}
+      BLACKSMITH_API_TOKEN: ${{ secrets.BLACKSMITH_API_TOKEN }}
+      BLACKSMITH_ORG: ${{ secrets.BLACKSMITH_ORG }}
+      DEPOT_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      DEPOT_ORG_ID: ${{ secrets.DEPOT_ORG_ID }}
+      CIRCLECI_TOKEN: ${{ secrets.CIRCLECI_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - name: Fork push URL
+        if: env.H2H_FORK_SLUG != '' && env.H2H_FORK_TOKEN != ''
+        run: echo "H2H_FORK_REMOTE=https://x-access-token:${H2H_FORK_TOKEN}@github.com/${H2H_FORK_SLUG}.git" >> "$GITHUB_ENV"
+      - name: Blacksmith CLI
+        if: env.BLACKSMITH_API_TOKEN != ''
+        run: curl -fsSL https://get.blacksmith.sh | sh && printf "%s\n" "$HOME/.blacksmith/bin" "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Depot CLI
+        if: env.DEPOT_TOKEN != ''
+        uses: depot/setup-action@v1
+      - run: bun run bench:h2h --lanes "${{ inputs.lanes }}" --reps "${{ inputs.reps }}" --out h2h.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: head-to-head-${{ github.run_id }}
+          path: h2h.json

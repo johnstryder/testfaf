@@ -789,6 +789,19 @@ const jvmClassName = (rel: string): string =>
 const cppStemName = (rel: string): string =>
   Path.posix.basename(rel).replace(/\.(?:c|cc|cpp|cxx)$/, "");
 
+/**
+ * Runs `cmd` with a JUnit report written to a temporary file, then prints the report after the
+ * runner's own output on stdout, keeping the runner's exit code. The report can't go straight
+ * to /dev/stdout: that fails when stdout is a socket, as it is under Bun.spawn.
+ */
+const withJunitOnStdout = (cmd: ReadonlyArray<string>, ...flags: [string, string]): Array<string> => [
+  "sh",
+  "-c",
+  `f=$(mktemp) || exit 1; "$@" ${flags[0]} ${flags[1]}="$f"; code=$?; cat "$f" 2>/dev/null; rm -f "$f"; exit $code`,
+  "sh",
+  ...cmd,
+];
+
 const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
   rootDir,
   runner,
@@ -811,7 +824,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) cmd.push("-t", filter);
       // Bun hides passing tests when it thinks an agent reads its output. testfaf reads it, and
       // needs each test's time for the per-file durations (`parseFileTimings`).
-      return { cmd, env: { ...env, CLAUDECODE: "0", AGENT: "0" } };
+      return {
+        cmd: withJunitOnStdout(cmd, "--reporter=junit", "--reporter-outfile"),
+        env: { ...env, CLAUDECODE: "0", AGENT: "0" },
+      };
     }
     case "vitest": {
       // The default reporter prints each file's time, even when vitest thinks an agent is reading.

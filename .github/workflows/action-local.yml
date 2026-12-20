@@ -1,0 +1,43 @@
+name: Action (local mode)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  # First run: no url, so the Action starts its own testfaf server in the runner.
+  cold:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: testfaf
+        uses: ./
+        with:
+          directory: .github/fixtures/action-smoke
+      - name: Check outputs
+        env:
+          OK: ${{ steps.testfaf.outputs.ok }}
+          PASSED: ${{ steps.testfaf.outputs.passed }}
+        run: |
+          echo "ok=$OK passed=$PASSED"
+          [ "$OK" = "true" ] && [ "$PASSED" = "2" ]
+
+  # Second run: restores the shard cache the first job saved, so every shard is a cache hit.
+  warm:
+    needs: cold
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: testfaf
+        uses: ./
+        with:
+          directory: .github/fixtures/action-smoke
+      - name: Check the shard cache carried over
+        env:
+          OK: ${{ steps.testfaf.outputs.ok }}
+          CACHED: ${{ steps.testfaf.outputs.cached_shards }}
+          EXECUTED: ${{ steps.testfaf.outputs.executed_shards }}
+        run: |
+          echo "ok=$OK cached=$CACHED executed=$EXECUTED"
+          [ "$OK" = "true" ] && [ "$CACHED" -gt 0 ] && [ "$EXECUTED" = "0" ]

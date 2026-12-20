@@ -1,0 +1,26 @@
+# Head-to-head benchmark lane for CircleCI Smarter Testing (test impact analysis).
+# Needs .circleci/test-suites.yml from `circleci testsuite generate "ci tests"` with
+# `options: test-impact-analysis: true` (see bench/head-to-head/METHOD.md, CircleCI setup).
+version: 2.1
+jobs:
+  unit:
+    docker:
+      - image: cimg/node:24.11
+    resource_class: large
+    steps:
+      - checkout
+      - run: corepack enable && pnpm install --frozen-lockfile
+      - run:
+          name: tests (analyze on the bench base, impacted only on iteration branches)
+          command: |
+            if [ "$CIRCLE_BRANCH" = "h2h/circleci-base" ]; then
+              circleci testsuite run "ci tests" --run-tests=all --analyze-tests=all
+            else
+              circleci testsuite run "ci tests" --run-tests=impacted --analyze-tests=none
+            fi
+      - store_test_results:
+          path: test-reports
+workflows:
+  h2h:
+    jobs:
+      - unit

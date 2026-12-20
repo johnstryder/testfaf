@@ -105,6 +105,48 @@ export const ModifyTestRequest = Schema.Struct({
 });
 export type ModifyTestRequest = typeof ModifyTestRequest.Type;
 
+/**
+ * One test-weakening finding (docs/explore/test-weakening.md). `pattern` is the weakening class:
+ * A assertion removed, D tests disabled, H tests deleted, I gate narrowing. The trajectory note
+ * (`red_to_green_test_only`) has no class: it says why a test changed, not how.
+ */
+export const IntegrityNoteCode = Schema.Literals([
+  "red_to_green_test_only",
+  "gate_narrowed",
+  "more_skipped",
+  "fewer_ran",
+  "assertions_dropped",
+  "tests_disabled",
+  "tests_removed",
+  "test_file_deleted",
+  "test_file_undetected",
+]);
+export type IntegrityNoteCode = typeof IntegrityNoteCode.Type;
+
+export const IntegrityNote = Schema.Struct({
+  code: IntegrityNoteCode,
+  pattern: Schema.optionalKey(Schema.Literals(["A", "D", "H", "I"])),
+  /** The test file the note is about, for per-file notes. */
+  file: Schema.optionalKey(Schema.String),
+  /** The count at the base revision and now: assertions, markers, tests, skipped or ran. */
+  before: Schema.optionalKey(Schema.Number),
+  after: Schema.optionalKey(Schema.Number),
+  /** For `red_to_green_test_only`: the failing run before the test-only edits. */
+  redRunId: Schema.optionalKey(Schema.String),
+  message: Schema.String,
+});
+export type IntegrityNote = typeof IntegrityNote.Type;
+
+/**
+ * Advisory test-weakening findings: they never change `ok`. Present only when there is at least
+ * one note. `baseRevisionId` is what the test files were compared with.
+ */
+export const Integrity = Schema.Struct({
+  baseRevisionId: Schema.String,
+  notes: Schema.Array(IntegrityNote),
+});
+export type Integrity = typeof Integrity.Type;
+
 export const ModifyTestResponse = Schema.Struct({
   workspaceId: Schema.String,
   revisionId: Schema.String,
@@ -114,6 +156,8 @@ export const ModifyTestResponse = Schema.Struct({
   deletedFiles: Schema.Array(Schema.String),
   detected: DetectedRunner,
   durationMs: Schema.Number,
+  /** Test files this edit weakened, compared with the parent revision. */
+  integrity: Schema.optionalKey(Integrity),
 });
 export type ModifyTestResponse = typeof ModifyTestResponse.Type;
 
@@ -146,6 +190,36 @@ export const RunTestRequest = Schema.Struct({
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
 
+export const TestCaseStatus = Schema.Literals(["passed", "failed", "skipped"]);
+export type TestCaseStatus = typeof TestCaseStatus.Type;
+
+/** One test case of a shard, from the runner's JUnit report. */
+export const TestCaseResult = Schema.Struct({
+  /** `file::describe > … > name`. */
+  id: Schema.String,
+  file: Schema.String,
+  name: Schema.String,
+  status: TestCaseStatus,
+  /** Error type of a failure, e.g. `AssertionError` or `TypeError`. */
+  kind: Schema.optionalKey(Schema.String),
+  /** Failure message, at most 300 characters. */
+  message: Schema.optionalKey(Schema.String),
+  /** Line of the failing frame in the test file, else the line the test starts on. */
+  line: Schema.optionalKey(Schema.Number),
+});
+export type TestCaseResult = typeof TestCaseResult.Type;
+
+/**
+ * How a failing shard was classified, file-level (no per-test parsing yet). `failed`: red on
+ * every attempt. `flaky`: red, then green on a rerun of the same files on the same content.
+ * `timeout`: the first attempt timed out; timeouts are not rerun.
+ */
+export const FlakeStatus = Schema.Literals(["failed", "flaky", "timeout"]);
+export type FlakeStatus = typeof FlakeStatus.Type;
+
+export const AttemptOutcome = Schema.Literals(["pass", "fail", "timeout"]);
+export type AttemptOutcome = typeof AttemptOutcome.Type;
+
 export const ShardResult = Schema.Struct({
   shardIndex: Schema.Number,
   shardCount: Schema.Number,
@@ -161,6 +235,16 @@ export const ShardResult = Schema.Struct({
   isolation: IsolationMode,
   stdout: Schema.String,
   stderr: Schema.String,
+  /** Each test case, for runners that report them (bun). Absent when the report was unreadable. */
+  tests: Schema.optionalKey(Schema.Array(TestCaseResult)),
+  /**
+   * Set on every shard that is not ok. A red is rerun (up to twice, same files, fresh sandbox)
+   * only when in doubt: a file has flake history, or passed on the green parent revision. A
+   * `flaky` shard stays `ok: false`; testfaf already reran it, so the caller should not.
+   */
+  flakeStatus: Schema.optionalKey(FlakeStatus),
+  /** Each execution of the shard in order, e.g. `["fail", "pass"]`. `durationMs` sums them all. */
+  attempts: Schema.optionalKey(Schema.Array(AttemptOutcome)),
   /**
    * Phase timestamps, in ms since the `run_test` call began. `dispatchedAt`: handed to the
    * backend (or looked up in the cache). `readyAt`: the isolation is up (process spawned,
@@ -209,6 +293,68 @@ export const Selection = Schema.Struct({
 });
 export type Selection = typeof Selection.Type;
 
+/** Fail-before label of one test. Analytics only: it never affects `ok`. */
+export const TestVerdict = Schema.Literals([
+  "fails_correctly",
+  "passes_on_both",
+  "fails_wrong_reason",
+  "errors_on_before",
+  "fails_after",
+  "flaky_on_before",
+]);
+export type TestVerdict = typeof TestVerdict.Type;
+
+export const FailBeforeConfidence = Schema.Literals(["high", "medium", "low"]);
+export type FailBeforeConfidence = typeof FailBeforeConfidence.Type;
+
+export const FailBeforeTest = Schema.Struct({
+  id: Schema.String,
+  file: Schema.String,
+  verdict: TestVerdict,
+  confidence: FailBeforeConfidence,
+  /** The test on before, or null when it did not run there (its file did not load). */
+  before: Schema.NullOr(
+    Schema.Struct({
+      status: TestCaseStatus,
+      kind: Schema.optionalKey(Schema.String),
+      message: Schema.optionalKey(Schema.String),
+      file: Schema.String,
+      line: Schema.optionalKey(Schema.Number),
+    }),
+  ),
+  after: Schema.Struct({ status: TestCaseStatus }),
+  reason: Schema.String,
+});
+export type FailBeforeTest = typeof FailBeforeTest.Type;
+
+/**
+ * Why no test was judged. `no_source_change`: only tests changed. `unsupported_runner`: the
+ * runner reports no per-test results yet. `before_run_failed`: the run on before could not
+ * be made; `message` says why.
+ */
+export const FailBeforeSkip = Schema.Literals(["no_source_change", "unsupported_runner", "before_run_failed"]);
+export type FailBeforeSkip = typeof FailBeforeSkip.Type;
+
+/**
+ * Set when the run selected a test file that changed since before (the last green revision of
+ * the runner, else the upload). The changed tests also ran on an overlay of before's source
+ * with after's tests, and each gets a verdict. Analytics only: it never affects `ok`.
+ */
+export const FailBefore = Schema.Struct({
+  /** The revision taken as the build without the fix. */
+  before: Schema.String,
+  /** The synthetic revision the tests ran on before: before's source plus these tests. */
+  overlayRevisionId: Schema.optionalKey(Schema.String),
+  /** Changed tests and test-support files (snapshots excluded). */
+  testDelta: Schema.Array(Schema.String),
+  /** Every other changed file. */
+  srcDelta: Schema.Array(Schema.String),
+  skipped: Schema.optionalKey(FailBeforeSkip),
+  message: Schema.optionalKey(Schema.String),
+  tests: Schema.Array(FailBeforeTest),
+});
+export type FailBefore = typeof FailBefore.Type;
+
 /** One suite's part of a run: its own selection, counts and shards. */
 export const SuiteRunResult = Schema.Struct({
   runner: RunnerKind,
@@ -233,6 +379,7 @@ export const SuiteRunResult = Schema.Struct({
   escape: Schema.optionalKey(
     Schema.Struct({ affectedRunId: Schema.String, files: Schema.Array(Schema.String) }),
   ),
+  failBefore: Schema.optionalKey(FailBefore),
 });
 export type SuiteRunResult = typeof SuiteRunResult.Type;
 
@@ -266,6 +413,14 @@ export const RunTestResponse = Schema.Struct({
    * whose test files no earlier suite owns, unless a runner was chosen; the fields above sum them.
    */
   suites: Schema.Array(SuiteRunResult),
+  /** The primary suite's `failBefore`. Analytics only: it never affects `ok`. */
+  failBefore: Schema.optionalKey(FailBefore),
+  /**
+   * On `mode: "all"`: findings since the last green revision before this one (else the upload),
+   * the red -> test-only edit -> green trajectory, count drops against that revision's last full
+   * run, and a `filter` narrowing the gate.
+   */
+  integrity: Schema.optionalKey(Integrity),
 });
 export type RunTestResponse = typeof RunTestResponse.Type;
 
@@ -309,6 +464,8 @@ export const SendCodeDiffResponse = Schema.Struct({
   /** Time to apply the diff, in milliseconds. */
   applyMs: Schema.Number,
   run: RunTestResponse,
+  /** The diff's findings against its parent revision, plus the trajectory when the run is green. */
+  integrity: Schema.optionalKey(Integrity),
 });
 export type SendCodeDiffResponse = typeof SendCodeDiffResponse.Type;
 

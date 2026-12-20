@@ -7,6 +7,7 @@ Every term testfaf uses, what it means, and whether it exists yet.
 - **#31**: new in PR #31 (shard timings and LPT balancing, the first slice of shard-balancing.md).
 - **#32**: new in PR #32 (e2e-selection first slice).
 - **proposed**: only in a design doc under `docs/explore/`. No code yet.
+- **#30**: on the `feat/fail-before-pass-after` branch: the first slice of fail-before / pass-after (bun only).
 
 Citations name a symbol and its file, not a line number, so they survive edits.
 
@@ -19,7 +20,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **workspace** (`workspaceId`, `ws_…`) | main | One uploaded project. Holds a chain of revisions. Made by `upload_test`, deleted by `deleteWorkspace` or the workspace GC. For now, one workspace is also one **session** (see §9). |
 | **revision** (`revisionId`) | main | A full, immutable directory snapshot of the workspace at one point. Every edit forks a new revision from a parent (`parentRevisionId`); the base is never touched. Built as a hardlink/reflink clone (`cloneDirFast`, `snapshot-store.ts`). |
 | **root revision** | main | The revision made by the upload. Its `changedFiles` is empty. |
-| **latest** (`latestRevisionId`) | main | The newest revision of a workspace. Every new revision becomes latest. |
+| **latest** (`latestRevisionId`) | main | The newest revision of a workspace. Every new revision becomes latest, except a fail-before **overlay** (#30). |
 | **`snapshotHash`** | main / #13 | Hash of everything a test can see in a revision: every file, whether it is executable, and where in-project links point (`computeSnapshotHash`, `fingerprint.ts`). |
 | **`linkedFingerprint`** / `linked` | #13 | Hash of what a revision only *links* to, such as `node_modules`, using sizes and times, not contents. Read before every run because installed packages can change after upload. `null` means something was unreadable, and then no cached result may answer (`fingerprint.ts`). Tool caches such as `.vite`, `.pytest_cache` and `Testing` are ignored. |
 | **`detected`** | main | What the detector found on upload: the runner, the test files (`detected.testFiles`) and, in polyglot repos, `suites[]`. Since #15, `all` and `affected` run **every** detected suite, not just the primary. |
@@ -38,7 +39,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **worker slot** | #44 | One `cloneDirFast` fork of the revision per concurrent mutant. A slot swaps the mutated file in, runs the suites, and links the original back, so N mutants cost `slots` forks, not N. |
 | **`testfaf ci`** | #13 (#9/#11) | CLI command (`runRemoteCi`, `src/ci.ts`). Collects the working tree (limits: 2 MiB per file, 15 MiB total, 20k files), uploads it to a remote testfaf, runs, prints the result and cleans up the workspace unless `keepWorkspace`. |
 | **GitHub Action** (`action.yml`) | #13 | Wraps `testfaf ci`. Writes a job summary (`formatGithubSummary`), error annotations (`formatGithubAnnotations`) and outputs (`emitGithubActionsOutputs`). The token is passed by env, and test output cannot issue Actions commands. |
-| **oracle** (`oracles/*.oracle.ts`) | #13 | An executable spec. It states numbered **LAWs** (e.g. cache LAW 1, "no stale result"), runs the real server against the real tests and checks the laws. Each oracle names its authority (you, with a date). Oracles exist for `affected`, `cache`, `cpp`, `edits` and `no-tests`. |
+| **oracle** (`oracles/*.oracle.ts`) | #13 | An executable spec. It states numbered **LAWs** (e.g. cache LAW 1, "no stale result"), runs the real server against the real tests and checks the laws. Each oracle names its authority (you, with a date). Oracles exist for `affected`, `cache`, `cpp`, `edits`, `no-tests`, `weakening` (findings are advisory; the trajectory is reported exactly when it happened), and (#30) `fail-before`. |
 
 ## 3. Run modes and selection
 
@@ -66,9 +67,10 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **duration bucketing** | #31 | LPT weighs each file by its duration rounded to a power of two (`bucketMs`), so small drift between runs does not reshuffle shards. A file with no estimate weighs the median of those that have one. |
 | **shard count** | main | `min(req.shards ?? maxConcurrency, maxConcurrency, selected tests)`. `maxConcurrency` defaults to the **local** CPU count, even for remote backends. `cargo-test`, `zig-test`, `ctest` and `gtest` always get 1 shard (`supportsShardingFor`); ctest runs `-j` inside it. |
 | **splits itself** / **`partition`** | #13 | `cargo-nextest` gets the full file list in every shard and split it themselves (`--partition count:i/N`). `partition` (`"i/N"`) goes into the cache key so the shards no longer collide (this was the nextest cache bug). |
-| **cache key** (`computeKey`, `cache.ts`) | #13 / #32 | sha256 of `{v:3, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`, plus `externalRef` for a shard holding a boundary test (#32). Any change to a shard's file set is a cache miss. |
+| **cache key** (`computeKey`, `cache.ts`) | #13 / #30 / #32 | sha256 of `{v:4, snapshotHash, linked, runner, sorted files, filter, isolation, allFiles, partition}`, plus `externalRef` for a shard holding a boundary test (#32). Any change to a shard's file set is a cache miss. |
 | **`externalRef`** | #32 | Optional `run_test` / `send_code_diff` field (`--external-ref` on `testfaf ci`): a version of whatever outside the workspace the boundary tests reach, such as the app's commit SHA. A shard holding a boundary test skips the cache without it, and keys on it with it. |
 | **`allFiles`** | #13 | False when the caller picked only some files. Some runners run less then, so it is part of the key. |
+| **`ShardResult.tests`** | #30 | Each test case of a shard (`id`, `file`, `name`, `status`, failure `kind`, `message` ≤300 chars, `line`), read from the runner's JUnit report (`parseJunit`, `test-report.ts`). Only bun so far: its shard command writes the report to a temp file and prints it after its own output, and the report is taken off `stdout`. A file that fails to load has no test cases. |
 | **`shard_cache`** | main | The only table of shard results: one row per cache key, overwritten (`INSERT OR REPLACE`). It holds **no history**. |
 | **only passes are cached** | #13 | Failed or timed-out shards are never cached, so a flaky failure can clear on the next run (cache oracle LAW 3). Since #32, a boundary test's pass is cached only under an `externalRef`. |
 | **exit 124** | main | The timeout convention. A timed-out shard reports exit code 124 and `timedOut: true`. |
@@ -151,27 +153,33 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 ### fail-before-pass-after.md
 
+**Shipped in #30 for bun** (rows marked *proposed* are not yet).
+
 | Term | Meaning |
 |---|---|
 | **fail-before / pass-after** | Prove a new regression test guards the fix: it must pass **after** and fail **before**. |
-| **before / after** | *after* is the revision being run. *before* is the build without the fix: by default, the last green revision on the chain (where `changesSinceGreen` stops), with the upload root as fallback. |
-| **`testDelta` / `srcDelta`** | Changed files that are tests or test-support files / the rest. An empty `srcDelta` gives `no_source_change`. |
-| **overlay** / **`forkOverlay`** | A *synthetic* revision: *before*'s source plus *after*'s tests. It never becomes `latest`. |
-| **test verdict** | `fails_correctly` (fails before on an assertion, in the right place), `passes_on_both` (doesn't guard the change), `fails_wrong_reason`, `errors_on_before` (won't compile or collect, or a snapshot-only failure, so no conclusion), `fails_after`, `flaky_on_before`. Analytics labels only: never affects `ok`. This is the only place "verdict" is used. |
-| **`expect`** | Optional hint of the failure message the test should produce. The strongest signal. |
-| **`failBefore`** | Proposed optional block on `run_test` with the test verdicts, computed automatically. Replaces the dropped `verify_tests` tool idea. |
-| **diff-scoped mutation** | Mutate only `srcDelta` lines and check the tests catch it. Shipped as `mutate_diff` (JS/TS first); it diffs against the parent revision by default, not the last green one. |
+| **before / after** | *after* is the revision being run. *before* is the build without the fix: the closest **strict ancestor** that is green for the runner (`beforeRevision`, `snapshot-store.ts`), with the upload root as fallback. A strict ancestor, so a second `run_test` of an already green revision keeps the same *before*. *(proposed: `againstRevisionId` to override it.)* |
+| **`testDelta` / `srcDelta`** | Changed files from *before* to *after* that are tests or test-support files (detected test files, `conftest.py`, files under `test/`, `tests/`, `__tests__/`, `fixtures/`, `testdata/` and the like, `test-utils.*`-style helpers) / the rest. Snapshot files are in neither and never copied (`splitDelta`, `fail-before.ts`). An empty `srcDelta` gives `skipped: "no_source_change"`. |
+| **overlay** / **`forkOverlay`** | A *synthetic* revision: *before*'s source plus *after*'s `testDelta`. It never becomes `latest`, is not counted in `revisionCount`, and is reused for the same (*before*, *after*, runner) via the `overlays` table. |
+| **test verdict** | `fails_correctly` (fails before on an assertion), `passes_on_both` (doesn't guard the change), `fails_wrong_reason` (a crash, `TypeError` or timeout), `errors_on_before` (won't load, missing symbol, skipped, or a snapshot-only failure, so no conclusion), `fails_after`, `flaky_on_before` (failed on before, passed on the one rerun). With `confidence` (`fails_correctly` is `medium` when the test's import closure reaches a `srcDelta` file, else `low`) and a `reason`. Analytics labels only: never affects `ok`. This is the only place "verdict" is used (`classifyTest`, `fail-before.ts`). *(proposed: signal 2, the failing assertion's place in the added hunk.)* |
+| **`expect`** | *Proposed.* Optional hint of the failure message the test should produce. The strongest signal. |
+| **`failBefore`** | Optional block on `run_test`, on each `suites[]` entry and, for the primary suite, at the top: `before`, `overlayRevisionId`, `testDelta`, `srcDelta`, `tests[]`, and `skipped` (`no_source_change`, `unsupported_runner`, `before_run_failed`) when nothing was judged. Computed automatically when a run selects a `testDelta` test file. Replaces the dropped `verify_tests` tool idea. |
+| **`fail_before_memo`** | Table of *before*-side results per (*before* `snapshotHash`, overlay `snapshotHash`, runner, `linked`, filter, files), so asking again does not rerun the old build. `noCache` skips reading it. It holds no history of verdicts. |
+| **diff-scoped mutation** | Mutate only `srcDelta` lines and check the tests catch it. Shipped as `mutate_diff` (#44, JS/TS first); it diffs against the parent revision by default, not the last green one. |
 
 ### flake-quarantine.md
 
 | Term | Meaning |
 |---|---|
-| **`flakeStatus`** | Per failure: `regression` (passed on the parent), `failed` (no baseline), `known_flake`, `new_flake`, `order_dependent`, `timeout`, `infra`. At shard level in v1: `failed`, `flaky` or `timeout`. *(Was called "verdict".)* |
+| **`flakeStatus`** | **Shard level shipped in #27:** `shards[].flakeStatus` is `failed` (red on every attempt), `flaky` (red, then green on a rerun; still `ok: false`) or `timeout` (not rerun), set on every failing shard (`FlakeStatus`, `schema.ts`). Proposed per failure: `regression` (passed on the parent), `failed` (no baseline), `known_flake`, `new_flake`, `order_dependent`, `timeout`, `infra`. *(Was called "verdict".)* |
+| **doubtful red** / **auto-rerun** | **Shipped in #27.** A failing shard is rerun as-is up to `FLAKE_RERUNS` (2) times, stopping at the first pass, only when in doubt (D2): a file in it has flake history, or the parent revision is green and the file did not change in this revision. Other reds report at once. |
+| **`attempts`** | **Shipped in #27.** Each execution of a failing shard in order: `pass`, `fail` or `timeout`, e.g. `["fail","pass"]`. `durationMs` sums them. |
+| **`flaky_files`** | **Shipped in #27.** Flake history, file-level: (workspace, runner, file, `flips`, `last_flip_at`), one row per file of a shard that went `flaky`. Deleted with its workspace; moves to `repoId` with `shard_runs`. |
 | **`blocking`** | Whether a failure counts toward `ok`. Quarantined tests are not blocking. |
 | **quarantine** / **`quarantined[]`** | A known-flaky test still **runs**, and its outcome is recorded, but it is excluded from `ok`. It leaves after M consecutive passes across ≥ D distinct hashes. |
 | **`flake_status`**, **`propose_quarantine`** | Proposed MCP tools: read-only, and create-a-pending-item-for-a-human. |
 | **order-dependent / isolation bisection** | Fails with its shard-mates but passes alone. Bisection finds which neighbour causes it. |
-| **pinned red** | A cached failure replaying forever. Fixed in #13, which caches only passes; failures are never cached, even confirmed ones (oracle LAW 3). |
+| **pinned red** | A cached failure replaying forever. Fixed in #13, which caches only passes; failures are never cached, even confirmed ones or ones a rerun turned green (oracle LAW 3). |
 
 ### shard-balancing.md
 
@@ -204,11 +212,13 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 | Term | Meaning |
 |---|---|
 | **test weakening** | Making tests pass by loosening them. Patterns A–I: assertion removed or loosened, new doubles, disabled, flake masking, swallowed failure, expectation rewritten, deleted, and **gate narrowing** (a "final" run with `files` or `filter`). |
-| **trajectory** | The sequence red → test-only edit → green. The strongest signal. |
-| **`TestIntegrity`** | Proposed service, peer to `DependencyGraph`: `analyze(base, head, runs)`. |
-| **`integrity` / `integrity.notes[]`** | Findings on `modify_test`, `run_test` (`mode:"all"`) and `send_code_diff` responses. |
-| **risk score** | Deterministic and documented, and shown to the agent. The human report lists every finding whatever the score. |
+| **trajectory** / **`red_to_green_test_only`** | **Shipped (first slice).** The sequence red → test-only edit → green. The strongest signal. Walking back from a green run, every revision must have changed only test support files (`isTestSupport`: test files, test config, snapshots, test folders), and the latest run on the revision before them failed a test. Per run, not per test. |
+| **`TestIntegrity`** | **Shipped as plain functions** in `src/services/integrity.ts` (`compareTestFiles`, `countNotes`, `trajectoryNote`), called by the orchestrator; not a separate service. |
+| **`integrity` / `integrity.notes[]`** | **Shipped (first slice).** `{baseRevisionId, notes[]}` on `modify_test` (against the parent), `run_test` `mode:"all"` (against the base, below) and `send_code_diff` (the edit's notes plus the trajectory). Present only when there is a note. Each note has a `code`, the class as `pattern` (A, D, H, I), and `file`/`before`/`after`/`redRunId` where they apply. Never changes `ok`. |
+| **integrity base** | The revision a `mode:"all"` run's notes compare with: the last green revision before this one (for the primary runner), else the upload root. Same rule as fail-before's *before*. |
+| **risk score** | Deterministic and documented, and shown to the agent. The human report lists every finding whatever the score. Not shipped: no formula is settled yet. |
 | **`strict: true`** | Opt-in. Makes `ok` false only for an unjustified test-only edit that turned red to green. |
 | **`differential: true`** | Opt-in flag: run old tests on new code. |
 | **`baseRef`** | Optional on `upload_test`. The base becomes the git merge-base, so weakening from before the upload shows up. |
 | **`/v0/workspaces/:id/test-changes`** | Proposed reviewer endpoint (JSON + Markdown). |
+| **patch deletions in `deletedFiles`** | **Shipped (first slice).** A file a `patch` removes (a deletion, or a rename's old name) is now listed in `deletedFiles`, not only in `changedFiles`. |

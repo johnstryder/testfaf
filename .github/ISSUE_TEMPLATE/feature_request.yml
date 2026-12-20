@@ -1,0 +1,51 @@
+name: Feature request
+description: Suggest a new capability or a change to how testfaf works.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        testfaf is the open-source, self-hosted test runner. Requests for hosted-service features (accounts, billing, plans, quotas, multi-tenancy) belong to testfaf.dev and are out of scope here. See [AGENTS.md](https://github.com/johnstryder/testfaf/blob/main/AGENTS.md).
+
+        Larger changes usually start as a design doc in `docs/explore/`. See [CONTRIBUTING.md](https://github.com/johnstryder/testfaf/blob/main/CONTRIBUTING.md#design-docs-and-the-glossary).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What you would like testfaf to do. Use the terms from docs/GLOSSARY.md where you can.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Run selection (affected / all / files)
+        - Shard cache
+        - Runner / language adapter
+        - Isolation backend
+        - API / MCP tools
+        - testfaf ci / GitHub Action
+        - Cloudflare deployment
+        - Docs
+        - Other
+  - type: checkboxes
+    id: boundary
+    attributes:
+      label: Scope
+      options:
+        - label: This request is for the self-hosted, open-source testfaf, not the hosted testfaf.dev service.
+          required: true

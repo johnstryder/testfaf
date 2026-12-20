@@ -16,8 +16,14 @@ import {
 } from "../errors.ts";
 import { SandboxBackend } from "../sandbox/backend.ts";
 import type {
+  AttemptOutcome,
   DetectedRunner,
   DetectedSuite,
+  FailBefore,
+  FailBeforeTest,
+  FlakeStatus,
+  Integrity,
+  IntegrityNote,
   IsolationMode,
   ModifyTestRequest,
   ModifyTestResponse,
@@ -34,6 +40,7 @@ import type {
   SendCodeDiffResponse,
   ShardResult,
   SuiteRunResult,
+  TestCaseResult,
   UploadTestRequest,
   UploadTestResponse,
 } from "../schema.ts";
@@ -41,7 +48,9 @@ import { ResultCache } from "./cache.ts";
 import { matchedNoTests, parseFileTimings, RunnerDetector } from "./detector.ts";
 import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
-import { DependencyGraph } from "./graph.ts";
+import { classifyTest, splitDelta } from "./fail-before.ts";
+import { collectShardClosure, DependencyGraph, GRAPH_RUNNERS } from "./graph.ts";
+import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
 import {
   applyMutant,
   candidateMutants,
@@ -54,6 +63,7 @@ import {
 } from "./mutate.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
+import { extractJunit, parseJunit, REPORTS_TESTS } from "./test-report.ts";
 
 export interface TestOrchestratorService {
   readonly uploadTest: (
@@ -108,11 +118,30 @@ export interface TestOrchestratorService {
   >;
 }
 
+/** What the tests did on before, as remembered in `fail_before_memo`. */
+interface BeforeSide {
+  readonly tests: ReadonlyArray<TestCaseResult>;
+  /** The second try of each test that failed. */
+  readonly rerun: ReadonlyArray<TestCaseResult>;
+  readonly loadErrors: Readonly<Record<string, string>>;
+}
+
+/** Root config files `collectShardClosure` puts in every closure; they link no test to the change. */
+const LOADED_BY_EVERY_CLOSURE = new Set(["package.json", "tsconfig.json", "bunfig.toml", "pyproject.toml"]);
+
+/** bun prints a file that did not load as "<file>:" followed by its error. */
+const loadErrorOf = (file: string, stderr: string): string | undefined => {
+  const at = stderr.indexOf(`${file}:`);
+  return (at >= 0 ? stderr.slice(at) : stderr).match(/^error: (.+)$/m)?.[1];
+};
+
 export class TestOrchestrator extends Context.Service<
   TestOrchestrator,
   TestOrchestratorService
 >()("TestOrchestrator") {}
 
+/** How many times a doubtful red is rerun (flake-quarantine decision D2). */
+export const FLAKE_RERUNS = 2;
 /**
  * The suites a run covers, primary first. A whole-workspace run covers every detected suite, so
  * an E2E or second-language suite is not skipped for not being the primary. A suite whose test
@@ -349,6 +378,19 @@ export const TestOrchestratorLive = Layer.effect(
 
           const sinceStart = (t: number) => Math.round(t - runStart);
 
+          // A red is rerun only when in doubt (D2): a file has flake history, or it passed on
+          // the parent revision, which holds when the parent is green and the file itself did
+          // not change since. Anything else reports at once, so real failures stay fast.
+          const parentGreen = rev.parentRevisionId
+            ? yield* store.isGreen(rev.parentRevisionId, runner)
+            : false;
+          const changedHere = new Set(rev.changedFiles);
+          const inDoubt = (files: ReadonlyArray<string>) =>
+            Effect.gen(function* () {
+              if (parentGreen && files.some((f) => !changedHere.has(f))) return true;
+              return (yield* store.flakyFiles(rev.workspaceId, runner, files)).size > 0;
+            });
+
           const shardRuns = yield* Effect.forEach(
             buckets,
             (shardFiles, shardIndex) =>
@@ -390,51 +432,87 @@ export const TestOrchestratorLive = Layer.effect(
                   jobs: Math.min(req.shards ?? cfg.maxConcurrency, cfg.maxConcurrency),
                 });
 
-                const exec = yield* sandbox.execute({
-                  rootDir: rev.rootDir,
-                  cmd,
-                  env,
-                  isolation,
-                  timeoutMs,
-                  shardFiles,
-                  shardIndex,
+                const attempt = Effect.gen(function* () {
+                  const exec = yield* sandbox.execute({
+                    rootDir: rev.rootDir,
+                    cmd,
+                    env,
+                    isolation,
+                    timeoutMs,
+                    shardFiles,
+                    shardIndex,
+                  });
+                  const report = REPORTS_TESTS.has(runner) ? extractJunit(exec.stdout) : { xml: null, rest: exec.stdout };
+                  const stdout = report.rest;
+                  const noMatch = matchedNoTests(runner, `${stdout}\n${exec.stderr}`, exec.exitCode);
+                  const outcome: AttemptOutcome = exec.timedOut
+                    ? "timeout"
+                    : exec.exitCode === 0 || noMatch
+                      ? "pass"
+                      : "fail";
+                  return { exec, report, stdout, noMatch, outcome };
                 });
 
-                const ended = performance.now();
-                const timings = parseFileTimings(runner, exec.stdout, exec.stderr, shardFiles);
+                const first = yield* attempt;
+                const { exec, report, stdout, noMatch } = first;
+                const firstEnded = performance.now();
+                const tests = report.xml !== null ? parseJunit(report.xml) : null;
+                const timings = parseFileTimings(runner, stdout, exec.stderr, shardFiles);
                 const testWorkMs = Object.values(timings).reduce((a, b) => a + b, 0);
-                const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), ended) : undefined;
+                const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), firstEnded) : undefined;
                 // Test work is what the runner timed; everything before it in the shard is startup.
                 const workStart =
-                  Object.keys(timings).length > 0 ? Math.max(ready ?? dispatched, ended - testWorkMs) : undefined;
-
-                const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
+                  Object.keys(timings).length > 0 ? Math.max(ready ?? dispatched, firstEnded - testWorkMs) : undefined;
                 const counts = noMatch
                   ? { passed: 0, failed: 0, skipped: 0 }
-                  : detector.parseOutput(runner, exec.stdout, exec.stderr, exec.exitCode);
+                  : detector.parseOutput(runner, stdout, exec.stderr, exec.exitCode);
+
+                // A red keeps its first attempt's output and counts, so the failure stays readable.
+                const attempts: Array<AttemptOutcome> = [first.outcome];
+                let durationMs = exec.durationMs;
+                if (first.outcome === "fail" && (yield* inDoubt(shardFiles))) {
+                  for (let i = 0; i < FLAKE_RERUNS && attempts.at(-1) !== "pass"; i++) {
+                    const rerun = yield* attempt;
+                    attempts.push(rerun.outcome);
+                    durationMs += rerun.exec.durationMs;
+                  }
+                }
+                const flakeStatus: FlakeStatus | undefined =
+                  first.outcome === "pass"
+                    ? undefined
+                    : first.outcome === "timeout"
+                      ? "timeout"
+                      : attempts.includes("pass")
+                        ? "flaky"
+                        : "failed";
+                if (flakeStatus === "flaky") yield* store.recordFlip(rev.workspaceId, runner, shardFiles);
 
                 const result: ShardResult = {
                   shardIndex,
                   shardCount: buckets.length,
                   files: shardFiles,
-                  ok: exec.exitCode === 0 || noMatch,
+                  // A rerun that passed does not make the shard ok: it is reported as flaky.
+                  ok: first.outcome === "pass",
                   exitCode: exec.exitCode,
                   cached: false,
                   cacheKey,
                   passed: counts.passed,
                   failed: counts.failed,
                   skipped: counts.skipped,
-                  durationMs: exec.durationMs,
+                  durationMs,
                   isolation,
-                  stdout: exec.stdout,
+                  stdout,
                   stderr: exec.stderr,
+                  ...(tests !== null ? { tests } : {}),
+                  ...(flakeStatus !== undefined ? { flakeStatus, attempts } : {}),
                   dispatchedAt: sinceStart(dispatched),
                   ...(ready !== undefined ? { readyAt: sinceStart(ready) } : {}),
                   ...(workStart !== undefined ? { workStartAt: sinceStart(workStart) } : {}),
-                  endAt: sinceStart(ended),
+                  endAt: sinceStart(attempts.length > 1 ? performance.now() : firstEnded),
                 };
 
-                // Only passes are remembered, so a flaky failure can clear on the next run.
+                // Only passes are remembered, never a failure, even one a rerun turned green
+                // (cache oracle LAW 3), so a flaky failure can clear on the next run.
                 if (result.ok && cacheable && !exec.timedOut) {
                   yield* cache.put(cacheKey, result);
                 }
@@ -500,6 +578,193 @@ export const TestOrchestratorLive = Layer.effect(
           return { selected: selectedTests, result };
       });
 
+    /** Runs `files` of `suite` on a revision the caller never asked about: nothing is logged or marked green. */
+    const runFilesQuietly = (
+      runStart: number,
+      repoId: string,
+      rev: RevisionRecord,
+      suite: DetectedSuite,
+      files: ReadonlyArray<string>,
+      req: RunTestRequest,
+      noCache: boolean,
+      isolation: IsolationMode,
+      timeoutMs: number,
+    ) =>
+      pickAndRun(
+        runStart,
+        repoId,
+        rev,
+        suite,
+        {
+          workspaceId: rev.workspaceId,
+          revisionId: rev.revisionId,
+          mode: "files",
+          files: [...files],
+          noCache,
+          ...(req.filter !== undefined ? { filter: req.filter } : {}),
+          ...(req.shards !== undefined ? { shards: req.shards } : {}),
+        },
+        "files",
+        isolation,
+        timeoutMs,
+      ).pipe(Effect.map(({ result }) => result.shards));
+
+    /**
+     * The tests on before, then a second try of every file with a failing test. A file with no
+     * test cases did not load; `loadErrors` keeps the runner's first error for it.
+     */
+    const runBefore = (
+      runStart: number,
+      repoId: string,
+      overlay: RevisionRecord,
+      suite: DetectedSuite,
+      files: ReadonlyArray<string>,
+      req: RunTestRequest,
+      isolation: IsolationMode,
+      timeoutMs: number,
+    ): Effect.Effect<BeforeSide, SandboxError> =>
+      Effect.gen(function* () {
+        const shards = yield* runFilesQuietly(
+          runStart,
+          repoId,
+          overlay,
+          suite,
+          files,
+          req,
+          req.noCache ?? false,
+          isolation,
+          timeoutMs,
+        );
+        const tests = shards.flatMap((s) => s.tests ?? []);
+        const loadErrors: Record<string, string> = {};
+        for (const shard of shards) {
+          for (const file of shard.files) {
+            if (shard.ok || tests.some((t) => t.file === file)) continue;
+            const error = loadErrorOf(file, shard.stderr);
+            if (error) loadErrors[file] = error;
+          }
+        }
+        const failing = new Set(tests.filter((t) => t.status === "failed").map((t) => t.id));
+        const failingFiles = [...new Set(tests.filter((t) => failing.has(t.id)).map((t) => t.file))];
+        const rerun =
+          failingFiles.length === 0
+            ? []
+            : (yield* runFilesQuietly(runStart, repoId, overlay, suite, failingFiles, req, true, isolation, timeoutMs))
+                .flatMap((s) => s.tests ?? [])
+                .filter((t) => failing.has(t.id));
+        return { tests, rerun, loadErrors };
+      });
+
+    /**
+     * Fail-before for one suite's run: when it ran a test file changed since before, those
+     * files also run on an overlay of before's source with after's tests, and each test is
+     * judged. Analytics only, so nothing here can fail the run or change `ok`.
+     */
+    const failBeforeFor = (
+      runStart: number,
+      repoId: string,
+      rev: RevisionRecord,
+      suite: DetectedSuite,
+      req: RunTestRequest,
+      selected: ReadonlyArray<string>,
+      run: SuiteRunResult,
+      isolation: IsolationMode,
+      timeoutMs: number,
+    ): Effect.Effect<FailBefore | undefined> =>
+      Effect.gen(function* () {
+        const runner = suite.kind;
+        const found = yield* store.beforeRevision(rev, runner);
+        if (!found) return undefined;
+        const { testDelta, srcDelta } = splitDelta(found.delta, suite.testFiles);
+        const changed = new Set(testDelta);
+        const judged = selected.filter((f) => changed.has(f) && Fs.existsSync(Path.join(rev.rootDir, f)));
+        if (judged.length === 0) return undefined;
+
+        const base = { before: found.before.revisionId, testDelta, srcDelta };
+        if (srcDelta.length === 0) return { ...base, skipped: "no_source_change" as const, tests: [] };
+        if (!REPORTS_TESTS.has(runner)) return { ...base, skipped: "unsupported_runner" as const, tests: [] };
+
+        return yield* Effect.gen(function* () {
+          const overlay = yield* store.forkOverlay({ before: found.before, after: rev, paths: testDelta, key: runner });
+          const linked = yield* Effect.tryPromise(() => linkedFingerprint(overlay.rootDir)).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          const memoKey = Crypto.createHash("sha256")
+            .update(
+              JSON.stringify({
+                v: 1,
+                before: found.before.snapshotHash,
+                overlay: overlay.snapshotHash,
+                runner,
+                linked,
+                filter: req.filter ?? "",
+                files: [...judged].sort(),
+              }),
+            )
+            .digest("hex");
+          const remembered =
+            linked !== null && !req.noCache ? ((yield* store.getFailBeforeMemo(memoKey)) as BeforeSide | null) : null;
+          const side =
+            remembered ?? (yield* runBefore(runStart, repoId, overlay, suite, judged, req, isolation, timeoutMs));
+          if (!remembered && linked !== null) yield* store.putFailBeforeMemo(memoKey, rev.workspaceId, side);
+
+          const judgedFiles = new Set(judged);
+          const sources = new Set(srcDelta);
+          const beforeById = new Map(side.tests.map((t) => [t.id, t]));
+          const rerunById = new Map(side.rerun.map((t) => [t.id, t]));
+          const reachesByFile = new Map<string, ReadonlyArray<string> | null>();
+          const reachesOf = (file: string) => {
+            if (!reachesByFile.has(file)) {
+              reachesByFile.set(
+                file,
+                GRAPH_RUNNERS.has(runner)
+                  ? collectShardClosure(rev.rootDir, [file]).filter((f) => sources.has(f) && !LOADED_BY_EVERY_CLOSURE.has(f))
+                  : null,
+              );
+            }
+            return reachesByFile.get(file)!;
+          };
+
+          const tests: Array<FailBeforeTest> = run.shards
+            .flatMap((s) => s.tests ?? [])
+            .filter((t) => judgedFiles.has(t.file) && t.status !== "skipped")
+            .map((after) => {
+              const before = beforeById.get(after.id) ?? null;
+              const loadError = side.loadErrors[after.file];
+              const { verdict, confidence, reason } = classifyTest({
+                after,
+                before,
+                rerun: rerunById.get(after.id) ?? null,
+                reaches: reachesOf(after.file),
+                ...(loadError !== undefined ? { loadError } : {}),
+              });
+              return {
+                id: after.id,
+                file: after.file,
+                verdict,
+                confidence,
+                before: before && {
+                  status: before.status,
+                  ...(before.kind !== undefined ? { kind: before.kind } : {}),
+                  ...(before.message !== undefined ? { message: before.message } : {}),
+                  file: before.file,
+                  ...(before.line !== undefined ? { line: before.line } : {}),
+                },
+                after: { status: after.status },
+                reason,
+              };
+            });
+          return { ...base, overlayRevisionId: overlay.revisionId, tests } satisfies FailBefore;
+        }).pipe(
+          Effect.catch((e: SandboxError | SnapshotStoreError) =>
+            Effect.succeed<FailBefore>({ ...base, skipped: "before_run_failed", message: e.message, tests: [] }),
+          ),
+        );
+      }).pipe(
+        // Analytics never fail the run they describe, even on a bug of their own.
+        Effect.catchCause(() => Effect.succeed(undefined)),
+      );
+
     /**
      * Runs one suite and logs it in `runs`. A failing unfiltered `all` run checks the last green
      * `affected` run of the same revision: a failing shard holding a file that run skipped means
@@ -531,6 +796,9 @@ export const TestOrchestratorLive = Layer.effect(
             if (files.length > 0) result = { ...run, escape: { affectedRunId: green.runId, files } };
           }
         }
+
+        const failBefore = yield* failBeforeFor(runStart, repoId, rev, suite, req, selected, run, isolation, timeoutMs);
+        if (failBefore) result = { ...result, failBefore };
 
         yield* store.recordRun({
           runId,
@@ -830,6 +1098,79 @@ export const TestOrchestratorLive = Layer.effect(
         return report(results, { baselineMs: baseline.durationMs, forkMs: Math.round(forkMs) });
       });
 
+    const integrityOf = (baseRevisionId: string, notes: Array<IntegrityNote>): Integrity | undefined =>
+      notes.length > 0 ? { baseRevisionId, notes } : undefined;
+
+    /** The red -> test-only edit -> green trajectory ending at `rev`, which just went green. */
+    const trajectory = (rev: RevisionRecord): Effect.Effect<IntegrityNote | null> =>
+      Effect.gen(function* () {
+        const chain = yield* store.revisionChain(rev);
+        const links = [];
+        for (const r of chain) {
+          links.push({
+            revisionId: r.revisionId,
+            changedFiles: r.changedFiles,
+            testFiles: testFilesOf(r.detected),
+            runs: yield* store.runsOf(r.revisionId),
+          });
+        }
+        return trajectoryNote(links);
+      });
+
+    /**
+     * Findings for a full run of `rev`: compared with the last green revision before it (else
+     * the upload), the base's last full run of each suite, the trajectory and a narrowing filter.
+     */
+    const runIntegrity = (
+      rev: RevisionRecord,
+      req: RunTestRequest,
+      results: ReadonlyArray<SuiteRunResult>,
+    ): Effect.Effect<Integrity | undefined> =>
+      Effect.gen(function* () {
+        const chain = yield* store.revisionChain(rev);
+        let base = chain[chain.length - 1]!;
+        const changed = new Set<string>();
+        for (let i = 0; i < chain.length - 1; i++) {
+          for (const f of chain[i]!.changedFiles) changed.add(f);
+          if (yield* store.isGreen(chain[i + 1]!.revisionId, rev.detected.kind)) {
+            base = chain[i + 1]!;
+            break;
+          }
+        }
+
+        const notes: Array<IntegrityNote> = [];
+        const filtered = req.filter !== undefined;
+        if (filtered) {
+          notes.push({
+            code: "gate_narrowed",
+            pattern: "I",
+            message: `This all run used filter "${req.filter}", so it is not the whole suite.`,
+          });
+        }
+        if (!filtered && results.every((r) => r.ok)) {
+          const note = yield* trajectory(rev);
+          if (note) notes.push(note);
+        }
+        if (!filtered && base.revisionId !== rev.revisionId) {
+          const baseRuns = yield* store.runsOf(base.revisionId);
+          for (const r of results) {
+            const full = baseRuns.find((b) => b.runner === r.runner && b.mode === "all" && !b.filtered);
+            if (full) notes.push(...countNotes(full, r));
+          }
+        }
+        notes.push(
+          ...compareTestFiles({
+            baseDir: base.rootDir,
+            headDir: rev.rootDir,
+            baseTests: testFilesOf(base.detected),
+            headTests: testFilesOf(rev.detected),
+            paths: [...changed],
+            baseRevisionId: base.revisionId,
+          }),
+        );
+        return integrityOf(base.revisionId, notes);
+      });
+
     const service: TestOrchestratorService = {
       mutateDiff,
       uploadTest: (req) =>
@@ -872,6 +1213,18 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.patch !== undefined ? { patch: req.patch } : {}),
             ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
           });
+          const parent = yield* store.getRevision(req.workspaceId, modified.parentRevisionId);
+          const integrity = integrityOf(
+            parent.revisionId,
+            compareTestFiles({
+              baseDir: parent.rootDir,
+              headDir: modified.revision.rootDir,
+              baseTests: testFilesOf(parent.detected),
+              headTests: testFilesOf(modified.revision.detected),
+              paths: modified.changedFiles,
+              baseRevisionId: parent.revisionId,
+            }),
+          );
 
           return {
             workspaceId: req.workspaceId,
@@ -882,6 +1235,7 @@ export const TestOrchestratorLive = Layer.effect(
             deletedFiles: modified.deletedFiles,
             detected: modified.revision.detected,
             durationMs: Math.round(performance.now() - startedAt),
+            ...(integrity ? { integrity } : {}),
           };
         }),
 
@@ -907,6 +1261,7 @@ export const TestOrchestratorLive = Layer.effect(
             results.push(yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs));
           }
 
+          const integrity = mode === "all" ? yield* runIntegrity(rev, req, results) : undefined;
           const primary = results[0]!;
           const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
           const failing = results.filter((r) => !r.ok && r.message !== undefined);
@@ -939,6 +1294,8 @@ export const TestOrchestratorLive = Layer.effect(
             shards: results.flatMap((r) => r.shards),
             ...(primary.imbalance !== undefined ? { imbalance: primary.imbalance } : {}),
             suites: results,
+            ...(primary.failBefore !== undefined ? { failBefore: primary.failBefore } : {}),
+            ...(integrity ? { integrity } : {}),
           };
         }),
 
@@ -970,6 +1327,14 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
           });
 
+          const notes = [...(applied.integrity?.notes ?? [])];
+          if (run.ok && req.filter === undefined) {
+            const rev = yield* store.getRevision(req.workspaceId, applied.revisionId);
+            const note = yield* trajectory(rev);
+            if (note) notes.unshift(note);
+          }
+          const integrity = integrityOf(applied.parentRevisionId, notes);
+
           return {
             workspaceId: req.workspaceId,
             revisionId: applied.revisionId,
@@ -979,6 +1344,7 @@ export const TestOrchestratorLive = Layer.effect(
             ok: run.ok,
             applyMs: applied.durationMs,
             run,
+            ...(integrity ? { integrity } : {}),
           };
         }),
     };
