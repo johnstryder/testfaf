@@ -196,17 +196,17 @@ export interface SnapshotStoreService {
 
   /**
    * Flake history: the subset of `files` that have flipped red to green on a rerun of the same
-   * content in this workspace under `runner`.
+   * content in any upload of this `repoId` under `runner`.
    */
   readonly flakyFiles: (
-    workspaceId: string,
+    repoId: string,
     runner: RunnerKind,
     files: ReadonlyArray<string>,
   ) => Effect.Effect<ReadonlySet<string>>;
 
   /** Records a red-to-green flip of a shard holding `files` (file-level, so every file of it). */
   readonly recordFlip: (
-    workspaceId: string,
+    repoId: string,
     runner: RunnerKind,
     files: ReadonlyArray<string>,
   ) => Effect.Effect<void>;
@@ -617,13 +617,14 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       created_at TEXT NOT NULL
     );
 
+    -- Flake history, per repoId so it outlives workspaces (D3).
     CREATE TABLE IF NOT EXISTS flaky_files (
-      workspace_id TEXT NOT NULL,
+      repo_id TEXT NOT NULL,
       runner TEXT NOT NULL,
       file TEXT NOT NULL,
       flips INTEGER NOT NULL,
       last_flip_at TEXT NOT NULL,
-      PRIMARY KEY (workspace_id, runner, file)
+      PRIMARY KEY (repo_id, runner, file)
     );
 
     -- LPT input: a moving average of each file's duration, per repoId and runner. Not a history.
@@ -656,6 +657,29 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   // Workspaces made before repoId existed are keyed by their name.
   const wsColumns = db.query("PRAGMA table_info(workspaces)").all() as Array<{ name: string }>;
   if (!wsColumns.some((c) => c.name === "repo_id")) db.exec("ALTER TABLE workspaces ADD COLUMN repo_id TEXT");
+  // Flake history used to be kept per workspace. Move it to the workspace's repoId (the same
+  // fallback as repoIdOf); rows whose workspace is gone have no repo to move to.
+  const flakyColumns = db.query("PRAGMA table_info(flaky_files)").all() as Array<{ name: string }>;
+  if (flakyColumns.some((c) => c.name === "workspace_id")) {
+    db.transaction(() => {
+      db.exec(`
+        ALTER TABLE flaky_files RENAME TO flaky_files_by_workspace;
+        CREATE TABLE flaky_files (
+          repo_id TEXT NOT NULL,
+          runner TEXT NOT NULL,
+          file TEXT NOT NULL,
+          flips INTEGER NOT NULL,
+          last_flip_at TEXT NOT NULL,
+          PRIMARY KEY (repo_id, runner, file)
+        );
+        INSERT INTO flaky_files (repo_id, runner, file, flips, last_flip_at)
+          SELECT COALESCE(w.repo_id, w.name), f.runner, f.file, SUM(f.flips), MAX(f.last_flip_at)
+          FROM flaky_files_by_workspace f JOIN workspaces w ON w.id = f.workspace_id
+          GROUP BY 1, 2, 3;
+        DROP TABLE flaky_files_by_workspace;
+      `);
+    })();
+  }
   // runs from before escapes were kept have no escaped_json.
   const runColumns = db.query("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
   if (!runColumns.some((c) => c.name === "escaped_json")) db.exec("ALTER TABLE runs ADD COLUMN escaped_json TEXT");
@@ -1158,21 +1182,21 @@ export const LocalSnapshotStoreLive = Layer.effect(
           return [...escaped].sort();
         }),
 
-      flakyFiles: (workspaceId, runner, files) =>
+      flakyFiles: (repoId, runner, files) =>
         Effect.sync(() => {
-          const known = db.query("SELECT 1 FROM flaky_files WHERE workspace_id = ?1 AND runner = ?2 AND file = ?3");
-          return new Set(files.filter((f) => known.get(workspaceId, runner, f) !== null));
+          const known = db.query("SELECT 1 FROM flaky_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3");
+          return new Set(files.filter((f) => known.get(repoId, runner, f) !== null));
         }),
 
-      recordFlip: (workspaceId, runner, files) =>
+      recordFlip: (repoId, runner, files) =>
         Effect.sync(() => {
           const at = new Date().toISOString();
           const flip = db.query(
-            `INSERT INTO flaky_files (workspace_id, runner, file, flips, last_flip_at) VALUES (?1, ?2, ?3, 1, ?4)
-             ON CONFLICT (workspace_id, runner, file) DO UPDATE SET flips = flips + 1, last_flip_at = ?4`,
+            `INSERT INTO flaky_files (repo_id, runner, file, flips, last_flip_at) VALUES (?1, ?2, ?3, 1, ?4)
+             ON CONFLICT (repo_id, runner, file) DO UPDATE SET flips = flips + 1, last_flip_at = ?4`,
           );
           db.transaction(() => {
-            for (const file of files) flip.run(workspaceId, runner, file, at);
+            for (const file of files) flip.run(repoId, runner, file, at);
           })();
         }),
 
@@ -1311,7 +1335,6 @@ export const LocalSnapshotStoreLive = Layer.effect(
           db.query("DELETE FROM runs WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM overlays WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM fail_before_memo WHERE workspace_id = ?1").run(workspaceId);
-          db.query("DELETE FROM flaky_files WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM revisions WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM workspaces WHERE id = ?1").run(workspaceId);
           Fs.rmSync(Path.join(workspacesRoot, workspaceId), {

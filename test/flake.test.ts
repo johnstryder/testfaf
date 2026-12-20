@@ -138,9 +138,10 @@ test("a timed-out shard reports timeout and is not rerun", async () => {
   expect(t.left()).toBe("p");
 }, 30_000);
 
-test("flake history is removed with its workspace", async () => {
-  const t = planned("delete");
+/** Uploads `t`'s test under `repo` and makes it flip once, which records flake history. */
+const flipOnce = async (t: ReturnType<typeof planned>, repo: string) => {
   const { workspaceId } = await post("/v0/upload_test", {
+    repo,
     runner: "bun",
     files: { "package.json": "{}", "x.test.ts": t.source, "src/a.ts": "export {};\n" },
   });
@@ -148,11 +149,88 @@ test("flake history is removed with its workspace", async () => {
   await post("/v0/modify_test", { workspaceId, files: { "src/a.ts": "export const a = 1;\n" } });
   t.set("fp");
   expect((await post("/v0/run_test", { workspaceId })).shards[0].flakeStatus).toBe("flaky");
+  return workspaceId;
+};
+
+/** A fresh upload under `repo` whose first run is red: only flake history can make it doubtful. */
+const firstRedRun = async (t: ReturnType<typeof planned>, repo: string) => {
+  const { workspaceId } = await post("/v0/upload_test", {
+    repo,
+    runner: "bun",
+    files: { "package.json": "{}", "x.test.ts": t.source },
+  });
+  t.set("fp");
+  return (await post("/v0/run_test", { workspaceId })).shards[0];
+};
+
+test("flake history follows the repo into a new upload of it", async () => {
+  const t = planned("repo-shared");
+  await flipOnce(t, "acme/shared");
+  const shard = await firstRedRun(t, "acme/shared");
+  expect([shard.flakeStatus, shard.attempts]).toEqual(["flaky", ["fail", "pass"]]);
+  expect(t.left()).toBe("");
+});
+
+test("another repo does not see that flake history", async () => {
+  const t = planned("repo-other");
+  await flipOnce(t, "acme/one");
+  const shard = await firstRedRun(t, "acme/two");
+  expect([shard.flakeStatus, shard.attempts]).toEqual(["failed", ["fail"]]);
+  expect(t.left()).toBe("p");
+});
+
+test("flake history outlives its workspace", async () => {
+  const t = planned("delete");
+  const workspaceId = await flipOnce(t, "acme/deleted");
   await web.handler(new Request(`http://localhost/v0/workspaces/${workspaceId}`, { method: "DELETE" }));
 
-  const { Database } = await import("bun:sqlite");
-  const db = new Database(Path.join(dataDir, "testfaf.db"), { readonly: true });
-  const rows = db.query("SELECT * FROM flaky_files WHERE workspace_id = ?1").all(workspaceId);
-  db.close();
-  expect(rows).toEqual([]);
+  const shard = await firstRedRun(t, "acme/deleted");
+  expect([shard.flakeStatus, shard.attempts]).toEqual(["flaky", ["fail", "pass"]]);
+});
+
+test("flake history kept per workspace moves to the workspace's repo on startup", async () => {
+  const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-flake-migrate-"));
+  try {
+    const first = makeWebHandler({ dataDir: dir });
+    const upload = async (body: unknown) =>
+      (await (
+        await first.handler(
+          new Request("http://localhost/v0/upload_test", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        )
+      ).json()) as any;
+    const named = await upload({ repo: "acme/legacy", runner: "bun", files: { "package.json": "{}", "a.test.ts": steady } });
+    const unnamed = await upload({ name: "plain", runner: "bun", files: { "package.json": "{}", "a.test.ts": steady } });
+    await first.dispose();
+
+    // The table as #27 shipped it, with one row whose workspace is gone.
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(Path.join(dir, "testfaf.db"));
+    db.exec(`DROP TABLE flaky_files;
+      CREATE TABLE flaky_files (workspace_id TEXT NOT NULL, runner TEXT NOT NULL, file TEXT NOT NULL,
+        flips INTEGER NOT NULL, last_flip_at TEXT NOT NULL, PRIMARY KEY (workspace_id, runner, file));`);
+    const row = db.query("INSERT INTO flaky_files VALUES (?1, 'bun', ?2, ?3, ?4)");
+    row.run(named.workspaceId, "a.test.ts", 2, "2026-12-01T00:00:00.000Z");
+    row.run(unnamed.workspaceId, "a.test.ts", 1, "2026-12-02T00:00:00.000Z");
+    row.run("ws_gone", "a.test.ts", 5, "2026-12-03T00:00:00.000Z");
+    db.close();
+
+    const second = makeWebHandler({ dataDir: dir });
+    // A request makes sure the store has opened (and migrated) the database.
+    await second.handler(new Request(`http://localhost/v0/workspaces/${named.workspaceId}`));
+    await second.dispose();
+
+    const after = new Database(Path.join(dir, "testfaf.db"), { readonly: true });
+    const rows = after.query("SELECT repo_id, runner, file, flips FROM flaky_files ORDER BY repo_id").all();
+    after.close();
+    expect(rows).toEqual([
+      { repo_id: "acme/legacy", runner: "bun", file: "a.test.ts", flips: 2 },
+      { repo_id: "plain", runner: "bun", file: "a.test.ts", flips: 1 },
+    ]);
+  } finally {
+    Fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

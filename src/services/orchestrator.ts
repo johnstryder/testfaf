@@ -388,7 +388,7 @@ export const TestOrchestratorLive = Layer.effect(
           const inDoubt = (files: ReadonlyArray<string>) =>
             Effect.gen(function* () {
               if (parentGreen && files.some((f) => !changedHere.has(f))) return true;
-              return (yield* store.flakyFiles(rev.workspaceId, runner, files)).size > 0;
+              return (yield* store.flakyFiles(repoId, runner, files)).size > 0;
             });
 
           const shardRuns = yield* Effect.forEach(
@@ -485,7 +485,7 @@ export const TestOrchestratorLive = Layer.effect(
                       : attempts.includes("pass")
                         ? "flaky"
                         : "failed";
-                if (flakeStatus === "flaky") yield* store.recordFlip(rev.workspaceId, runner, shardFiles);
+                if (flakeStatus === "flaky") yield* store.recordFlip(repoId, runner, shardFiles);
 
                 const result: ShardResult = {
                   shardIndex,
