@@ -31,6 +31,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Docs: `AGENT.md` (setup guide for coding agents), `SUPPORT.md` (language and snapshot matrix), `docs/GLOSSARY.md`, and design explorations in `docs/explore/` (flake quarantine, shard balancing, E2E selection, fail-before/pass-after, test weakening). ([#16](https://github.com/johnstryder/testfaf/pull/16), [#17](https://github.com/johnstryder/testfaf/pull/17), [#18](https://github.com/johnstryder/testfaf/pull/18), [#19](https://github.com/johnstryder/testfaf/pull/19), [#21](https://github.com/johnstryder/testfaf/pull/21))
 - Contributor docs: `CONTRIBUTING.md`, this changelog, issue and pull request templates, `CODE_OF_CONDUCT.md` and `SECURITY.md`.
 
+- `run_test` reports `failedTests`, the ids of the tests that failed, on the run and on each suite. vitest and pytest now write per-test results to `shards[].tests` too, as bun already did, so they show up there as well.
 ### Changed
 
 - The project was renamed from snaptest to testfaf.

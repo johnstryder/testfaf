@@ -2,13 +2,40 @@
  * Per-test results from a runner's JUnit report. Shard counts come from `parseOutput`; this
  * adds what each test did, which fail-before needs to judge single tests.
  */
-import type { RunnerKind, TestCaseResult } from "../schema.ts";
+import type { RunnerKind, ShardResult, TestCaseResult } from "../schema.ts";
 
 /** Failure messages are cut to this many characters. */
 const MAX_MESSAGE = 300;
 
 /** Runners whose shard command asks for a JUnit report on stdout. */
-export const REPORTS_TESTS: ReadonlySet<RunnerKind> = new Set<RunnerKind>(["bun"]);
+export const REPORTS_TESTS: ReadonlySet<RunnerKind> = new Set<RunnerKind>(["bun", "vitest", "pytest"]);
+
+/** Runners fail-before judges. Narrower than `REPORTS_TESTS` until it is checked on each. */
+export const FAIL_BEFORE_RUNNERS: ReadonlySet<RunnerKind> = new Set<RunnerKind>(["bun"]);
+
+/** Most failing test ids listed on a suite or run; the shards keep every test. */
+export const MAX_FAILED_TESTS = 200;
+
+/**
+ * Ids of the failed tests across `shards`, in shard order, or undefined when that list would
+ * be incomplete: a shard that is not ok has no test cases (no report, a timeout, or a runner
+ * that does not report them). Cached shards are passes, so they never add to it.
+ */
+export const failedTestsOf = (shards: ReadonlyArray<ShardResult>): Array<string> | undefined => {
+  const ids = new Set<string>();
+  for (const shard of shards) {
+    if (!shard.tests) {
+      if (!shard.ok || shard.failed > 0) return undefined;
+      continue;
+    }
+    for (const t of shard.tests) if (t.status === "failed") ids.add(t.id);
+  }
+  return [...ids].slice(0, MAX_FAILED_TESTS);
+};
+
+/** pytest reports no failure `type`; its message starts with the exception, e.g. `ValueError: …`. */
+const kindFromMessage = (message: string | undefined): string | undefined =>
+  message?.match(/^([A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Failed)):/)?.[1];
 
 const decode = (text: string): string =>
   text.replace(/&(#x[0-9a-f]+|#\d+|lt|gt|amp|quot|apos);/gi, (_, e: string) => {
@@ -40,7 +67,13 @@ export const extractJunit = (stdout: string): { xml: string | null; rest: string
  * Every test case in a JUnit report, in order. A test's id is `file::describe > … > name`.
  * A file that failed to load has no test cases at all. Null when it is not a JUnit report.
  */
-export const parseJunit = (xml: string): Array<TestCaseResult> | null => {
+export const parseJunit = (
+  xml: string,
+  options: {
+    /** pytest writes 0-based `line` attributes; everyone else 1-based. */
+    readonly zeroBasedLines?: boolean;
+  } = {},
+): Array<TestCaseResult> | null => {
   if (!/<testsuites\b/.test(xml)) return null;
   const tests: Array<TestCaseResult> = [];
   /** Names of the open `<testsuite>` elements: the file, then each describe block. */
@@ -50,18 +83,27 @@ export const parseJunit = (xml: string): Array<TestCaseResult> | null => {
   const finish = () => {
     if (!current) return;
     const file = current.open.file ?? suites[0] ?? "";
-    const name = [...suites.slice(1), current.open.name ?? ""].join(" > ");
+    // pytest (xunit1) names the class only in `classname`: `tests.test_x.TestGroup` for
+    // `tests/test_x.py`. Keep it, so two classes' `test_a` stay two tests.
+    const module = file.endsWith(".py") ? file.slice(0, -3).replace(/\//g, ".") : null;
+    const classname = current.open.classname;
+    const cls =
+      module && classname?.startsWith(`${module}.`) ? classname.slice(module.length + 1).split(".") : [];
+    const name = [...suites.slice(1), ...cls, current.open.name ?? ""].join(" > ");
     const failure = current.failure;
     const message = failure ? (failure.attrs.message ?? decode(failure.body)).trim() || undefined : undefined;
     // The failing frame in the test file says more than the line the test starts on.
     const frame = failure && file ? decode(failure.body).match(new RegExp(`${escapeRegExp(file)}:(\\d+)`))?.[1] : undefined;
-    const line = frame ?? current.open.line;
+    const startLine =
+      current.open.line !== undefined && options.zeroBasedLines ? String(Number(current.open.line) + 1) : current.open.line;
+    const line = frame ?? startLine;
+    const kind = failure?.attrs.type ?? kindFromMessage(message);
     tests.push({
       id: `${file}::${name}`,
       file,
       name,
       status: current.status,
-      ...(failure?.attrs.type ? { kind: failure.attrs.type } : {}),
+      ...(kind ? { kind } : {}),
       ...(message !== undefined ? { message: message.slice(0, MAX_MESSAGE) } : {}),
       ...(line !== undefined && Number.isFinite(Number(line)) ? { line: Number(line) } : {}),
     });

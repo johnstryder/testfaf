@@ -371,6 +371,13 @@ export const SuiteRunResult = Schema.Struct({
   executedShards: Schema.Number,
   summedShardMs: Schema.Number,
   shards: Schema.Array(ShardResult),
+  /**
+   * Ids (`file::describe > … > name`) of the tests that failed, at most 200, from the shards'
+   * `tests`. Absent when the list would be incomplete: a failing shard has no test cases (a
+   * timeout, an unreadable report, or a runner that does not report them: only bun, vitest and
+   * pytest do). `[]` means every test that ran is known and none failed.
+   */
+  failedTests: Schema.optionalKey(Schema.Array(Schema.String)),
   imbalance: Schema.optionalKey(Imbalance),
   /**
    * Set on a failing unfiltered `all` run when an earlier `affected` run of the same revision
@@ -406,6 +413,13 @@ export const RunTestResponse = Schema.Struct({
   summedShardMs: Schema.Number,
   /** Every suite's shards, in suite order. */
   shards: Schema.Array(ShardResult),
+  /**
+   * Ids (`file::describe > … > name`) of the tests that failed, at most 200, from every suite's
+   * shards. Absent when the list would be incomplete: a failing shard has no test cases (a
+   * timeout, an unreadable report, or a runner that does not report them: only bun, vitest and
+   * pytest do). `[]` means every test that ran is known and none failed.
+   */
+  failedTests: Schema.optionalKey(Schema.Array(Schema.String)),
   /** The primary suite's `imbalance`; `suites[]` has each suite's own (suites run one after another). */
   imbalance: Schema.optionalKey(Imbalance),
   /**

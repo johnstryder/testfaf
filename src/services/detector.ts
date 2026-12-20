@@ -794,10 +794,12 @@ const cppStemName = (rel: string): string =>
  * runner's own output on stdout, keeping the runner's exit code. The report can't go straight
  * to /dev/stdout: that fails when stdout is a socket, as it is under Bun.spawn.
  */
-const withJunitOnStdout = (cmd: ReadonlyArray<string>, ...flags: [string, string]): Array<string> => [
+const withJunitOnStdout = (cmd: ReadonlyArray<string>, reportArgs: string): Array<string> => [
   "sh",
   "-c",
-  `f=$(mktemp) || exit 1; "$@" ${flags[0]} ${flags[1]}="$f"; code=$?; cat "$f" 2>/dev/null; rm -f "$f"; exit $code`,
+  // A missing runner keeps the message a direct spawn gives (backend.ts), not the shell's.
+  `command -v "$1" >/dev/null 2>&1 || { echo "[testfaf] $1 not found: install it to run these tests" >&2; exit 127; }; ` +
+    `f=$(mktemp) || exit 1; "$@" ${reportArgs}; code=$?; cat "$f" 2>/dev/null; rm -f "$f"; exit $code`,
   "sh",
   ...cmd,
 ];
@@ -825,7 +827,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       // Bun hides passing tests when it thinks an agent reads its output. testfaf reads it, and
       // needs each test's time for the per-file durations (`parseFileTimings`).
       return {
-        cmd: withJunitOnStdout(cmd, "--reporter=junit", "--reporter-outfile"),
+        cmd: withJunitOnStdout(cmd, '--reporter=junit --reporter-outfile="$f"'),
         env: { ...env, CLAUDECODE: "0", AGENT: "0" },
       };
     }
@@ -833,7 +835,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       // The default reporter prints each file's time, even when vitest thinks an agent is reading.
       const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", "--reporter=default", ...files];
       if (filter) cmd.push("-t", filter);
-      return { cmd, env };
+      // A second reporter: the default one still prints the per-file times.
+      return { cmd: withJunitOnStdout(cmd, '--reporter=junit --outputFile.junit="$f"'), env };
     }
     case "playwright": {
       const cmd = [localBin(rootDir, "playwright"), "test", ...files];
@@ -851,8 +854,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd: ["node", "--test", ...pattern, ...files], env };
     }
     case "pytest": {
-      const cmd = ["pytest", "-q", ...files];
-      if (filter) cmd.push("-k", filter);
+      const pytestCmd = ["pytest", "-q", ...files];
+      if (filter) pytestCmd.push("-k", filter);
+      // xunit1 is the JUnit flavour that names each test's file and line.
+      const cmd = withJunitOnStdout(pytestCmd, '-o junit_family=xunit1 --junitxml="$f"');
       const own = editablePaths(rootDir);
       if (own.length > 0) {
         env.PYTHONPATH = [...own, ...(process.env.PYTHONPATH ? [process.env.PYTHONPATH] : [])].join(":");

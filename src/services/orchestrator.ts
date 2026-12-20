@@ -63,7 +63,7 @@ import {
 } from "./mutate.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
-import { extractJunit, parseJunit, REPORTS_TESTS } from "./test-report.ts";
+import { extractJunit, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, parseJunit, REPORTS_TESTS } from "./test-report.ts";
 
 export interface TestOrchestratorService {
   readonly uploadTest: (
@@ -456,7 +456,7 @@ export const TestOrchestratorLive = Layer.effect(
                 const first = yield* attempt;
                 const { exec, report, stdout, noMatch } = first;
                 const firstEnded = performance.now();
-                const tests = report.xml !== null ? parseJunit(report.xml) : null;
+                const tests = report.xml !== null ? parseJunit(report.xml, { zeroBasedLines: runner === "pytest" }) : null;
                 const timings = parseFileTimings(runner, stdout, exec.stderr, shardFiles);
                 const testWorkMs = Object.values(timings).reduce((a, b) => a + b, 0);
                 const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), firstEnded) : undefined;
@@ -545,6 +545,7 @@ export const TestOrchestratorLive = Layer.effect(
           // Skipped tests did not run. Tests were selected, so something changed since the last
           // green run: a run in which none of them ran proves nothing about the change.
           const noneRan = shardResults.every((s) => s.ok) && passed + failed === 0;
+          const failedTests = REPORTS_TESTS.has(runner) ? failedTestsOf(shardResults) : undefined;
           const ok = shardResults.every((s) => s.ok) && !noneRan;
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
           // A failed full run proves the revision red, whatever an earlier selection said.
@@ -573,6 +574,7 @@ export const TestOrchestratorLive = Layer.effect(
             executedShards,
             summedShardMs,
             shards: shardResults,
+            ...(failedTests !== undefined ? { failedTests } : {}),
             ...(imbalance !== undefined ? { imbalance } : {}),
           };
           return { selected: selectedTests, result };
@@ -682,7 +684,7 @@ export const TestOrchestratorLive = Layer.effect(
 
         const base = { before: found.before.revisionId, testDelta, srcDelta };
         if (srcDelta.length === 0) return { ...base, skipped: "no_source_change" as const, tests: [] };
-        if (!REPORTS_TESTS.has(runner)) return { ...base, skipped: "unsupported_runner" as const, tests: [] };
+        if (!FAIL_BEFORE_RUNNERS.has(runner)) return { ...base, skipped: "unsupported_runner" as const, tests: [] };
 
         return yield* Effect.gen(function* () {
           const overlay = yield* store.forkOverlay({ before: found.before, after: rev, paths: testDelta, key: runner });
@@ -1265,6 +1267,12 @@ export const TestOrchestratorLive = Layer.effect(
           const primary = results[0]!;
           const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
           const failing = results.filter((r) => !r.ok && r.message !== undefined);
+          // Known only if every suite with a failure listed its failed tests, and one listed any.
+          const failedTests =
+            results.some((r) => r.failedTests !== undefined) &&
+            results.every((r) => r.failedTests !== undefined || (r.failed === 0 && r.shards.every((s) => s.ok)))
+              ? results.flatMap((r) => r.failedTests ?? []).slice(0, MAX_FAILED_TESTS)
+              : undefined;
           const message =
             results.length === 1
               ? primary.message
@@ -1292,6 +1300,7 @@ export const TestOrchestratorLive = Layer.effect(
             wallTimeMs: Math.round(performance.now() - startedAt),
             summedShardMs: sum((r) => r.summedShardMs),
             shards: results.flatMap((r) => r.shards),
+            ...(failedTests !== undefined ? { failedTests } : {}),
             ...(primary.imbalance !== undefined ? { imbalance: primary.imbalance } : {}),
             suites: results,
             ...(primary.failBefore !== undefined ? { failBefore: primary.failBefore } : {}),
