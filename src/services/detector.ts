@@ -58,7 +58,7 @@ export const parseFileTimings = (
         current = header[1]!;
         continue;
       }
-      const t = line.match(/^\((?:pass|fail)\) .* \[([\d.]+)(ms|s)\]$/);
+      const t = line.match(/^(?:\((?:pass|fail)\)|[✓✗]) .* \[([\d.]+)(ms|s)\]$/);
       if (t && current !== null) add(current, toMs(t[1]!, t[2]!));
     }
   } else if (runner === "vitest") {

@@ -43,10 +43,17 @@ test("bun: parses file headers wrapped in GitHub Actions ::group:: annotations",
     "(fail) c [60.17ms]",
     "",
     "::endgroup::",
+    "",
+    "::group::c.test.ts:",
+    "\u001b[32m✓\u001b[0m colored pass [12.50ms]",
+    "\u001b[31m✗\u001b[0m colored fail [7.50ms]",
+    "",
+    "::endgroup::",
   ].join("\n");
-  expect(parseFileTimings("bun", "", stderr, ["a.test.ts", "sub/b.test.ts"])).toEqual({
+  expect(parseFileTimings("bun", "", stderr, ["a.test.ts", "sub/b.test.ts", "c.test.ts"])).toEqual({
     "a.test.ts": 31.51,
     "sub/b.test.ts": 60.17,
+    "c.test.ts": 20,
   });
 });
 
