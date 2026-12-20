@@ -175,6 +175,18 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 | **work stealing** (option D) | Shards pull batches from a live queue. Needs per-file caching. |
 | **partition churn** | Rebalancing changes a shard's file set, and so its cache key, which costs warm hits. |
 
+### runtime-trace-selection.md
+
+| Term | Meaning |
+|---|---|
+| **trace** | What one shard touched inside the revision while it ran, recorded by wrapping the shard command in `strace --seccomp-bpf`. Three sets: **read** (opened, stat'ed, exec'ed), **probed** (looked for but missing, `ENOENT`), **listed** (directories read). Paths outside the revision, files the shard wrote, and tool caches are left out. `TESTFAF_TRACE=auto\|off`; without strace nothing is recorded. |
+| **trace manifest** / **`traces`** | Proposed table, one row per (workspace, runner, test file): `{read: {path: sha256}, probed: [path], listed: {dir: hash}}`. A shard's trace is given to every file in it. The manifest stores content hashes, so it can be checked against any revision. |
+| **`coverage: "traced"`** | Proposed `selection.coverage` value: some tests were skipped because every input they touched is unchanged. |
+| **full-run file** (`invalidators.ts`) | Proposed replacement for `GLOBAL_INVALIDATORS`: a built-in polyglot list of lockfiles, manifests, configs and migrations. Changing one runs the whole suite. |
+| **lookup key** / **result key** | Proposed two-level cache key (`v:4`). The lookup key drops `snapshotHash` and names the shard's stored manifest. The result key adds that manifest's digest taken on the current revision, so an edit no test in the shard touched still hits. |
+| **`explain`** / **`selection.tests[]`** | Proposed opt-in `run_test` flag (`--explain` on the CLI). Lists every test with `selected` and `why` (`no-trace`, `graph`, `changed`, `input-changed`, `probe-appeared`, `dir-changed`, `full-run`, `unchanged`). |
+| **completeness oracle** | Proposed per-runner check that a file only that runner's test reads is seen by the trace. A runner that fails it stays on full runs. |
+
 ### test-weakening.md
 
 | Term | Meaning |
