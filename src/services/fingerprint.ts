@@ -19,6 +19,13 @@ const TOOL_CACHES = new Set([
   "Testing",
 ]);
 
+/**
+ * Folders a revision links to as a whole, or entry by entry when some of their entries lead
+ * back into the project (a pnpm workspace's `node_modules`). In the second case a tool cache
+ * directly inside is a link of its own, and is left out just the same.
+ */
+const LINKED_FOLDERS = new Set(["node_modules", ".venv", "venv", "target", "build"]);
+
 /** Python's compiled copies of the files next to them, which are counted themselves. */
 const COMPILED = "__pycache__";
 
@@ -142,6 +149,7 @@ export const linkedFingerprint = async (rootDir: string): Promise<string | null>
       if (entry.name === ".testfaf") continue; // What testfaf built itself.
       const abs = Path.join(dir, entry.name);
       if (entry.isSymbolicLink()) {
+        if (TOOL_CACHES.has(entry.name) && LINKED_FOLDERS.has(Path.basename(dir))) continue;
         add(hasher, Path.relative(rootDir, abs));
         await follow(abs, true);
       } else if (entry.isDirectory()) await findLinks(abs);

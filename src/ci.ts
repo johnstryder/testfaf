@@ -192,6 +192,8 @@ export interface RemoteCiOptions {
   readonly isolation?: IsolationMode;
   readonly noCache?: boolean;
   readonly timeoutMs?: number;
+  /** Version of the outside app boundary tests reach; see `RunTestRequest.externalRef`. */
+  readonly externalRef?: string;
   readonly gitUrl?: string;
   readonly ref?: string;
   readonly keepWorkspace?: boolean;
@@ -332,6 +334,7 @@ export const runRemoteCi = async (opts: RemoteCiOptions): Promise<RemoteCiResult
       ...(opts.isolation ? { isolation: opts.isolation } : {}),
       ...(opts.noCache !== undefined ? { noCache: opts.noCache } : {}),
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.externalRef ? { externalRef: opts.externalRef } : {}),
     };
 
     const run = await apiJson<RunTestResponse>(fetchImpl, baseUrl, "/v0/run_test", {
