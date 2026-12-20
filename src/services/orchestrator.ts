@@ -14,8 +14,12 @@ import {
 } from "../errors.ts";
 import { SandboxBackend } from "../sandbox/backend.ts";
 import type {
+  AttemptOutcome,
   DetectedRunner,
   DetectedSuite,
+  FlakeStatus,
+  Integrity,
+  IntegrityNote,
   IsolationMode,
   ModifyTestRequest,
   ModifyTestResponse,
@@ -35,6 +39,7 @@ import { matchedNoTests, parseFileTimings, RunnerDetector } from "./detector.ts"
 import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { DependencyGraph } from "./graph.ts";
+import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 
@@ -85,6 +90,8 @@ export class TestOrchestrator extends Context.Service<
   TestOrchestratorService
 >()("TestOrchestrator") {}
 
+/** How many times a doubtful red is rerun (flake-quarantine decision D2). */
+export const FLAKE_RERUNS = 2;
 /**
  * The suites a run covers, primary first. A whole-workspace run covers every detected suite, so
  * an E2E or second-language suite is not skipped for not being the primary. A suite whose test
@@ -309,6 +316,19 @@ export const TestOrchestratorLive = Layer.effect(
 
           const sinceStart = (t: number) => Math.round(t - runStart);
 
+          // A red is rerun only when in doubt (D2): a file has flake history, or it passed on
+          // the parent revision, which holds when the parent is green and the file itself did
+          // not change since. Anything else reports at once, so real failures stay fast.
+          const parentGreen = rev.parentRevisionId
+            ? yield* store.isGreen(rev.parentRevisionId, runner)
+            : false;
+          const changedHere = new Set(rev.changedFiles);
+          const inDoubt = (files: ReadonlyArray<string>) =>
+            Effect.gen(function* () {
+              if (parentGreen && files.some((f) => !changedHere.has(f))) return true;
+              return (yield* store.flakyFiles(rev.workspaceId, runner, files)).size > 0;
+            });
+
           const shardRuns = yield* Effect.forEach(
             buckets,
             (shardFiles, shardIndex) =>
@@ -350,51 +370,83 @@ export const TestOrchestratorLive = Layer.effect(
                   jobs: Math.min(req.shards ?? cfg.maxConcurrency, cfg.maxConcurrency),
                 });
 
-                const exec = yield* sandbox.execute({
-                  rootDir: rev.rootDir,
-                  cmd,
-                  env,
-                  isolation,
-                  timeoutMs,
-                  shardFiles,
-                  shardIndex,
+                const attempt = Effect.gen(function* () {
+                  const exec = yield* sandbox.execute({
+                    rootDir: rev.rootDir,
+                    cmd,
+                    env,
+                    isolation,
+                    timeoutMs,
+                    shardFiles,
+                    shardIndex,
+                  });
+                  const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
+                  const outcome: AttemptOutcome = exec.timedOut
+                    ? "timeout"
+                    : exec.exitCode === 0 || noMatch
+                      ? "pass"
+                      : "fail";
+                  return { exec, noMatch, outcome };
                 });
 
-                const ended = performance.now();
+                const first = yield* attempt;
+                const { exec, noMatch } = first;
+                const firstEnded = performance.now();
                 const timings = parseFileTimings(runner, exec.stdout, exec.stderr, shardFiles);
                 const testWorkMs = Object.values(timings).reduce((a, b) => a + b, 0);
-                const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), ended) : undefined;
+                const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), firstEnded) : undefined;
                 // Test work is what the runner timed; everything before it in the shard is startup.
                 const workStart =
-                  Object.keys(timings).length > 0 ? Math.max(ready ?? dispatched, ended - testWorkMs) : undefined;
-
-                const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
+                  Object.keys(timings).length > 0 ? Math.max(ready ?? dispatched, firstEnded - testWorkMs) : undefined;
                 const counts = noMatch
                   ? { passed: 0, failed: 0, skipped: 0 }
                   : detector.parseOutput(runner, exec.stdout, exec.stderr, exec.exitCode);
+
+                // A red keeps its first attempt's output and counts, so the failure stays readable.
+                const attempts: Array<AttemptOutcome> = [first.outcome];
+                let durationMs = exec.durationMs;
+                if (first.outcome === "fail" && (yield* inDoubt(shardFiles))) {
+                  for (let i = 0; i < FLAKE_RERUNS && attempts.at(-1) !== "pass"; i++) {
+                    const rerun = yield* attempt;
+                    attempts.push(rerun.outcome);
+                    durationMs += rerun.exec.durationMs;
+                  }
+                }
+                const flakeStatus: FlakeStatus | undefined =
+                  first.outcome === "pass"
+                    ? undefined
+                    : first.outcome === "timeout"
+                      ? "timeout"
+                      : attempts.includes("pass")
+                        ? "flaky"
+                        : "failed";
+                if (flakeStatus === "flaky") yield* store.recordFlip(rev.workspaceId, runner, shardFiles);
 
                 const result: ShardResult = {
                   shardIndex,
                   shardCount: buckets.length,
                   files: shardFiles,
-                  ok: exec.exitCode === 0 || noMatch,
+                  // A rerun that passed does not make the shard ok: it is reported as flaky.
+                  ok: first.outcome === "pass",
                   exitCode: exec.exitCode,
                   cached: false,
                   cacheKey,
                   passed: counts.passed,
                   failed: counts.failed,
                   skipped: counts.skipped,
-                  durationMs: exec.durationMs,
+                  durationMs,
                   isolation,
                   stdout: exec.stdout,
                   stderr: exec.stderr,
+                  ...(flakeStatus !== undefined ? { flakeStatus, attempts } : {}),
                   dispatchedAt: sinceStart(dispatched),
                   ...(ready !== undefined ? { readyAt: sinceStart(ready) } : {}),
                   ...(workStart !== undefined ? { workStartAt: sinceStart(workStart) } : {}),
-                  endAt: sinceStart(ended),
+                  endAt: sinceStart(attempts.length > 1 ? performance.now() : firstEnded),
                 };
 
-                // Only passes are remembered, so a flaky failure can clear on the next run.
+                // Only passes are remembered, never a failure, even one a rerun turned green
+                // (cache oracle LAW 3), so a flaky failure can clear on the next run.
                 if (result.ok && cacheable && !exec.timedOut) {
                   yield* cache.put(cacheKey, result);
                 }
@@ -516,6 +568,79 @@ export const TestOrchestratorLive = Layer.effect(
         return result;
       });
 
+    const integrityOf = (baseRevisionId: string, notes: Array<IntegrityNote>): Integrity | undefined =>
+      notes.length > 0 ? { baseRevisionId, notes } : undefined;
+
+    /** The red -> test-only edit -> green trajectory ending at `rev`, which just went green. */
+    const trajectory = (rev: RevisionRecord): Effect.Effect<IntegrityNote | null> =>
+      Effect.gen(function* () {
+        const chain = yield* store.revisionChain(rev);
+        const links = [];
+        for (const r of chain) {
+          links.push({
+            revisionId: r.revisionId,
+            changedFiles: r.changedFiles,
+            testFiles: testFilesOf(r.detected),
+            runs: yield* store.runsOf(r.revisionId),
+          });
+        }
+        return trajectoryNote(links);
+      });
+
+    /**
+     * Findings for a full run of `rev`: compared with the last green revision before it (else
+     * the upload), the base's last full run of each suite, the trajectory and a narrowing filter.
+     */
+    const runIntegrity = (
+      rev: RevisionRecord,
+      req: RunTestRequest,
+      results: ReadonlyArray<SuiteRunResult>,
+    ): Effect.Effect<Integrity | undefined> =>
+      Effect.gen(function* () {
+        const chain = yield* store.revisionChain(rev);
+        let base = chain[chain.length - 1]!;
+        const changed = new Set<string>();
+        for (let i = 0; i < chain.length - 1; i++) {
+          for (const f of chain[i]!.changedFiles) changed.add(f);
+          if (yield* store.isGreen(chain[i + 1]!.revisionId, rev.detected.kind)) {
+            base = chain[i + 1]!;
+            break;
+          }
+        }
+
+        const notes: Array<IntegrityNote> = [];
+        const filtered = req.filter !== undefined;
+        if (filtered) {
+          notes.push({
+            code: "gate_narrowed",
+            pattern: "I",
+            message: `This all run used filter "${req.filter}", so it is not the whole suite.`,
+          });
+        }
+        if (!filtered && results.every((r) => r.ok)) {
+          const note = yield* trajectory(rev);
+          if (note) notes.push(note);
+        }
+        if (!filtered && base.revisionId !== rev.revisionId) {
+          const baseRuns = yield* store.runsOf(base.revisionId);
+          for (const r of results) {
+            const full = baseRuns.find((b) => b.runner === r.runner && b.mode === "all" && !b.filtered);
+            if (full) notes.push(...countNotes(full, r));
+          }
+        }
+        notes.push(
+          ...compareTestFiles({
+            baseDir: base.rootDir,
+            headDir: rev.rootDir,
+            baseTests: testFilesOf(base.detected),
+            headTests: testFilesOf(rev.detected),
+            paths: [...changed],
+            baseRevisionId: base.revisionId,
+          }),
+        );
+        return integrityOf(base.revisionId, notes);
+      });
+
     const service: TestOrchestratorService = {
       uploadTest: (req) =>
         Effect.gen(function* () {
@@ -557,6 +682,18 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.patch !== undefined ? { patch: req.patch } : {}),
             ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
           });
+          const parent = yield* store.getRevision(req.workspaceId, modified.parentRevisionId);
+          const integrity = integrityOf(
+            parent.revisionId,
+            compareTestFiles({
+              baseDir: parent.rootDir,
+              headDir: modified.revision.rootDir,
+              baseTests: testFilesOf(parent.detected),
+              headTests: testFilesOf(modified.revision.detected),
+              paths: modified.changedFiles,
+              baseRevisionId: parent.revisionId,
+            }),
+          );
 
           return {
             workspaceId: req.workspaceId,
@@ -567,6 +704,7 @@ export const TestOrchestratorLive = Layer.effect(
             deletedFiles: modified.deletedFiles,
             detected: modified.revision.detected,
             durationMs: Math.round(performance.now() - startedAt),
+            ...(integrity ? { integrity } : {}),
           };
         }),
 
@@ -592,6 +730,7 @@ export const TestOrchestratorLive = Layer.effect(
             results.push(yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs));
           }
 
+          const integrity = mode === "all" ? yield* runIntegrity(rev, req, results) : undefined;
           const primary = results[0]!;
           const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
           const failing = results.filter((r) => !r.ok && r.message !== undefined);
@@ -624,6 +763,7 @@ export const TestOrchestratorLive = Layer.effect(
             shards: results.flatMap((r) => r.shards),
             ...(primary.imbalance !== undefined ? { imbalance: primary.imbalance } : {}),
             suites: results,
+            ...(integrity ? { integrity } : {}),
           };
         }),
 
@@ -655,6 +795,14 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
           });
 
+          const notes = [...(applied.integrity?.notes ?? [])];
+          if (run.ok && req.filter === undefined) {
+            const rev = yield* store.getRevision(req.workspaceId, applied.revisionId);
+            const note = yield* trajectory(rev);
+            if (note) notes.unshift(note);
+          }
+          const integrity = integrityOf(applied.parentRevisionId, notes);
+
           return {
             workspaceId: req.workspaceId,
             revisionId: applied.revisionId,
@@ -664,6 +812,7 @@ export const TestOrchestratorLive = Layer.effect(
             ok: run.ok,
             applyMs: applied.durationMs,
             run,
+            ...(integrity ? { integrity } : {}),
           };
         }),
     };

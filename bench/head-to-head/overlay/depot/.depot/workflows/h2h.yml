@@ -1,0 +1,17 @@
+# Head-to-head benchmark lane for Depot CI. Depot has no test selection, so this runs the whole
+# unit suite; `depot ci run` uploads the uncommitted fix diff on top of the pushed bench base.
+name: h2h
+on:
+  workflow_dispatch:
+jobs:
+  unit:
+    runs-on: depot-ubuntu-24.04-4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: npx vitest run --project 'unit*' --reporter=default --reporter=json --outputFile=h2h.json; status=$?; node h2h-report.mjs h2h.json; exit $status

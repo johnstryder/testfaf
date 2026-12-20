@@ -3,15 +3,53 @@
   "version": "0.1.0",
   "description": "Fast, sharded, snapshot-cached test execution API & MCP for coding agents (Effect v4 + TypeScript)",
   "license": "MIT",
+  "author": "John Stryder",
+  "homepage": "https://github.com/johnstryder/testfaf#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/johnstryder/testfaf.git"
+  },
+  "bugs": {
+    "url": "https://github.com/johnstryder/testfaf/issues"
+  },
+  "keywords": [
+    "test-runner",
+    "testing",
+    "sharding",
+    "ci",
+    "github-action",
+    "mcp",
+    "coding-agents",
+    "firecracker",
+    "bun",
+    "effect",
+    "self-hosted"
+  ],
   "type": "module",
   "bin": {
     "testfaf": "./src/cli.ts"
+  },
+  "files": [
+    "src/",
+    "!src/**/*.test.ts",
+    "action.yml",
+    "docs/",
+    "AGENT.md",
+    "SUPPORT.md"
+  ],
+  "engines": {
+    "bun": ">=1.3.0"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   },
   "scripts": {
     "serve": "bun run src/cli.ts serve",
     "cli": "bun run src/cli.ts",
     "bench:langs": "bun run bench/run-language-benchmarks.ts",
     "bench:real": "bun run bench/run-real-repo-benchmarks.ts",
+    "bench:h2h": "bun run bench/head-to-head/run.ts",
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
     "test:oracles": "vitest run"
