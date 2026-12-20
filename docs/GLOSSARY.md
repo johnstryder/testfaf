@@ -87,7 +87,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`runShard`** / **one exec per shard** | main | Files arrive as a tab-separated base64 **stdin manifest**, and one `bash -c` unpacks them and `exec timeout`s the test command. This replaced several round trips: ~1.1 s of overhead became ~15–90 ms. |
 | **`ensureRunning`** | main | Starts the container if it is stopped, with the chosen image and instance. |
 | **inactivity timeout** | main | 20 min. It is per Durable Object instance and not inherited, so it is **re-armed in the constructor** whenever the object wakes, or a warm container gets stopped. |
-| **nested KVM** | main | Cloudflare Containers expose `/dev/kvm`, so Firecracker runs inside them. The sweet spot is 1 VM per vCPU (4 VMs on 4 vCPU). |
+| **nested KVM** | main | Cloudflare Containers currently expose `/dev/kvm`, so Firecracker can run inside them (sweet spot: 1 VM per vCPU, so 4 VMs on 4 vCPU). Cloudflare **does not document this** and could remove it. Nothing in `deploy/cloudflare/` depends on it: `/v0/exec` shards and `/v0/bench` run as plain container execs. Only a manual Firecracker run inside the `sandbox` image (which ships the rootfs) needs it. |
 
 ## 7. Benchmark vocabulary (`BENCHMARKS.md`)
 
