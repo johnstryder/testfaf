@@ -13,6 +13,8 @@ export interface TestfafConfigData {
   readonly defaultIsolation: IsolationMode;
   readonly defaultTimeoutMs: number;
   readonly apiToken: string;
+  /** Browser origins allowed to call /mcp besides loopback ("*" allows any). */
+  readonly mcpAllowedOrigins: ReadonlyArray<string>;
   readonly maxInlineFileBytes: number;
   readonly firecrackerBin: string;
   readonly firecrackerKernelPath: string;
@@ -81,6 +83,12 @@ export const defaultTestfafConfig = (
       overrides?.defaultTimeoutMs ??
       Number(process.env.TESTFAF_TIMEOUT_MS ?? "60000"),
     apiToken: overrides?.apiToken ?? process.env.TESTFAF_API_TOKEN ?? "",
+    mcpAllowedOrigins:
+      overrides?.mcpAllowedOrigins ??
+      (process.env.TESTFAF_MCP_ALLOWED_ORIGINS ?? "")
+        .split(",")
+        .map((o) => o.trim())
+        .filter(Boolean),
     maxInlineFileBytes:
       overrides?.maxInlineFileBytes ??
       Number(process.env.TESTFAF_MAX_FILE_BYTES ?? String(10 * 1024 * 1024)),

@@ -22,6 +22,68 @@ export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: num
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(output)) ||
   (runner === "pytest" && exitCode === 5);
 
+const round2 = (ms: number) => Math.round(ms * 100) / 100;
+const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
+
+/**
+ * How long each of a shard's files took, in ms, from the runner's own report. Only `bun`
+ * (the sum of each file's test times), `vitest` (each file line) and `go-test` (each package
+ * line) report it; any other runner, or a report without it, gives `{}`. Only `files` appear.
+ */
+export const parseFileTimings = (
+  runner: RunnerKind,
+  stdout: string,
+  stderr: string,
+  files: ReadonlyArray<string>,
+): Record<string, number> => {
+  const ours = new Set(files);
+  const out: Record<string, number> = {};
+  const add = (file: string, ms: number) => {
+    if (ours.has(file) && Number.isFinite(ms)) out[file] = round2((out[file] ?? 0) + ms);
+  };
+  const lines = Bun.stripANSI(`${stdout}\n${stderr}`).split("\n");
+
+  if (runner === "bun") {
+    // "a.test.ts:" starts a file (wrapped in "::group::a.test.ts:" under GITHUB_ACTIONS);
+    // "(pass) name [30.31ms]" is one of its tests.
+    let current: string | null = null;
+    for (const line of lines) {
+      if (line === "::endgroup::") {
+        current = null;
+        continue;
+      }
+      if (line.startsWith("::") && !line.startsWith("::group::")) continue;
+      const header = line.match(/^(?:::group::)?(\S.*\.[cm]?[jt]sx?):$/);
+      if (header) {
+        current = header[1]!;
+        continue;
+      }
+      const t = line.match(/^(?:\((?:pass|fail)\)|[✓✗]) .* \[([\d.]+)(ms|s)\]$/);
+      if (t && current !== null) add(current, toMs(t[1]!, t[2]!));
+    }
+  } else if (runner === "vitest") {
+    // " ✓ test/a.test.ts (2 tests) 31ms", " ❯ test/b.test.ts (2 tests | 1 failed) 1.20s"
+    for (const line of lines) {
+      const m = line.match(/^ [✓❯×↓] (?:\|[^|]+\| )?(\S+) \(\d+ tests?[^)]*\) ([\d.]+)(ms|s)\s*$/);
+      if (m) add(m[1]!, toMs(m[2]!, m[3]!));
+    }
+  } else if (runner === "go-test") {
+    // "ok  \texample.com/m/pkg\t0.153s" or "FAIL\texample.com/m/pkg\t0.012s"; "(cached)" took no time.
+    const dirs = files.filter((f) => f !== "./").map((f) => [f, f.replace(/^\.\//, "").replace(/\/$/, "")] as const);
+    for (const line of lines) {
+      const m = line.match(/^(?:ok|FAIL)\s+(\S+)\s+([\d.]+)s\b/);
+      if (!m) continue;
+      const pkg = m[1]!;
+      const match = dirs
+        .filter(([, d]) => pkg === d || pkg.endsWith(`/${d}`))
+        .sort((a, b) => b[1].length - a[1].length)[0];
+      const file = match?.[0] ?? (ours.has("./") && out["./"] === undefined ? "./" : null);
+      if (file !== null) add(file, toMs(m[2]!, "s"));
+    }
+  }
+  return out;
+};
+
 export interface RunnerDetectorService {
   readonly detect: (
     rootDir: string,
@@ -165,8 +227,91 @@ const editablePaths = (rootDir: string): Array<string> => {
   return [...found];
 };
 
+/** pytest's default `python_files`: matched against the file name only, never a folder. */
 const isPythonTestFile = (rel: string): boolean =>
-  /(?:^|\/)(?:test_.*\.py|.*_test\.py)$/.test(rel);
+  /(?:^|\/)(?:test_[^/]*\.py|[^/]*_test\.py)$/.test(rel);
+
+const readText = (path: string): string | null => {
+  try {
+    return Fs.readFileSync(path, "utf-8");
+  } catch {
+    return null;
+  }
+};
+
+/** `key`'s value in `[section]` of an ini file, joined with its indented continuation lines. */
+const iniValue = (text: string, section: string, key: string): string | null => {
+  let inSection = false;
+  let value: string | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    const header = /^\[([^\]]+)\]\s*$/.exec(line);
+    if (header) {
+      if (value !== null) break;
+      inSection = header[1]!.trim() === section;
+      continue;
+    }
+    if (!inSection) continue;
+    if (value !== null) {
+      if (/^\s+\S/.test(line)) {
+        value += ` ${line.trim()}`;
+        continue;
+      }
+      break;
+    }
+    const m = new RegExp(`^${key}\\s*[=:]\\s*(.*)$`).exec(line);
+    if (m) value = m[1]!.trim();
+  }
+  return value;
+};
+
+const iniHasSection = (text: string, section: string): boolean =>
+  text.split(/\r?\n/).some((line) => line.trim() === `[${section}]`);
+
+/**
+ * The `testpaths` a project gives pytest, from the config file pytest itself would pick
+ * (pytest.ini, pyproject.toml, tox.ini, then setup.cfg); `null` when none is set. A bare
+ * `pytest` collects only under them, so test files elsewhere (benchmarks, a second suite with
+ * its own conftest) are not part of the project's suite.
+ */
+const pytestTestPaths = (rootDir: string): Array<string> | null => {
+  const split = (raw: string | null) => (raw ? raw.split(/\s+/).filter(Boolean) : null);
+  for (const name of ["pytest.ini", ".pytest.ini"]) {
+    const text = readText(Path.join(rootDir, name));
+    // pytest uses a pytest.ini even when it has no [pytest] section.
+    if (text !== null) return split(iniValue(text, "pytest", "testpaths"));
+  }
+  const pyproject = readText(Path.join(rootDir, "pyproject.toml"));
+  if (pyproject !== null) {
+    let tool: { pytest?: { testpaths?: unknown; ini_options?: { testpaths?: unknown } } } | undefined;
+    try {
+      tool = (Bun.TOML.parse(pyproject) as { tool?: typeof tool }).tool;
+    } catch {
+      tool = undefined;
+    }
+    if (tool?.pytest) {
+      const raw = tool.pytest.ini_options?.testpaths ?? tool.pytest.testpaths;
+      if (Array.isArray(raw)) return raw.map(String);
+      return typeof raw === "string" ? split(raw) : null;
+    }
+  }
+  for (const [name, section] of [["tox.ini", "pytest"], ["setup.cfg", "tool:pytest"]] as const) {
+    const text = readText(Path.join(rootDir, name));
+    if (text !== null && iniHasSection(text, section)) return split(iniValue(text, section, "testpaths"));
+  }
+  return null;
+};
+
+/** Whether `rel` lies under one of pytest's `testpaths`, which may be globs. */
+const underTestPaths = (rel: string, testPaths: ReadonlyArray<string>): boolean =>
+  testPaths.some((raw) => {
+    const p = raw.replace(/^\.\//, "").replace(/\/+$/, "");
+    if (p === "" || p === ".") return true;
+    if (rel === p || rel.startsWith(`${p}/`)) return true;
+    if (!/[*?[]/.test(p)) return false;
+    const glob = new Bun.Glob(p);
+    const parts = rel.split("/");
+    return parts.some((_, i) => glob.match(parts.slice(0, i + 1).join("/")));
+  });
 
 const isGoTestFile = (rel: string): boolean => /_test\.go$/.test(rel);
 
@@ -419,7 +564,11 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
   }
 
   // 6. Python / pytest
-  const pyTests = allFiles.filter(isPythonTestFile);
+  const allPyTests = allFiles.filter(isPythonTestFile);
+  const testPaths = allPyTests.length > 0 ? pytestTestPaths(rootDir) : null;
+  const scoped = testPaths ? allPyTests.filter((f) => underTestPaths(f, testPaths)) : allPyTests;
+  // A `testpaths` that names nothing here is a stale config, not an empty suite.
+  const pyTests = scoped.length > 0 ? scoped : allPyTests;
   if (
     fileSet.has("pyproject.toml") ||
     fileSet.has("pytest.ini") ||
@@ -673,10 +822,16 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "bun": {
       const cmd = ["bun", "test", ...files];
       if (filter) cmd.push("-t", filter);
-      return { cmd: withJunitOnStdout(cmd, "--reporter=junit", "--reporter-outfile"), env };
+      // Bun hides passing tests when it thinks an agent reads its output. testfaf reads it, and
+      // needs each test's time for the per-file durations (`parseFileTimings`).
+      return {
+        cmd: withJunitOnStdout(cmd, "--reporter=junit", "--reporter-outfile"),
+        env: { ...env, CLAUDECODE: "0", AGENT: "0" },
+      };
     }
     case "vitest": {
-      const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", ...files];
+      // The default reporter prints each file's time, even when vitest thinks an agent is reading.
+      const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", "--reporter=default", ...files];
       if (filter) cmd.push("-t", filter);
       return { cmd, env };
     }

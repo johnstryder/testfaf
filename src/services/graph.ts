@@ -21,6 +21,18 @@ export interface DependencyGraphService {
     readonly selected: Array<string>;
     readonly reason: string;
   }>;
+
+  /**
+   * The **boundary tests** of a suite: tests that may reach the code over a process or network
+   * boundary, which no import shows. Every Playwright test; a JS/TS or Python test that uses the
+   * network itself or through a helper only tests use; and any test marked `@testfaf-boundary`
+   * (directly or in such a helper). A pass of one may depend on something outside the workspace.
+   */
+  readonly boundaryTests: (opts: {
+    readonly rootDir: string;
+    readonly runner: RunnerKind;
+    readonly allTests: ReadonlyArray<string>;
+  }) => Effect.Effect<Array<string>>;
 }
 
 export class DependencyGraph extends Context.Service<
@@ -127,6 +139,16 @@ const UNTRACEABLE = new RegExp(
 const UNTRACEABLE_MODULES =
   /^(?:node:)?(?:fs|fs\/promises|child_process|worker_threads|cluster|module|vm)$|^(?:fs-extra|glob|fast-glob|globby|tinyglobby|execa|cross-spawn|zx)$/;
 
+/** Marks a file whose tests cross a boundary testfaf cannot see, e.g. a server started elsewhere. */
+const BOUNDARY_PRAGMA = /@testfaf-boundary\b/;
+/** Calls that leave the process: a test using one may reach the code over HTTP, not imports. */
+const NETWORK_CALL =
+  /\bfetch\s*\(|\bnew\s+(?:WebSocket|EventSource|XMLHttpRequest)\b|\bBun\.(?:connect|udpSocket)\b|["'`]https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])\b/;
+const NETWORK_MODULES =
+  /^(?:node:)?(?:http|https|http2|net|tls|dgram)$|^(?:undici|axios|supertest|superagent|got|ky|node-fetch|cross-fetch|isomorphic-fetch|ws|socket\.io-client|graphql-request|@grpc\/grpc-js|@playwright\/test|playwright|puppeteer|webdriverio)$/;
+const PY_NETWORK =
+  /^\s*(?:from|import)\s+(?:requests|httpx|aiohttp|urllib3|urllib\.request|http\.client|websockets?|websocket|grpc|playwright|selenium)\b|["']https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)\b/m;
+
 /** Module paths passed to test helpers such as `vi.mock("./a")`. */
 const HELPER_SPEC = /\b(?:mock|doMock|requireActual|importActual)\s*(?:<[^>]*>)?\(\s*["']([^"']+)["']/g;
 
@@ -138,17 +160,21 @@ const transpilers = {
 interface ParsedFile {
   readonly specs: ReadonlyArray<string>;
   readonly untraceable: boolean;
+  /** Uses the network. */
+  readonly network: boolean;
+  /** Marked `@testfaf-boundary` by its author. */
+  readonly marked: boolean;
 }
 
 /** Throws on a syntax error, which the caller treats as "cannot tell". */
 const parseCode = (relFile: string, content: string): ParsedFile => {
   const transpiler = /\.[cm]?ts$/.test(relFile) ? transpilers.ts : transpilers.tsx;
+  const imports = transpiler.scanImports(content).map((i) => i.path);
   return {
-    specs: [
-      ...transpiler.scanImports(content).map((i) => i.path),
-      ...[...content.matchAll(HELPER_SPEC)].map((m) => m[1]!),
-    ],
+    specs: [...imports, ...[...content.matchAll(HELPER_SPEC)].map((m) => m[1]!)],
     untraceable: UNTRACEABLE.test(content),
+    network: NETWORK_CALL.test(content) || imports.some((i) => NETWORK_MODULES.test(i)),
+    marked: BOUNDARY_PRAGMA.test(content),
   };
 };
 
@@ -166,7 +192,7 @@ const readCode = (absPath: string): ParsedFile => {
     parseCache.set(key, parsed);
     return parsed;
   } catch {
-    return { specs: [], untraceable: true };
+    return { specs: [], untraceable: true, network: false, marked: false };
   }
 };
 
@@ -202,39 +228,36 @@ const installedPackages = (rootDir: string, files: ReadonlyArray<string>): Reado
 const packageName = (spec: string): string =>
   spec.split("/").slice(0, spec.startsWith("@") ? 2 : 1).join("/");
 
-const selectAffectedSync = (
-  rootDir: string,
-  runner: RunnerKind,
-  allTests: ReadonlyArray<string>,
-  changedFiles: ReadonlyArray<string>,
-): { selected: Array<string>; reason: string } => {
-  const everything = (reason: string) => ({
-    selected: [...allTests],
-    reason: `${reason}; running all tests`,
-  });
+interface ImportGraph {
+  readonly allFiles: ReadonlyArray<string>;
+  readonly allFileSet: ReadonlySet<string>;
+  /** targetFile -> files that import it */
+  readonly importers: ReadonlyMap<string, ReadonlySet<string>>;
+  /** file -> files it imports */
+  readonly imports: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Files that may depend on something the graph cannot see. */
+  readonly unclear: ReadonlySet<string>;
+  /** Files that use the network. */
+  readonly network: ReadonlySet<string>;
+  /** Files marked `@testfaf-boundary`. */
+  readonly marked: ReadonlySet<string>;
+}
 
-  if (changedFiles.length === 0) return { selected: [], reason: "Nothing changed since everything passed" };
-  if (!GRAPH_RUNNERS.has(runner)) return everything(`Imports are not traced for ${runner}`);
-
-  const allFiles = walkFiles(rootDir);
+const buildGraph = (rootDir: string, allFiles: ReadonlyArray<string> = walkFiles(rootDir)): ImportGraph => {
   const allFileSet = new Set(allFiles);
-  for (const file of changedFiles) {
-    if (GLOBAL_INVALIDATORS.has(Path.posix.basename(file)) || LOADED_BY_RUNNER.test(file)) {
-      return everything(`Project-wide file changed (${file})`);
-    }
-    if (!allFileSet.has(file)) return everything(`${file} was deleted or is not traced`);
-  }
-
-  // targetFile -> files that import it
   const importers = new Map<string, Set<string>>();
-  // Files that may depend on something the graph cannot see.
+  const imports = new Map<string, Set<string>>();
   const unclear = new Set<string>();
+  const network = new Set<string>();
+  const marked = new Set<string>();
   const external = installedPackages(rootDir, allFiles);
   for (const rel of allFiles) {
     if (!CODE_FILE.test(rel)) continue;
-    const { specs, untraceable } = readCode(Path.join(rootDir, rel));
-    if (untraceable) unclear.add(rel);
-    for (const spec of specs) {
+    const parsed = readCode(Path.join(rootDir, rel));
+    if (parsed.untraceable) unclear.add(rel);
+    if (parsed.network) network.add(rel);
+    if (parsed.marked) marked.add(rel);
+    for (const spec of parsed.specs) {
       if (!spec.startsWith(".")) {
         const name = packageName(spec);
         const known =
@@ -251,20 +274,108 @@ const selectAffectedSync = (
       let set = importers.get(target);
       if (!set) importers.set(target, (set = new Set()));
       set.add(rel);
+      let out = imports.get(rel);
+      if (!out) imports.set(rel, (out = new Set()));
+      out.add(target);
     }
   }
+  return { allFiles, allFileSet, importers, imports, unclear, network, marked };
+};
 
-  const dependents = (roots: Iterable<string>): Set<string> => {
-    const seen = new Set<string>(roots);
-    // A Set keeps visiting entries added while it is being iterated.
-    for (const file of seen) for (const importer of importers.get(file) ?? []) seen.add(importer);
-    return seen;
-  };
+/** Every file that imports one of `roots`, directly or not, and the roots themselves. */
+const dependentsIn = (graph: ImportGraph, roots: Iterable<string>): Set<string> => {
+  const seen = new Set<string>(roots);
+  // A Set keeps visiting entries added while it is being iterated.
+  for (const file of seen) for (const importer of graph.importers.get(file) ?? []) seen.add(importer);
+  return seen;
+};
 
+/**
+ * Tests that reach a file marked `@testfaf-boundary`, or a network-using file which is a test or
+ * only serves tests. A file the app itself uses (reached from a non-test file nothing imports)
+ * is app code: its tests mock the network as often as not, and counting them would make every
+ * source change run them.
+ */
+const jsBoundaryTests = (graph: ImportGraph, allTests: ReadonlyArray<string>): Array<string> => {
+  if (graph.network.size === 0 && graph.marked.size === 0) return [];
   const testSet = new Set(allTests);
-  const configText = configTexts(rootDir, allFiles);
+  const appCode = new Set<string>();
+  for (const f of graph.allFiles) {
+    if (CODE_FILE.test(f) && !testSet.has(f) && !graph.importers.has(f)) appCode.add(f);
+  }
+  for (const f of appCode) for (const target of graph.imports.get(f) ?? []) if (!testSet.has(target)) appCode.add(target);
+  const seeds = [...graph.network].filter((f) => testSet.has(f) || !appCode.has(f));
+  const reached = dependentsIn(graph, [...seeds, ...graph.marked]);
+  return allTests.filter((t) => reached.has(t));
+};
+
+/** Python tests that use the network, or sit under a `conftest.py` that does. */
+const pyBoundaryTests = (rootDir: string, allTests: ReadonlyArray<string>): Array<string> => {
+  const read = (rel: string) => {
+    try {
+      return Fs.readFileSync(Path.join(rootDir, rel), "utf-8");
+    } catch {
+      return "";
+    }
+  };
+  const crosses = (text: string) => PY_NETWORK.test(text) || BOUNDARY_PRAGMA.test(text);
+  const conftestDirs = walkFiles(rootDir)
+    .filter((f) => Path.posix.basename(f) === "conftest.py" && crosses(read(f)))
+    .map((f) => Path.posix.dirname(f));
+  return allTests.filter(
+    (t) => crosses(read(t)) || conftestDirs.some((d) => d === "." || t.startsWith(`${d}/`)),
+  );
+};
+
+/** Tests of any other runner marked `@testfaf-boundary`. */
+const markedTests = (rootDir: string, allTests: ReadonlyArray<string>): Array<string> =>
+  allTests.filter((t) => {
+    try {
+      return BOUNDARY_PRAGMA.test(Fs.readFileSync(Path.join(rootDir, t), "utf-8"));
+    } catch {
+      return false;
+    }
+  });
+
+const boundaryTestsSync = (
+  rootDir: string,
+  runner: RunnerKind,
+  allTests: ReadonlyArray<string>,
+): Array<string> => {
+  if (runner === "playwright") return [...allTests];
+  if (GRAPH_RUNNERS.has(runner)) return jsBoundaryTests(buildGraph(rootDir), allTests);
+  if (runner === "pytest") return pyBoundaryTests(rootDir, allTests);
+  return markedTests(rootDir, allTests);
+};
+
+const selectAffectedSync = (
+  rootDir: string,
+  runner: RunnerKind,
+  allTests: ReadonlyArray<string>,
+  changedFiles: ReadonlyArray<string>,
+): { selected: Array<string>; reason: string } => {
+  const everything = (reason: string) => ({
+    selected: [...allTests],
+    reason: `${reason}; running all tests`,
+  });
+
+  if (changedFiles.length === 0) return { selected: [], reason: "Nothing changed since everything passed" };
+  if (!GRAPH_RUNNERS.has(runner)) return everything(`Imports are not traced for ${runner}`);
+
+  const allFiles = walkFiles(rootDir);
+  const present = new Set(allFiles);
   for (const file of changedFiles) {
-    const reached = dependents([file]);
+    if (GLOBAL_INVALIDATORS.has(Path.posix.basename(file)) || LOADED_BY_RUNNER.test(file)) {
+      return everything(`Project-wide file changed (${file})`);
+    }
+    if (!present.has(file)) return everything(`${file} was deleted or is not traced`);
+  }
+
+  const graph = buildGraph(rootDir, allFiles);
+  const testSet = new Set(allTests);
+  const configText = configTexts(rootDir, graph.allFiles);
+  for (const file of changedFiles) {
+    const reached = dependentsIn(graph, [file]);
     if (![...reached].some((f) => testSet.has(f))) {
       return everything(`No test imports ${file}, so its effect is unclear`);
     }
@@ -275,11 +386,20 @@ const selectAffectedSync = (
     if (entry) return everything(`${file} is used by ${entry}, which the test config loads`);
   }
 
-  const affected = dependents([...changedFiles, ...unclear]);
+  const affected = dependentsIn(graph, [...changedFiles, ...graph.unclear]);
+  // A boundary test may reach any source file over the network, so it runs for any source change.
+  const boundary = changedFiles.some((f) => !testSet.has(f))
+    ? jsBoundaryTests(graph, allTests).filter((t) => !affected.has(t))
+    : [];
+  for (const t of boundary) affected.add(t);
   const selected = allTests.filter((t) => affected.has(t));
   return {
     selected,
-    reason: `Selected ${selected.length}/${allTests.length} tests from ${changedFiles.length} changed file(s)`,
+    reason:
+      `Selected ${selected.length}/${allTests.length} tests from ${changedFiles.length} changed file(s)` +
+      (boundary.length > 0
+        ? `, including ${boundary.length} boundary test(s) that may reach the change over the network`
+        : ""),
   };
 };
 
@@ -397,4 +517,5 @@ export const collectShardClosure = (
 export const DependencyGraphLive = Layer.succeed(DependencyGraph, {
   selectAffectedTests: ({ rootDir, runner, allTests, changedFiles }) =>
     Effect.sync(() => selectAffectedSync(rootDir, runner, allTests, changedFiles)),
+  boundaryTests: ({ rootDir, runner, allTests }) => Effect.sync(() => boundaryTestsSync(rootDir, runner, allTests)),
 });

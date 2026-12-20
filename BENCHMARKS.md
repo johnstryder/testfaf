@@ -2,6 +2,25 @@
 
 Real numbers measured on bare-metal **Dell PowerEdge R630** (`rmeh-r630`, 56 vCPU Xeon, 125 GB RAM) using `bun run bench:langs --shards 16 --files 16` (16 test files/packages with 150ms work per file unless noted; 8 for Maven & Playwright).
 
+## Real repositories, full suites (2026-12-19)
+
+Full unit suites of two well-known projects at pinned commits, next to each project's own command.
+Hardware: one 12-core / 20-thread desktop CPU (Intel Core i7-12700K), 32 GB RAM, Linux, Node 26, Bun 1.4.
+testfaf used `process` isolation and 20 shards. Medians of 3 runs, after one stock warm-up. Reproduce with
+`bun run bench:real` ([script](./bench/run-real-repo-benchmarks.ts), [raw results](./bench/results/real-repos-2026-12-19.json),
+[write-up](./docs/blog/2026-12-real-repo-benchmarks.md)).
+
+| Repo (runner) | Tests | Stock full suite | testfaf cold | testfaf warm cache | One-file change: stock related mode | One-file change: testfaf `affected` |
+|---|---:|---:|---:|---:|---:|---:|
+| Vue 3 core `c4718f1` (vitest) | 4,420 | 6.7 s | 10.8 s (1.6x slower) | **165 ms** (41x) | 5.9 s (107 / 185 files) | 10.5 s (ran all) |
+| Prettier `505faaa` (jest) | 34,692 | 35.7 s | 38.3 s (1.07x slower) | 6.3 s\* / **189 ms** green (189x) | 1.8 s (3 files, misses regressions) | 38.4 s (ran all) |
+
+- **The warm cache is where testfaf wins.** Asking about a revision that has already passed takes ~200 ms, with full per-shard output.
+- **Cold, on one machine, testfaf is slower.** vitest and jest already use every core. Twenty shards means twenty runner processes, each repeating transforms and environment setup.
+- **`affected` ran every test on both repos.** The import graph's "named in a config" check is too broad. It matched `src/index.ts` in Vue's `rollup.config.js`, and the word `"ternary"` in Prettier's `eslint.config.js`. Prettier's format tests also load Prettier at runtime, which no static graph can follow. `jest --findRelatedTests` is fast but picks 3 files and misses a real bug planted in the ternary printer, which 33 format tests catch.
+- \*Three Prettier integration tests fail under testfaf only: fixture folders named `node_modules` are cloned as symlinks, and Prettier's CLI glob doesn't follow them. Failing shards aren't cached, so 3 of 20 shards rerun. Without those 3 files (1,598 files in `files` mode) the cache answers in 189 ms. testfaf's own file patterns also miss about 190 of jest's tests (`tests/unit/*.js`). See the write-up.
+- Before this benchmark, the warm cache missed every shard on pnpm workspaces such as Vue: vitest's `node_modules/.vite` results file changed the dependency fingerprint on every run. That is now fixed.
+
 ## 1. All 11 Languages & Runners on `rmeh-r630` (11/11 Passing)
 
 | Language / Runner | Auto-Detected | Files / Passed | 1-Shard Baseline | Parallel Sharded | Speedup | Warm Cache |
