@@ -116,6 +116,41 @@ const runSpawnWithTimeout = async (
 };
 
 /**
+ * Deletes a shard's scratch folder. Tests can leave folders there that their owner may not
+ * write (a test copying a read-only tree into `tmp_path`, say), which `rmSync` cannot empty:
+ * those are made writable and the delete is tried again. The shard's result stands either way.
+ */
+export const removeScratchDir = (dir: string): void => {
+  try {
+    Fs.rmSync(dir, { recursive: true, force: true });
+    return;
+  } catch {
+    // Unlocked below.
+  }
+  const unlock = (d: string) => {
+    try {
+      Fs.chmodSync(d, 0o700);
+    } catch {
+      return;
+    }
+    let entries: Array<Fs.Dirent> = [];
+    try {
+      entries = Fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    // A Dirent for a link is never a directory, so this stays inside `dir`.
+    for (const e of entries) if (e.isDirectory()) unlock(Path.join(d, e.name));
+  };
+  unlock(dir);
+  try {
+    Fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Left on disk; the shard already finished.
+  }
+};
+
+/**
  * Ephemeral sandbox overlay: clones the revision into a scratch dir on the SAME
  * filesystem (`dataDir/shards`) so hardlinks/CoW reflinks never hit EXDEV cross-device
  * full file copies, then removes the scratch dir right after exit.
@@ -135,7 +170,7 @@ const withEphemeralOverlay = async <T>(
   try {
     return await fn(scratchDir);
   } finally {
-    Fs.rmSync(scratchDir, { recursive: true, force: true });
+    removeScratchDir(scratchDir);
   }
 };
 
@@ -239,7 +274,7 @@ export const SandboxBackendLive = Layer.effect(
                 req.timeoutMs,
               );
             } finally {
-              Fs.rmSync(shardTmp, { recursive: true, force: true });
+              removeScratchDir(shardTmp);
             }
           },
           catch: (e) =>

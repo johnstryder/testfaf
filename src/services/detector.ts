@@ -221,8 +221,91 @@ const editablePaths = (rootDir: string): Array<string> => {
   return [...found];
 };
 
+/** pytest's default `python_files`: matched against the file name only, never a folder. */
 const isPythonTestFile = (rel: string): boolean =>
-  /(?:^|\/)(?:test_.*\.py|.*_test\.py)$/.test(rel);
+  /(?:^|\/)(?:test_[^/]*\.py|[^/]*_test\.py)$/.test(rel);
+
+const readText = (path: string): string | null => {
+  try {
+    return Fs.readFileSync(path, "utf-8");
+  } catch {
+    return null;
+  }
+};
+
+/** `key`'s value in `[section]` of an ini file, joined with its indented continuation lines. */
+const iniValue = (text: string, section: string, key: string): string | null => {
+  let inSection = false;
+  let value: string | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    const header = /^\[([^\]]+)\]\s*$/.exec(line);
+    if (header) {
+      if (value !== null) break;
+      inSection = header[1]!.trim() === section;
+      continue;
+    }
+    if (!inSection) continue;
+    if (value !== null) {
+      if (/^\s+\S/.test(line)) {
+        value += ` ${line.trim()}`;
+        continue;
+      }
+      break;
+    }
+    const m = new RegExp(`^${key}\\s*[=:]\\s*(.*)$`).exec(line);
+    if (m) value = m[1]!.trim();
+  }
+  return value;
+};
+
+const iniHasSection = (text: string, section: string): boolean =>
+  text.split(/\r?\n/).some((line) => line.trim() === `[${section}]`);
+
+/**
+ * The `testpaths` a project gives pytest, from the config file pytest itself would pick
+ * (pytest.ini, pyproject.toml, tox.ini, then setup.cfg); `null` when none is set. A bare
+ * `pytest` collects only under them, so test files elsewhere (benchmarks, a second suite with
+ * its own conftest) are not part of the project's suite.
+ */
+const pytestTestPaths = (rootDir: string): Array<string> | null => {
+  const split = (raw: string | null) => (raw ? raw.split(/\s+/).filter(Boolean) : null);
+  for (const name of ["pytest.ini", ".pytest.ini"]) {
+    const text = readText(Path.join(rootDir, name));
+    // pytest uses a pytest.ini even when it has no [pytest] section.
+    if (text !== null) return split(iniValue(text, "pytest", "testpaths"));
+  }
+  const pyproject = readText(Path.join(rootDir, "pyproject.toml"));
+  if (pyproject !== null) {
+    let tool: { pytest?: { testpaths?: unknown; ini_options?: { testpaths?: unknown } } } | undefined;
+    try {
+      tool = (Bun.TOML.parse(pyproject) as { tool?: typeof tool }).tool;
+    } catch {
+      tool = undefined;
+    }
+    if (tool?.pytest) {
+      const raw = tool.pytest.ini_options?.testpaths ?? tool.pytest.testpaths;
+      if (Array.isArray(raw)) return raw.map(String);
+      return typeof raw === "string" ? split(raw) : null;
+    }
+  }
+  for (const [name, section] of [["tox.ini", "pytest"], ["setup.cfg", "tool:pytest"]] as const) {
+    const text = readText(Path.join(rootDir, name));
+    if (text !== null && iniHasSection(text, section)) return split(iniValue(text, section, "testpaths"));
+  }
+  return null;
+};
+
+/** Whether `rel` lies under one of pytest's `testpaths`, which may be globs. */
+const underTestPaths = (rel: string, testPaths: ReadonlyArray<string>): boolean =>
+  testPaths.some((raw) => {
+    const p = raw.replace(/^\.\//, "").replace(/\/+$/, "");
+    if (p === "" || p === ".") return true;
+    if (rel === p || rel.startsWith(`${p}/`)) return true;
+    if (!/[*?[]/.test(p)) return false;
+    const glob = new Bun.Glob(p);
+    const parts = rel.split("/");
+    return parts.some((_, i) => glob.match(parts.slice(0, i + 1).join("/")));
+  });
 
 const isGoTestFile = (rel: string): boolean => /_test\.go$/.test(rel);
 
@@ -475,7 +558,11 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
   }
 
   // 6. Python / pytest
-  const pyTests = allFiles.filter(isPythonTestFile);
+  const allPyTests = allFiles.filter(isPythonTestFile);
+  const testPaths = allPyTests.length > 0 ? pytestTestPaths(rootDir) : null;
+  const scoped = testPaths ? allPyTests.filter((f) => underTestPaths(f, testPaths)) : allPyTests;
+  // A `testpaths` that names nothing here is a stale config, not an empty suite.
+  const pyTests = scoped.length > 0 ? scoped : allPyTests;
   if (
     fileSet.has("pyproject.toml") ||
     fileSet.has("pytest.ini") ||

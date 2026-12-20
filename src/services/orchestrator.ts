@@ -187,7 +187,13 @@ export const TestOrchestratorLive = Layer.effect(
                 allTests,
                 changedFiles,
               });
-              selectedTests = sel.selected;
+              // A test that escaped an earlier selection is run again until a run is green, so
+              // the same blind spot cannot report the same red revision green twice.
+              const picked = new Set(sel.selected);
+              const escaped = yield* store.escapedSinceGreen(rev, runner);
+              const readded = escaped.filter((f) => !picked.has(f) && allTests.includes(f));
+              for (const f of readded) picked.add(f);
+              selectedTests = allTests.filter((f) => picked.has(f));
               selection = {
                 coverage:
                   changedFiles.length === 0
@@ -195,7 +201,10 @@ export const TestOrchestratorLive = Layer.effect(
                     : selectedTests.length === allTests.length
                       ? "full"
                       : "graph",
-                reason: sel.reason,
+                reason:
+                  readded.length > 0
+                    ? `${sel.reason}, plus ${readded.length} test(s) that escaped an earlier selection`
+                    : sel.reason,
               };
             } else {
               selectedTests = [...allTests];
@@ -263,8 +272,16 @@ export const TestOrchestratorLive = Layer.effect(
             Effect.orElseSucceed(() => null),
           );
           const useCache = !req.noCache && linked !== null;
-          const keyOf = (files: ReadonlyArray<string>, partition?: string) =>
-            cache.computeKey({
+          // A boundary test may reach an app outside the workspace, which the snapshot hash does
+          // not cover: its pass is reused only for the same `externalRef`.
+          const boundary = new Set(
+            useCache ? yield* graph.boundaryTests({ rootDir: rev.rootDir, runner, allTests }) : [],
+          );
+          const isCacheable = (files: ReadonlyArray<string>) =>
+            useCache && (req.externalRef !== undefined || !files.some((f) => boundary.has(f)));
+          const keyOf = (files: ReadonlyArray<string>, partition?: string) => {
+            const crosses = files.some((f) => boundary.has(f));
+            return cache.computeKey({
               snapshotHash: rev.snapshotHash,
               linked: linked ?? "",
               runner,
@@ -273,7 +290,9 @@ export const TestOrchestratorLive = Layer.effect(
               isolation,
               allFiles,
               ...(partition !== undefined ? { partition } : {}),
+              ...(crosses && req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
             });
+          };
 
           // nextest splits the tests itself, so every shard gets the same files.
           const splitsItself = runner === "cargo-nextest";
@@ -283,7 +302,9 @@ export const TestOrchestratorLive = Layer.effect(
               : buildsAll
                 ? [[]]
                 : yield* partitionIntoShards(repoId, runner, selectedTests, desiredShards, (files) =>
-                    useCache ? cache.get(keyOf(files)).pipe(Effect.map((hit) => hit !== null)) : Effect.succeed(false),
+                    isCacheable(files)
+                      ? cache.get(keyOf(files)).pipe(Effect.map((hit) => hit !== null))
+                      : Effect.succeed(false),
                   );
 
           const sinceStart = (t: number) => Math.round(t - runStart);
@@ -293,12 +314,13 @@ export const TestOrchestratorLive = Layer.effect(
             (shardFiles, shardIndex) =>
               Effect.gen(function* () {
                 const dispatched = performance.now();
+                const cacheable = isCacheable(shardFiles);
                 const cacheKey = keyOf(
                   shardFiles,
                   splitsItself ? `${shardIndex + 1}/${buckets.length}` : undefined,
                 );
 
-                if (useCache) {
+                if (cacheable) {
                   const hit = yield* cache.get(cacheKey);
                   if (hit) {
                     // The phases stored with the hit belong to the run that made it.
@@ -373,7 +395,7 @@ export const TestOrchestratorLive = Layer.effect(
                 };
 
                 // Only passes are remembered, so a flaky failure can clear on the next run.
-                if (result.ok && useCache && !exec.timedOut) {
+                if (result.ok && cacheable && !exec.timedOut) {
                   yield* cache.put(cacheKey, result);
                 }
 
@@ -407,6 +429,8 @@ export const TestOrchestratorLive = Layer.effect(
           const noneRan = shardResults.every((s) => s.ok) && passed + failed === 0;
           const ok = shardResults.every((s) => s.ok) && !noneRan;
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
+          // A failed full run proves the revision red, whatever an earlier selection said.
+          if (!ok && provesGreen && mode === "all") yield* store.unmarkGreen(rev, runner);
 
           const result: SuiteRunResult = {
             runner,
@@ -481,6 +505,7 @@ export const TestOrchestratorLive = Layer.effect(
           coverage: result.selection.coverage,
           reason: result.selection.reason,
           selected,
+          escaped: result.escape?.files ?? [],
           totalTests: result.totalTestsInRepo,
           passed: result.passed,
           failed: result.failed,
@@ -627,6 +652,7 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.isolation !== undefined ? { isolation: req.isolation } : {}),
             ...(req.noCache !== undefined ? { noCache: req.noCache } : {}),
             ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+            ...(req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
           });
 
           return {

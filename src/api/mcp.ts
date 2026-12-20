@@ -109,6 +109,11 @@ const MCP_TOOLS = [
         },
         noCache: { type: "boolean" },
         timeoutMs: { type: "number" },
+        externalRef: {
+          type: "string",
+          description:
+            "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
       },
     },
   },
@@ -141,6 +146,11 @@ const MCP_TOOLS = [
         },
         noCache: { type: "boolean" },
         timeoutMs: { type: "number" },
+        externalRef: {
+          type: "string",
+          description:
+            "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
       },
     },
   },
