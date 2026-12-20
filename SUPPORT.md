@@ -6,9 +6,9 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 
 | Tier | Ecosystem | Runners | Sharding Strategy | Status |
 |---|---|---|---|---|
-| **Tier 1** *(Agent core)* | **JS / TS** | `bun`, `vitest`, `jest`, `node-test` | File-level + reverse import graph | **Adapter + Firecracker Bun VM live** |
+| **Tier 1** *(Agent core)* | **JS / TS** | `bun`, `vitest`, `jest`, `node-test` | File-level + reverse import graph (the only runners `affected` narrows today) | **Adapter + Firecracker Bun VM live** |
 | **Tier 1** *(E2E)* | **Browser E2E** | `playwright` | File-level + warm Chromium snapshot | **Adapter live**; Chromium VM next |
-| **Tier 1** *(AI/Backend)* | **Python** | `pytest` | File-level + Python import graph | **Adapter live**; Python/`uv` VM next |
+| **Tier 1** *(AI/Backend)* | **Python** | `pytest` | File-level; `affected` runs all tests (runtime tracing proposed) | **Adapter live**; Python/`uv` VM next |
 | **Tier 2** *(Systems)* | **Rust** | `cargo-nextest`, `cargo-test` | Native `--partition count:i/n` | **Adapter live**; Rust VM next |
 | **Tier 2** *(Backend)* | **Go** | `go-test` | Package-level (`./pkg/...`) | **Adapter live**; Go VM next |
 | **Tier 2** *(Enterprise)* | **Java / Kotlin** | `gradle`, `maven` (JUnit/TestNG) | `--tests` / `-Dtest=` class sharding | **Adapter live**; warm JVM VM next |
