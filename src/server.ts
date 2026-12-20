@@ -1,3 +1,4 @@
+import * as Crypto from "node:crypto";
 import * as Os from "node:os";
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer";
 import * as Effect from "effect/Effect";
@@ -159,6 +160,19 @@ const isPublicPath = (rawUrl: string): boolean => {
   return path === "/health" || path === "/openapi.json";
 };
 
+/** The token from `Authorization: Bearer <t>` or `X-API-Key: <t>`; agent platforms send either. */
+export const presentedToken = (headers: Readonly<Record<string, string | undefined>>): string => {
+  const auth = headers.authorization ?? "";
+  if (/^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, "").trim();
+  return (headers["x-api-key"] ?? "").trim();
+};
+
+const tokensMatch = (presented: string, expected: string): boolean => {
+  const a = Buffer.from(presented);
+  const b = Buffer.from(expected);
+  return a.length === b.length && Crypto.timingSafeEqual(a, b);
+};
+
 const makeAuthMiddleware = (cfg: TestfafConfigData) =>
   HttpRouter.middleware(
     (httpApp) =>
@@ -168,11 +182,13 @@ const makeAuthMiddleware = (cfg: TestfafConfigData) =>
         if (req.method.toUpperCase() === "OPTIONS" || isPublicPath(req.url)) {
           return yield* httpApp;
         }
-        const auth = req.headers.authorization ?? "";
-        if (auth !== `Bearer ${cfg.apiToken}`) {
+        if (!tokensMatch(presentedToken(req.headers), cfg.apiToken)) {
           return HttpServerResponse.jsonUnsafe(
-            { error: "Unauthorized: valid Bearer TESTFAF_API_TOKEN required" },
-            { status: 401 },
+            {
+              error:
+                "Unauthorized: send TESTFAF_API_TOKEN as `Authorization: Bearer <token>` or `X-API-Key: <token>`",
+            },
+            { status: 401, headers: { "www-authenticate": 'Bearer realm="testfaf"' } },
           );
         }
         return yield* httpApp;

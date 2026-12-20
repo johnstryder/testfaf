@@ -22,6 +22,8 @@ Register the Streamable HTTP MCP server in your agent client:
 }
 ```
 
+If the server sets `TESTFAF_API_TOKEN`, add the token as a header: `"headers": { "Authorization": "Bearer <token>" }`, or `"X-API-Key": "<token>"` for clients that only take a key header.
+
 ## 2. The Agent Loop
 
 Only these tools exist — **never guess test runner flags or shell out to slow CI**:
