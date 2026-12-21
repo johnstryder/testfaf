@@ -159,6 +159,22 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
           );
         }),
       )
+      .handle("selectionReport", ({ params, query }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* TestOrchestrator;
+          return yield* orchestrator
+            .selectionReport({
+              workspaceId: params.workspaceId,
+              ...(query.revisionId !== undefined ? { revisionId: query.revisionId } : {}),
+            })
+            .pipe(
+              Effect.catchTags({
+                WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+                RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              }),
+            );
+        }),
+      )
       .handle("deleteWorkspace", ({ params }) =>
         Effect.gen(function* () {
           const store = yield* SnapshotStore;

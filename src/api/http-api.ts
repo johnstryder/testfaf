@@ -12,6 +12,7 @@ import {
   MutateDiffResponse,
   RunTestRequest,
   RunTestResponse,
+  SelectionReportResponse,
   SendCodeDiffRequest,
   SendCodeDiffResponse,
   UploadTestRequest,
@@ -108,6 +109,17 @@ export const GetWorkspaceEndpoint = HttpApiEndpoint.get(
   },
 );
 
+export const SelectionReportEndpoint = HttpApiEndpoint.get(
+  "selectionReport",
+  "/v0/workspaces/:workspaceId/selection_report",
+  {
+    params: Schema.Struct({ workspaceId: Schema.String }),
+    query: Schema.Struct({ revisionId: Schema.optionalKey(Schema.String) }),
+    success: SelectionReportResponse,
+    error: [HttpApiError.NotFound, HttpApiError.InternalServerError],
+  },
+);
+
 export const DeleteWorkspaceEndpoint = HttpApiEndpoint.delete(
   "deleteWorkspace",
   "/v0/workspaces/:workspaceId",
@@ -127,6 +139,7 @@ export class TestfafGroup extends HttpApiGroup.make("Testfaf")
   .add(MutateDiffEndpoint)
   .add(ListWorkspacesEndpoint)
   .add(GetWorkspaceEndpoint)
+  .add(SelectionReportEndpoint)
   .add(DeleteWorkspaceEndpoint) {}
 
 export class TestfafApi extends HttpApi.make("TestfafApi").add(

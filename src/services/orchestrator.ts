@@ -36,10 +36,13 @@ import type {
   RunTestRequest,
   RunTestResponse,
   Selection,
+  SelectionReportRequest,
+  SelectionReportResponse,
   SendCodeDiffRequest,
   SendCodeDiffResponse,
   ShardResult,
   SuiteRunResult,
+  SuiteSelectionReport,
   TestCaseResult,
   UploadTestRequest,
   UploadTestResponse,
@@ -90,6 +93,14 @@ export interface TestOrchestratorService {
   ) => Effect.Effect<
     RunTestResponse,
     WorkspaceNotFound | RevisionNotFound | SandboxError
+  >;
+
+  /** Per-suite selection coverage, skipped test files with reasons, and escapes for a revision. */
+  readonly selectionReport: (
+    req: SelectionReportRequest,
+  ) => Effect.Effect<
+    SelectionReportResponse,
+    WorkspaceNotFound | RevisionNotFound
   >;
 
   /** Apply a unified diff onto a new revision, then run the tests it can affect. */
@@ -1354,6 +1365,80 @@ export const TestOrchestratorLive = Layer.effect(
             applyMs: applied.durationMs,
             run,
             ...(integrity ? { integrity } : {}),
+          };
+        }),
+
+      selectionReport: (req) =>
+        Effect.gen(function* () {
+          const rev = yield* store.getRevision(req.workspaceId, req.revisionId);
+          const runs = yield* store.runsOf(rev.revisionId);
+          const latestByRunner = new Map<string, (typeof runs)[number]>();
+          const escapedByRunner = new Map<string, Set<string>>();
+          const allEscaped = new Set<string>();
+
+          for (const run of runs) {
+            if (!latestByRunner.has(run.runner)) latestByRunner.set(run.runner, run);
+            let set = escapedByRunner.get(run.runner);
+            if (!set) {
+              set = new Set();
+              escapedByRunner.set(run.runner, set);
+            }
+            for (const f of run.escaped) {
+              set.add(f);
+              allEscaped.add(f);
+            }
+          }
+
+          const skipReasonFor = (run: (typeof runs)[number]): string => {
+            if (run.filtered) return "filtered out by test-name filter";
+            if (run.mode === "files" || run.coverage === "files") {
+              return "excluded by explicit files selection";
+            }
+            if (run.coverage === "graph") {
+              return "no import path or selection rule from changed files";
+            }
+            if (run.coverage === "unchanged") {
+              return "unchanged since last green run";
+            }
+            return "not selected";
+          };
+
+          const suites: Array<SuiteSelectionReport> = [];
+          for (const run of latestByRunner.values()) {
+            const suiteFiles =
+              rev.detected.suites.find((s) => s.kind === run.runner)?.testFiles ??
+              (rev.detected.kind === run.runner ? rev.detected.testFiles : []);
+            const selectedSet = new Set(run.selected);
+            const reason = skipReasonFor(run);
+            const skipped = [...new Set(suiteFiles)]
+              .filter((f) => !selectedSet.has(f))
+              .sort()
+              .map((file) => ({ file, reason }));
+
+            suites.push({
+              runner: run.runner,
+              runId: run.runId,
+              mode: run.mode,
+              coverage: run.coverage,
+              reason: run.reason,
+              ok: run.ok,
+              filtered: run.filtered,
+              selected: [...run.selected],
+              skipped,
+              escaped: [...(escapedByRunner.get(run.runner) ?? [])].sort(),
+              totalTests: run.totalTests,
+              passed: run.passed,
+              failed: run.failed,
+              skippedCount: run.skipped,
+              finishedAt: run.finishedAt,
+            });
+          }
+
+          return {
+            workspaceId: rev.workspaceId,
+            revisionId: rev.revisionId,
+            suites,
+            escaped: [...allEscaped].sort(),
           };
         }),
     };

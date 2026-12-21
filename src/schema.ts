@@ -633,3 +633,42 @@ export const DeleteWorkspaceResponse = Schema.Struct({
   workspaceId: Schema.String,
 });
 export type DeleteWorkspaceResponse = typeof DeleteWorkspaceResponse.Type;
+
+export const SelectionReportRequest = Schema.Struct({
+  workspaceId: Schema.String,
+  revisionId: Schema.optionalKey(Schema.String),
+});
+export type SelectionReportRequest = typeof SelectionReportRequest.Type;
+
+export const SkippedTestInfo = Schema.Struct({
+  file: Schema.String,
+  reason: Schema.String,
+});
+export type SkippedTestInfo = typeof SkippedTestInfo.Type;
+
+export const SuiteSelectionReport = Schema.Struct({
+  runner: RunnerKind,
+  runId: Schema.String,
+  mode: RunMode,
+  coverage: SelectionCoverage,
+  reason: Schema.String,
+  ok: Schema.Boolean,
+  filtered: Schema.Boolean,
+  selected: Schema.Array(Schema.String),
+  skipped: Schema.Array(SkippedTestInfo),
+  escaped: Schema.Array(Schema.String),
+  totalTests: Schema.Number,
+  passed: Schema.Number,
+  failed: Schema.Number,
+  skippedCount: Schema.Number,
+  finishedAt: Schema.String,
+});
+export type SuiteSelectionReport = typeof SuiteSelectionReport.Type;
+
+export const SelectionReportResponse = Schema.Struct({
+  workspaceId: Schema.String,
+  revisionId: Schema.String,
+  suites: Schema.Array(SuiteSelectionReport),
+  escaped: Schema.Array(Schema.String),
+});
+export type SelectionReportResponse = typeof SelectionReportResponse.Type;
