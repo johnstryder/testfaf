@@ -7,6 +7,7 @@ import {
   ModifyTestRequest,
   MutateDiffRequest,
   RunTestRequest,
+  SelectionReportRequest,
   SendCodeDiffRequest,
   UploadTestRequest,
 } from "../schema.ts";
@@ -195,6 +196,22 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "selection_report",
+    description:
+      "Read per-suite test selection coverage, reason, skipped test files with reasons, and escaped regressions for a revision from the runs log.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: { type: "string" },
+        revisionId: {
+          type: "string",
+          description: "Revision to inspect (defaults to the workspace's latest revision)",
+        },
+      },
+      required: ["workspaceId"],
+    },
+  },
 ] as const;
 
 const decodeUpload = Schema.decodeUnknownEffect(UploadTestRequest);
@@ -202,6 +219,7 @@ const decodeModify = Schema.decodeUnknownEffect(ModifyTestRequest);
 const decodeRun = Schema.decodeUnknownEffect(RunTestRequest);
 const decodeSendDiff = Schema.decodeUnknownEffect(SendCodeDiffRequest);
 const decodeMutateDiff = Schema.decodeUnknownEffect(MutateDiffRequest);
+const decodeSelectionReport = Schema.decodeUnknownEffect(SelectionReportRequest);
 
 const toResponse = (reply: McpReply) =>
   reply.body === undefined
@@ -228,6 +246,8 @@ export const McpRoutesLive = HttpRouter.use((router) =>
           return decodeSendDiff(args).pipe(Effect.flatMap((p) => orchestrator.sendCodeDiff(p)));
         case "mutate_diff":
           return decodeMutateDiff(args).pipe(Effect.flatMap((p) => orchestrator.mutateDiff(p)));
+        case "selection_report":
+          return decodeSelectionReport(args).pipe(Effect.flatMap((p) => orchestrator.selectionReport(p)));
         default:
           return null;
       }
