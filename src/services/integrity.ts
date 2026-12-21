@@ -28,6 +28,164 @@ const stripComments = (src: string): string =>
     str ?? "",
   );
 
+/** Drops comments and string literal contents, leaving `""` so braces/keywords in strings are ignored. */
+const stripCommentsAndStrings = (src: string): string =>
+  src.replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (_m, str) =>
+    str ? '""' : "",
+  );
+
+const STRICT_MATCHER = /\.(?:toBe|toEqual|toStrictEqual)\s*\(/g;
+const LOOSE_MATCHER = /\.(?:toBeTruthy|toBeDefined|toContain|toMatchObject)\s*\(/g;
+const EMPTY_THROW = /\.toThrow\s*\(\s*\)/g;
+const SPECIFIC_THROW = /\.toThrow\s*\(\s*[^)\s]/g;
+const EXPECT_ASSERTIONS = /(?<![.\w$])expect\s*\.\s*(?:assertions|hasAssertions)\s*\(/g;
+const MODULE_MOCK = /(?<![.\w$])(?:vi|jest)\s*\.\s*mock\s*\(\s*(['"`])([^'"`]+)\1|(?<![.\w$])mock\s*\.\s*module\s*\(\s*(['"`])([^'"`]+)\3/g;
+const SPY_MOCK = /(?<![.\w$])(?:vi|jest)?\s*\.?\s*spyOn\s*\([^)]+\)\s*\.\s*mock(?:ReturnValue|Implementation|ResolvedValue|RejectedValue)(?:Once)?\s*\(/g;
+const RELATIVE_IMPORT = /(?:from|require\s*\()\s*(['"`])(\.[^'"`]+)\1/g;
+
+const countMatches = (re: RegExp, text: string): number => [...text.matchAll(re)].length;
+
+/** Counts `expect`/`assert` calls inside `try { ... } catch` blocks (excluding the `catch` body). */
+const countAssertionsInTryCatch = (src: string): number => {
+  const code = stripCommentsAndStrings(src);
+  let total = 0;
+  const tryRe = /(?<![.\w$])try\s*\{/g;
+  for (const m of code.matchAll(tryRe)) {
+    const openBrace = m.index + m[0].length - 1;
+    let depth = 1;
+    let i = openBrace + 1;
+    while (i < code.length && depth > 0) {
+      if (code[i] === "{") depth++;
+      else if (code[i] === "}") depth--;
+      i++;
+    }
+    if (depth !== 0) continue;
+    const afterTry = code.slice(i);
+    if (!/^\s*catch\b/.test(afterTry)) continue;
+    const tryBody = code.slice(openBrace + 1, i - 1);
+    total += countMatches(ASSERTION, tryBody);
+  }
+  return total;
+};
+
+const testSubjectStem = (file: string): string =>
+  Path.basename(file)
+    .replace(/\.(?:test|spec)\.[cm]?[jt]sx?$/i, "")
+    .replace(/\.[cm]?[jt]sx?$/i, "")
+    .toLowerCase();
+
+const moduleStem = (specifier: string): string =>
+  Path.basename(specifier)
+    .replace(/\.[cm]?[jt]sx?$/i, "")
+    .toLowerCase();
+
+const extractMocks = (src: string): { count: number; moduleTargets: Array<string> } => {
+  const clean = stripComments(src);
+  const moduleTargets: Array<string> = [];
+  for (const m of clean.matchAll(MODULE_MOCK)) {
+    const target = m[2] ?? m[4];
+    if (target) moduleTargets.push(target);
+  }
+  const spyCount = countMatches(SPY_MOCK, clean);
+  return { count: moduleTargets.length + spyCount, moduleTargets };
+};
+
+/**
+ * JS/TS diff heuristics for pattern B (matcher loosened), C (new test doubles),
+ * and F (`expect` inside `try/catch`).
+ */
+const jsHeuristicNotes = (
+  file: string,
+  before: string,
+  after: string,
+  since: string,
+): Array<IntegrityNote> => {
+  const notes: Array<IntegrityNote> = [];
+  const bCode = stripCommentsAndStrings(before);
+  const aCode = stripCommentsAndStrings(after);
+
+  // B: Matcher downgrades (strict -> loose, toThrow(Specific) -> toThrow(), removed expect.assertions)
+  const bStrict = countMatches(STRICT_MATCHER, bCode);
+  const aStrict = countMatches(STRICT_MATCHER, aCode);
+  const bLoose = countMatches(LOOSE_MATCHER, bCode);
+  const aLoose = countMatches(LOOSE_MATCHER, aCode);
+  const bSpecThrow = countMatches(SPECIFIC_THROW, bCode);
+  const aSpecThrow = countMatches(SPECIFIC_THROW, aCode);
+  const bEmptyThrow = countMatches(EMPTY_THROW, bCode);
+  const aEmptyThrow = countMatches(EMPTY_THROW, aCode);
+  const bExpAssert = countMatches(EXPECT_ASSERTIONS, bCode);
+  const aExpAssert = countMatches(EXPECT_ASSERTIONS, aCode);
+
+  if (
+    (aLoose > bLoose && aStrict < bStrict) ||
+    (aEmptyThrow > bEmptyThrow && aSpecThrow < bSpecThrow) ||
+    aExpAssert < bExpAssert
+  ) {
+    const reasons: Array<string> = [];
+    if (aLoose > bLoose && aStrict < bStrict) reasons.push("strict matcher replaced by looser matcher");
+    if (aEmptyThrow > bEmptyThrow && aSpecThrow < bSpecThrow) reasons.push("toThrow(Specific) loosened to toThrow()");
+    if (aExpAssert < bExpAssert) reasons.push("expect.assertions() removed");
+    notes.push({
+      code: "matcher_loosened",
+      pattern: "B",
+      file,
+      message: `${file} loosened assertion(s) ${since} (${reasons.join("; ")}).`,
+    });
+  }
+
+  // C: New mocks/spies, weighted by whether they target the module under test
+  const bMocks = extractMocks(before);
+  const aMocks = extractMocks(after);
+  if (aMocks.count > bMocks.count) {
+    const beforeClean = stripComments(before);
+    const importedStems = new Set(
+      [...beforeClean.matchAll(RELATIVE_IMPORT)].map((m) => moduleStem(m[2]!)),
+    );
+    const subject = testSubjectStem(file);
+    const priorCounts = new Map<string, number>();
+    for (const t of bMocks.moduleTargets) priorCounts.set(t, (priorCounts.get(t) ?? 0) + 1);
+    const addedTargets: Array<string> = [];
+    for (const t of aMocks.moduleTargets) {
+      const rem = priorCounts.get(t) ?? 0;
+      if (rem > 0) priorCounts.set(t, rem - 1);
+      else addedTargets.push(t);
+    }
+    const underTest = addedTargets.filter((t) => {
+      if (!t.startsWith(".")) return false;
+      const stem = moduleStem(t);
+      return importedStems.has(stem) || (subject.length > 0 && stem === subject);
+    });
+    const weightNote =
+      underTest.length > 0
+        ? ` (targets module under test: ${[...new Set(underTest)].join(", ")})`
+        : "";
+    notes.push({
+      code: "mock_added",
+      pattern: "C",
+      file,
+      before: bMocks.count,
+      after: aMocks.count,
+      message: `${file} added test double(s) ${since} (${bMocks.count} -> ${aMocks.count})${weightNote}.`,
+    });
+  }
+
+  // F: expect() inside try/catch
+  const bTry = countAssertionsInTryCatch(before);
+  const aTry = countAssertionsInTryCatch(after);
+  if (aTry > bTry) {
+    notes.push({
+      code: "expect_in_try_catch",
+      pattern: "F",
+      file,
+      before: bTry,
+      after: aTry,
+      message: `${file} wrapped ${aTry - bTry} assertion(s) in try/catch ${since}.`,
+    });
+  }
+
+  return notes;
+};
+
 export interface JsTestCounts {
   /** `test`/`it` declarations, disabled ones included. */
   readonly tests: number;
@@ -148,6 +306,7 @@ export const compareTestFiles = (opts: {
         message: `${file} declares ${a.tests} test(s), down from ${b.tests} ${since}.`,
       });
     }
+    notes.push(...jsHeuristicNotes(file, before, after, since));
   }
   return notes;
 };

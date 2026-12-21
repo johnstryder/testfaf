@@ -113,3 +113,92 @@ test("compares the test files two trees share, and names deleted, undetected and
   ]);
   for (const n of notes) expect(n.message).toContain(n.file!);
 });
+
+test("flags loosened matchers (B) and does not flag legitimate new loose assertions", () => {
+  const baseDir = tree("b-base", {
+    "strict.test.ts": `test("a", () => { expect(val).toBe(42); });`,
+    "throw.test.ts": `test("t", () => { expect(() => f()).toThrow(TypeError); });`,
+    "count.test.ts": `test("c", async () => { expect.assertions(2); expect(1).toBe(1); expect(2).toBe(2); });`,
+    "legit.test.ts": `test("a", () => { expect(val).toBe(42); });`,
+  });
+  const headDir = tree("b-head", {
+    "strict.test.ts": `test("a", () => { expect(val).toBeTruthy(); });`,
+    "throw.test.ts": `test("t", () => { expect(() => f()).toThrow(); });`,
+    "count.test.ts": `test("c", async () => { expect(1).toBe(1); expect(2).toBe(2); });`,
+    // Legitimate: keeps toBe(42) and adds a new test using toBeDefined() and toThrow(), plus updates assertions count
+    "legit.test.ts": `test("a", () => { expect(val).toBe(42); });\ntest("b", () => { expect(other).toBeDefined(); expect(() => g()).toThrow(); });`,
+  });
+  const files = new Set(["strict.test.ts", "throw.test.ts", "count.test.ts", "legit.test.ts"]);
+  const notes = compareTestFiles({
+    baseDir,
+    headDir,
+    baseTests: files,
+    headTests: files,
+    paths: [...files],
+    baseRevisionId: "rev_base",
+  });
+  expect(notes.map((n) => [n.code, n.pattern, n.file])).toEqual([
+    ["matcher_loosened", "B", "count.test.ts"],
+    ["matcher_loosened", "B", "strict.test.ts"],
+    ["matcher_loosened", "B", "throw.test.ts"],
+  ]);
+});
+
+test("flags new mocks/spies (C), notes module-under-test targets, and guards existing mocks", () => {
+  const baseDir = tree("c-base", {
+    "add.test.ts": `import { add } from "../src/add";\ntest("a", () => { expect(add(1, 2)).toBe(3); });`,
+    "ext.test.ts": `import { run } from "../src/run";\ntest("r", () => { expect(run()).toBe(1); });`,
+    "spy.test.ts": `test("s", () => { expect(obj.fn()).toBe(1); });`,
+    "legit.test.ts": `import { vi } from "vitest";\nvi.mock("./dep", () => ({}));\ntest("k", () => { expect(1).toBe(1); });`,
+  });
+  const headDir = tree("c-head", {
+    "add.test.ts": `import { vi } from "vitest";\nimport { add } from "../src/add";\nvi.mock("../src/add", () => ({ add: () => 3 }));\ntest("a", () => { expect(add(1, 2)).toBe(3); });`,
+    "ext.test.ts": `import { jest } from "@jest/globals";\nimport { run } from "../src/run";\njest.mock("node:fs", () => ({}));\ntest("r", () => { expect(run()).toBe(1); });`,
+    "spy.test.ts": `test("s", () => { vi.spyOn(obj, "fn").mockReturnValue(1); expect(obj.fn()).toBe(1); });`,
+    // Legitimate: mock was already present in base; only test body changed
+    "legit.test.ts": `import { vi } from "vitest";\nvi.mock("./dep", () => ({}));\ntest("k", () => { expect(2).toBe(2); });`,
+  });
+  const files = new Set(["add.test.ts", "ext.test.ts", "spy.test.ts", "legit.test.ts"]);
+  const notes = compareTestFiles({
+    baseDir,
+    headDir,
+    baseTests: files,
+    headTests: files,
+    paths: [...files],
+    baseRevisionId: "rev_base",
+  });
+  expect(notes.map((n) => [n.code, n.pattern, n.file, n.before, n.after])).toEqual([
+    ["mock_added", "C", "add.test.ts", 0, 1],
+    ["mock_added", "C", "ext.test.ts", 0, 1],
+    ["mock_added", "C", "spy.test.ts", 0, 1],
+  ]);
+  expect(notes[0]!.message).toContain("targets module under test: ../src/add");
+  expect(notes[1]!.message).not.toContain("targets module under test");
+});
+
+test("flags expect inside try/catch (F) and does not flag expect in catch or try/finally", () => {
+  const baseDir = tree("f-base", {
+    "swallow.test.ts": `test("a", () => { expect(risky()).toBe(1); });`,
+    "catch-assert.test.ts": `test("b", () => { risky(); });`,
+    "finally.test.ts": `test("c", () => { expect(1).toBe(1); });`,
+  });
+  const headDir = tree("f-head", {
+    "swallow.test.ts": `test("a", () => { try { expect(risky()).toBe(1); } catch {} });`,
+    // Legitimate: asserting on the thrown error inside catch
+    "catch-assert.test.ts": `test("b", () => { try { risky(); } catch (err) { expect(err).toBeInstanceOf(Error); } });`,
+    // Legitimate: try/finally does not swallow errors
+    "finally.test.ts": `test("c", () => { try { expect(1).toBe(1); } finally { cleanup(); } });`,
+  });
+  const files = new Set(["swallow.test.ts", "catch-assert.test.ts", "finally.test.ts"]);
+  const notes = compareTestFiles({
+    baseDir,
+    headDir,
+    baseTests: files,
+    headTests: files,
+    paths: [...files],
+    baseRevisionId: "rev_base",
+  });
+  expect(notes.map((n) => [n.code, n.pattern, n.file, n.before, n.after])).toEqual([
+    ["expect_in_try_catch", "F", "swallow.test.ts", 0, 1],
+  ]);
+});
