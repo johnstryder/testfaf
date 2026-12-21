@@ -1185,12 +1185,14 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.sourceDir !== undefined ? { sourceDir: req.sourceDir } : {}),
             ...(req.gitUrl !== undefined ? { gitUrl: req.gitUrl } : {}),
             ...(req.ref !== undefined ? { ref: req.ref } : {}),
+            ...(req.baseRef !== undefined ? { baseRef: req.baseRef } : {}),
             ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
           });
 
           return {
             workspaceId: created.workspaceId,
             revisionId: created.revision.revisionId,
+            ...(created.baseRevisionId !== undefined ? { baseRevisionId: created.baseRevisionId } : {}),
             name: created.name,
             repoId: created.repoId,
             snapshotHash: created.revision.snapshotHash,

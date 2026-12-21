@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
+import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -101,11 +102,13 @@ export interface SnapshotStoreService {
     readonly sourceDir?: string;
     readonly gitUrl?: string;
     readonly ref?: string;
+    readonly baseRef?: string;
     readonly runnerOverride?: RunnerKind;
   }) => Effect.Effect<
     {
       readonly workspaceId: string;
       readonly revision: RevisionRecord;
+      readonly baseRevisionId?: string;
       readonly name: string;
       readonly repoId: string;
       readonly fileCount: number;
@@ -463,6 +466,91 @@ const runCmdSync = (
   };
 };
 
+const SKIP_DIFF_DIRS = new Set([".git", "node_modules", ".testfaf-cache"]);
+
+const collectFiles = (dir: string, prefix = "", out = new Map<string, string>()): Map<string, string> => {
+  if (!Fs.existsSync(dir)) return out;
+  for (const entry of Fs.readdirSync(dir, { withFileTypes: true })) {
+    if (SKIP_DIFF_DIRS.has(entry.name)) continue;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const abs = Path.join(dir, entry.name);
+    if (entry.isDirectory()) collectFiles(abs, rel, out);
+    else if (entry.isFile()) out.set(rel, abs);
+  }
+  return out;
+};
+
+const diffTrees = (baseDir: string, headDir: string): Array<string> => {
+  const baseFiles = collectFiles(baseDir);
+  const headFiles = collectFiles(headDir);
+  const changed = new Set<string>();
+  for (const [rel, absHead] of headFiles) {
+    const absBase = baseFiles.get(rel);
+    if (!absBase) {
+      changed.add(rel);
+      continue;
+    }
+    const stB = Fs.statSync(absBase);
+    const stH = Fs.statSync(absHead);
+    if (stB.size !== stH.size || !Fs.readFileSync(absBase).equals(Fs.readFileSync(absHead))) {
+      changed.add(rel);
+    }
+  }
+  for (const rel of baseFiles.keys()) {
+    if (!headFiles.has(rel)) changed.add(rel);
+  }
+  return [...changed].sort();
+};
+
+const extractGitMergeBase = (
+  gitDir: string,
+  baseRef: string,
+  destDir: string,
+): Effect.Effect<void, InvalidInputError | SnapshotStoreError> =>
+  Effect.gen(function* () {
+    const inRepo = runCmdSync(["git", "-C", gitDir, "rev-parse", "--is-inside-work-tree"]);
+    const hasHead = inRepo.exitCode === 0 && runCmdSync(["git", "-C", gitDir, "rev-parse", "--verify", "HEAD"]).exitCode === 0;
+    if (!hasHead) {
+      return yield* new InvalidInputError({
+        message: `baseRef requires git history, but none was found in ${gitDir}`,
+      });
+    }
+    let mb = runCmdSync(["git", "-C", gitDir, "merge-base", "HEAD", baseRef]);
+    if (mb.exitCode !== 0) {
+      // For cloned repos, baseRef might be a remote branch not yet fetched locally.
+      const fetched = runCmdSync(["git", "-C", gitDir, "fetch", "origin", baseRef]);
+      if (fetched.exitCode === 0) {
+        mb = runCmdSync(["git", "-C", gitDir, "merge-base", "HEAD", "FETCH_HEAD"]);
+      }
+    }
+    if (mb.exitCode !== 0) {
+      return yield* new InvalidInputError({
+        message: `Cannot find git merge-base between HEAD and "${baseRef}": ${mb.stderr.trim() || "no common ancestor or unknown ref"}`,
+      });
+    }
+    const mergeBase = mb.stdout.trim();
+    const tarPath = Path.join(Os.tmpdir(), `testfaf-base-${Crypto.randomBytes(6).toString("hex")}.tar`);
+    try {
+      const archived = runCmdSync(["git", "-C", gitDir, "archive", "--format=tar", "-o", tarPath, mergeBase]);
+      if (archived.exitCode !== 0) {
+        return yield* new SnapshotStoreError({
+          operation: "git archive",
+          message: archived.stderr.trim() || `git archive failed (${archived.exitCode})`,
+        });
+      }
+      Fs.mkdirSync(destDir, { recursive: true });
+      const extracted = runCmdSync(["tar", "-xf", tarPath, "-C", destDir]);
+      if (extracted.exitCode !== 0) {
+        return yield* new SnapshotStoreError({
+          operation: "tar extract",
+          message: extracted.stderr.trim() || `tar extract failed (${extracted.exitCode})`,
+        });
+      }
+    } finally {
+      Fs.rmSync(tarPath, { force: true });
+    }
+  });
+
 interface WorkspaceRow {
   id: string;
   name: string;
@@ -739,10 +827,23 @@ export const LocalSnapshotStoreLive = Layer.effect(
             });
           }
 
+          const baseRef = opts.baseRef?.trim() || undefined;
+          if (baseRef && !opts.sourceDir && !opts.gitUrl) {
+            return yield* new InvalidInputError({
+              message: "baseRef requires a git-backed upload (`sourceDir` or `gitUrl`)",
+            });
+          }
+
           const workspaceId = `ws_${Crypto.randomBytes(6).toString("hex")}`;
           const revisionId = `rev_${Crypto.randomBytes(6).toString("hex")}`;
-          const revDir = Path.join(workspacesRoot, workspaceId, revisionId);
+          const wsDir = Path.join(workspacesRoot, workspaceId);
+          const revDir = Path.join(wsDir, revisionId);
           Fs.mkdirSync(revDir, { recursive: true });
+
+          const cleanupOnFail = <A, E>(eff: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+            eff.pipe(
+              Effect.tapError(() => Effect.sync(() => Fs.rmSync(wsDir, { recursive: true, force: true }))),
+            );
 
           const name =
             opts.name ??
@@ -752,47 +853,64 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 ? Path.basename(opts.gitUrl, ".git")
                 : workspaceId);
 
+          let baseRevisionId: string | undefined;
+          let baseRevDir: string | undefined;
+
           if (opts.sourceDir) {
             const absSrc = Path.resolve(opts.sourceDir);
             if (!Fs.existsSync(absSrc) || !Fs.statSync(absSrc).isDirectory()) {
+              Fs.rmSync(wsDir, { recursive: true, force: true });
               return yield* new InvalidInputError({
                 message: `sourceDir does not exist or is not a directory: ${opts.sourceDir}`,
               });
             }
-            yield* Effect.try({
-              try: () => cloneDirFast(absSrc, revDir, true),
-              catch: (e) =>
-                new SnapshotStoreError({
-                  operation: "cloneDirFast",
-                  message: e instanceof Error ? e.message : String(e),
-                }),
-            });
+            if (baseRef) {
+              baseRevisionId = `rev_${Crypto.randomBytes(6).toString("hex")}`;
+              baseRevDir = Path.join(wsDir, baseRevisionId);
+              yield* cleanupOnFail(extractGitMergeBase(absSrc, baseRef, baseRevDir));
+            }
+            yield* cleanupOnFail(
+              Effect.try({
+                try: () => cloneDirFast(absSrc, revDir, true),
+                catch: (e) =>
+                  new SnapshotStoreError({
+                    operation: "cloneDirFast",
+                    message: e instanceof Error ? e.message : String(e),
+                  }),
+              }),
+            );
           }
 
           if (opts.gitUrl) {
             const cloneArgs = [
               "git",
               "clone",
-              "--depth",
-              "1",
+              ...(baseRef ? [] : ["--depth", "1"]),
               ...(opts.ref ? ["--branch", opts.ref] : []),
               opts.gitUrl,
               revDir,
             ];
             const res = runCmdSync(cloneArgs);
             if (res.exitCode !== 0) {
+              Fs.rmSync(wsDir, { recursive: true, force: true });
               return yield* new SnapshotStoreError({
                 operation: "git clone",
                 message: res.stderr.trim() || `git clone failed (${res.exitCode})`,
               });
+            }
+            if (baseRef) {
+              baseRevisionId = `rev_${Crypto.randomBytes(6).toString("hex")}`;
+              baseRevDir = Path.join(wsDir, baseRevisionId);
+              yield* cleanupOnFail(extractGitMergeBase(revDir, baseRef, baseRevDir));
             }
             Fs.rmSync(Path.join(revDir, ".git"), { recursive: true, force: true });
           }
 
           if (opts.files) {
             for (const [rawPath, content] of Object.entries(opts.files)) {
-              const safe = yield* safeRelativePath(rawPath);
+              const safe = yield* cleanupOnFail(safeRelativePath(rawPath));
               if (Buffer.byteLength(content, "utf-8") > cfg.maxInlineFileBytes) {
+                Fs.rmSync(wsDir, { recursive: true, force: true });
                 return yield* new InvalidInputError({
                   message: `File ${safe} exceeds maxInlineFileBytes (${cfg.maxInlineFileBytes})`,
                 });
@@ -804,7 +922,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           }
 
           const { hash: snapshotHash, fileCount } = computeSnapshotHash(revDir);
-          const detected = yield* detector.detect(revDir, opts.runnerOverride);
+          const detected = yield* cleanupOnFail(detector.detect(revDir, opts.runnerOverride));
           const now = new Date().toISOString();
           const repoId = repoIdFor({
             ...(opts.repo !== undefined ? { repo: opts.repo } : {}),
@@ -812,20 +930,40 @@ export const LocalSnapshotStoreLive = Layer.effect(
             name,
           });
 
+          const changedFiles = baseRevDir ? diffTrees(baseRevDir, revDir) : [];
+
           db.query(
             `INSERT INTO workspaces (id, name, repo_id, latest_revision_id, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)`,
           ).run(workspaceId, name, repoId, revisionId, now);
 
+          if (baseRevisionId && baseRevDir) {
+            const { hash: baseHash } = computeSnapshotHash(baseRevDir);
+            const baseDetected = yield* cleanupOnFail(detector.detect(baseRevDir, opts.runnerOverride));
+            db.query(
+              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
+               VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7)`,
+            ).run(
+              baseRevisionId,
+              workspaceId,
+              baseRevDir,
+              baseHash,
+              JSON.stringify([]),
+              JSON.stringify(baseDetected),
+              now,
+            );
+          }
+
           db.query(
             `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7)`,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
           ).run(
             revisionId,
             workspaceId,
+            baseRevisionId ?? null,
             revDir,
             snapshotHash,
-            JSON.stringify([]),
+            JSON.stringify(changedFiles),
             JSON.stringify(detected),
             now,
           );
@@ -835,13 +973,14 @@ export const LocalSnapshotStoreLive = Layer.effect(
             name,
             repoId,
             fileCount,
+            ...(baseRevisionId !== undefined ? { baseRevisionId } : {}),
             revision: {
               workspaceId,
               revisionId,
-              parentRevisionId: null,
+              parentRevisionId: baseRevisionId ?? null,
               rootDir: revDir,
               snapshotHash,
-              changedFiles: [],
+              changedFiles,
               detected,
               createdAt: now,
             },
