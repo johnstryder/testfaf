@@ -7,6 +7,7 @@ import { cppCommand } from "./cpp.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
+import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
 export interface ShardCommand {
   readonly cmd: ReadonlyArray<string>;
@@ -835,9 +836,6 @@ const detectRunnerSync = (
   };
 };
 
-const jvmClassName = (rel: string): string =>
-  Path.posix.basename(rel).replace(/\.(?:java|kt|scala|groovy)$/, "");
-
 const cppStemName = (rel: string): string =>
   Path.posix.basename(rel).replace(/\.(?:c|cc|cpp|cxx)$/, "");
 
@@ -953,21 +951,20 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) {
         cmd.push("--tests", filter);
       } else {
-        for (const f of files) {
-          cmd.push("--tests", `*${jvmClassName(f)}`);
-        }
+        for (const pattern of gradleTestPatterns(rootDir, files)) cmd.push("--tests", pattern);
       }
-      return { cmd, env };
+      return { cmd: jvmCommand("gradle", cmd, shardCount), env };
     }
     case "maven": {
       const bin = Fs.existsSync(Path.join(rootDir, "mvnw")) ? "./mvnw" : "mvn";
-      const cmd = [bin, "test", "-B"];
+      // A module with none of these classes passes: the second name is for Surefire before 3.0.
+      const cmd = [bin, "test", "-B", "-Dsurefire.failIfNoSpecifiedTests=false", "-DfailIfNoTests=false"];
       if (filter) {
         cmd.push(`-Dtest=${filter}`);
       } else if (files.length > 0) {
-        cmd.push(`-Dtest=${files.map(jvmClassName).join(",")}`);
+        cmd.push(`-Dtest=${mavenTestPatterns(rootDir, files).join(",")}`);
       }
-      return { cmd, env };
+      return { cmd: jvmCommand("maven", cmd, shardCount), env };
     }
     case "ctest":
     case "gtest": {
@@ -1082,26 +1079,9 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
 
-  if (runner === "maven") {
-    // e.g. "Tests run: 12, Failures: 1, Errors: 0, Skipped: 2"
-    const m = combined.match(
-      /Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)/,
-    );
-    if (m) {
-      const total = Number(m[1]);
-      const failed = Number(m[2]) + Number(m[3]);
-      const skipped = Number(m[4]);
-      return { passed: Math.max(0, total - failed - skipped), failed, skipped };
-    }
-  }
-
-  if (runner === "gradle") {
-    const passed = (combined.match(/\bPASSED\b/g) ?? []).length;
-    const failed = (combined.match(/\bFAILED\b/g) ?? []).length;
-    const skipped = (combined.match(/\bSKIPPED\b/g) ?? []).length;
-    if (passed || failed || skipped) {
-      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
-    }
+  if (runner === "gradle" || runner === "maven") {
+    const counts = parseJvmCounts(runner, combined, exitCode);
+    if (counts) return counts;
   }
 
   if (runner === "ctest") {
