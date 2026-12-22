@@ -60,12 +60,12 @@ export const pestTestFiles = (rootDir: string, allFiles: ReadonlyArray<string>):
   return found.size > 0 ? allFiles.filter((f) => found.has(f)) : byName;
 };
 
-/** Pest 1 (on PHPUnit 9) runs only the first file it is given, and still succeeds. */
+/** Pest up to 2.20 (on a PHPUnit before 10.4) runs only the first file it is given, and still succeeds. */
 const takesOneFile = (rootDir: string): boolean => {
   try {
     const installed = JSON.parse(read(rootDir, "vendor/composer/installed.json") ?? "{}");
     const pest = installed.packages?.find((p: { name?: string }) => p.name === "pestphp/pest");
-    return /^v?1\./.test(pest?.version ?? "");
+    return /^v?(1|2\.(1?\d|20))\./.test(pest?.version ?? "");
   } catch {
     return false;
   }

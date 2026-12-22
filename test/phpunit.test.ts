@@ -138,7 +138,7 @@ describe("passes from before every file ran", () => {
       Crypto.createHash("sha256")
         .update(JSON.stringify({ v: 4, snapshotHash: "s", linked: "", runner, files: ["a", "b"], filter: "", isolation: "process", allFiles: true, partition: "" }))
         .digest("hex");
-    expect(await of("phpunit")).not.toBe(before("phpunit"));
+    for (const runner of ["phpunit", "pest"] as const) expect(await of(runner)).not.toBe(before(runner));
     expect(await of("bun")).toBe(before("bun"));
   });
 
@@ -166,7 +166,7 @@ describe("passes from before every file ran", () => {
     // The data as the old version left it: green, though BTest fails.
     const db = new Database(Path.join(dataDir, "testfaf.db"));
     const green = db.query("INSERT INTO green_runs (revision_id, workspace_id, runner) VALUES (?1, ?2, ?3)");
-    for (const runner of ["phpunit", "bun"]) green.run(revisionId, workspaceId, runner);
+    for (const runner of ["phpunit", "pest", "bun"]) green.run(revisionId, workspaceId, runner);
     db.exec("PRAGMA user_version = 0");
     db.close();
 

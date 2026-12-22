@@ -59,7 +59,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 
 ### Fixed
 
-- **PHPUnit before 10.4** ran only the first file of each shard and still passed, so failures in the other files went unseen. Every file now runs once. `phpunit` passes cached before this fix, and revisions they marked green, are not reused. `phpunit` counts now include errors, skipped and incomplete tests.
+- **PHPUnit before 10.4, and Pest 2 before 2.21,** ran only the first file of each shard and still passed, so failures in the other files went unseen. Every file now runs once. `phpunit` and `pest` passes cached before this fix, and revisions they marked green, are not reused. `phpunit` counts now include errors, skipped and incomplete tests.
 - Kotest projects run under `gradle` and `maven`: every spec class in a file is run once, and no shard fails because its files hold only helpers. For every Gradle and Maven project, shards now build in separate copies instead of one shared folder, counts are exact without any test logging set up, and a run with a name filter uses one shard, so no test runs twice. Kotlin Multiplatform projects (`jvmTest`, `commonTest`) are not supported yet.
 - A filtered `bun` run is no longer red when `FORCE_COLOR` makes bun color its output.
 - Fail-before says why a test file did not load when the error is not a plain `error:` line (such as the `SyntaxError` for a missing export), when bun colors its output, and on bun 1.5.
