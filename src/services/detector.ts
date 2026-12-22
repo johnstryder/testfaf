@@ -1,10 +1,10 @@
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { parseSwiftOutput, swiftCommand, swiftSelection, swiftTestFiles } from "./swift.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { cppCommand } from "./cpp.ts";
-import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutput } from "./mojo.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
 import { odinCommand, odinCounts, odinTestPackages } from "./odin.ts";
@@ -18,6 +18,10 @@ import {
 } from "./minitest.ts";
 import { gleamCommand, gleamCounts, gleamFoundNoTests } from "./gleam.ts";
 import { parseRocOutput, rocCommand, rocTestFiles } from "./roc.ts";
+import { DART_NO_TESTS, dartCommand, dartRunnerFor, dartTestFiles, parseDartCounts } from "./dart.ts";
+import { moonbitCommand, moonbitManifest, moonbitNoneSupported, moonbitPackages, parseMoonbit } from "./moonbit.ts";
+import { elixirCommand, elixirSuite, isElixirTestFile, isMixOutput, mixMatchedNoTests, parseExUnit } from "./elixir.ts";
+import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutput } from "./mojo.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
@@ -32,12 +36,15 @@ export interface ParsedTestCounts {
   readonly skipped: number;
 }
 
-/** The tool stopped because the name filter matched nothing in these files. Not a failing test. */
+/** The tool stopped because the name filter, or the backend in use, left nothing to run in these files. Not a failing test. */
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
   (runner === "pytest" && exitCode === 5) ||
   (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
-  (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output)));
+  (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output))) ||
+  ((runner === "dart-test" || runner === "flutter-test") && exitCode === DART_NO_TESTS) ||
+  (runner === "moonbit" && exitCode !== 0 && moonbitNoneSupported(Bun.stripANSI(output))) ||
+  (runner === "exunit" && mixMatchedNoTests(output, exitCode));
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -147,6 +154,7 @@ const IGNORED_DIRS = new Set([
   "__pycache__",
   "target",
   ".gradle",
+  ".build",
   "bin",
   "obj",
   "vendor",
@@ -397,6 +405,8 @@ const discoverTestsForRunner = (
     case "ctest":
     case "gtest":
       return allFiles.filter(isCppTestFile);
+    case "swift-test":
+      return allFiles.filter((f) => /(?:^|\/)Tests\/.*\.swift$/.test(f));
     case "zig-test":
       return allFiles.filter(isZigTestFile);
     case "dotnet-test":
@@ -405,20 +415,27 @@ const discoverTestsForRunner = (
       return allFiles.filter(isRspecTestFile);
     case "minitest":
       return minitestFiles(allFiles);
+    case "mojo":
+      return allFiles.filter(isMojoTestFile);
     case "phpunit":
       return allFiles.filter(isPhpUnitTestFile);
     case "deno":
       return allFiles.filter(isDenoTestFile);
     case "odin-test":
       // Only the sources tell: the detector reads them (`odinTestPackages`), and found none.
+    case "moonbit":
+      // Packages, found by `moonbitPackages`: `allFiles` leaves out folders that moon does test.
       return [];
     case "gleam":
       return allFiles.filter(isGleamTestFile);
     case "roc-test":
       // Only a file's text shows whether it has tests: see rocTestFiles.
       return [];
-    case "mojo":
-      return allFiles.filter(isMojoTestFile);
+    case "dart-test":
+    case "flutter-test":
+      return allFiles.filter((f) => /^test\/.*_test\.dart$/.test(f));
+    case "exunit":
+      return allFiles.filter((f) => isElixirTestFile(f) && !isMixOutput(f));
   }
 };
 
@@ -437,7 +454,9 @@ const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>):
   kind !== "gtest" &&
   (kind !== "minitest" || minitestSupportsSharding(allFiles)) &&
   // The project's own test program runs everything.
-  kind !== "gleam";
+  kind !== "gleam" &&
+  // Parallel `flutter test` processes overwrite each other's `build/unit_test_assets`.
+  kind !== "flutter-test";
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -469,6 +488,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "cmake --build && ctest --output-on-failure";
     case "gtest":
       return "cmake --build && <gtest-bin>";
+    case "swift-test":
+      return "swift test --filter <shard-tests>";
     case "zig-test":
       return "zig build test";
     case "dotnet-test":
@@ -477,6 +498,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "bundle exec rspec <shard-files>";
     case "minitest":
       return "bin/rails test <files> | ruby -Ilib -Itest <shard-files>";
+    case "mojo":
+      return "mojo run <each-shard-file>";
     case "phpunit":
       return "phpunit <shard-files>";
     case "deno":
@@ -487,8 +510,14 @@ const previewCommand = (kind: RunnerKind): string => {
       return "gleam test";
     case "roc-test":
       return "roc test --verbose <each-file>";
-    case "mojo":
-      return "mojo run <each-shard-file>";
+    case "dart-test":
+      return "dart test <shard-files>";
+    case "flutter-test":
+      return "flutter test <files>";
+    case "moonbit":
+      return "moon test <shard-pkgs>";
+    case "exunit":
+      return "mix test <shard-files>";
   }
 };
 
@@ -512,7 +541,10 @@ const makeSuite = (
  * test suites ordered from highest confidence / primary suite to secondary suites.
  */
 const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
-  const everyFile = walkFiles(rootDir);
+  const found = walkFiles(rootDir);
+  // Hex packages bring their own C, Rust or Erlang sources, which are not suites of this project.
+  const isMixProject = found.includes("mix.exs");
+  const everyFile = isMixProject ? found.filter((f) => !isMixOutput(f)) : found;
   const cypress = cypressSpecs(rootDir, everyFile);
   // Cypress specs can be named like another runner's tests (`cypress/e2e/a.spec.ts`).
   const cypressFiles = new Set(cypress?.files);
@@ -781,6 +813,11 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     );
   }
 
+  // Swift packages (SwiftPM)
+  if (fileSet.has("Package.swift")) {
+    push(makeSuite("swift-test", 0.95, "Found Package.swift", allFiles, swiftTestFiles(rootDir, allFiles)));
+  }
+
   // 12. Zig
   if (fileSet.has("build.zig") || fileSet.has("build.zig.zon")) {
     push(makeSuite("zig-test", 0.95, "Found build.zig", allFiles));
@@ -845,6 +882,34 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
   const rocTests = rocTestFiles(rootDir, allFiles);
   if (rocTests.length > 0) {
     push(makeSuite("roc-test", 0.93, "Found expects in .roc files", allFiles, rocTests));
+  }
+
+  // 18. Dart / Flutter
+  if (fileSet.has("pubspec.yaml")) {
+    const kind = dartRunnerFor(rootDir);
+    push(
+      makeSuite(
+        kind,
+        0.95,
+        kind === "flutter-test" ? "Found pubspec.yaml that uses the Flutter SDK" : "Found pubspec.yaml",
+        allFiles,
+        dartTestFiles(rootDir, kind),
+      ),
+    );
+  }
+
+  // MoonBit
+  const moonManifest = moonbitManifest(rootDir);
+  if (moonManifest) {
+    push(makeSuite("moonbit", 0.95, `Found ${moonManifest}`, allFiles, moonbitPackages(rootDir)));
+  }
+
+  // Elixir / ExUnit
+  if (isMixProject) {
+    push({
+      ...makeSuite("exunit", 0.95, "Found mix.exs", allFiles),
+      ...elixirSuite(allFiles, (f) => readText(Path.join(rootDir, f))),
+    });
   }
 
   // Mojo. Below pytest (0.9 or more) in a repo that also has Python tests.
@@ -1058,6 +1123,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
         env,
       };
     }
+    case "swift-test": {
+      const suite = allFiles ? swiftTestFiles(rootDir, walkFiles(rootDir)) : null;
+      return { cmd: swiftCommand(swiftSelection({ rootDir, files, suite, filter })), env };
+    }
     case "zig-test": {
       const cmd = Fs.existsSync(Path.join(rootDir, "build.zig"))
         ? ["zig", "build", "test"]
@@ -1085,6 +1154,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       const mt = minitestCommand({ rootDir, files, ...(filter !== undefined ? { filter } : {}) });
       return { cmd: mt.cmd, env: { ...env, ...mt.env } };
     }
+    case "mojo":
+      return { cmd: mojoCommand({ rootDir, files, filter }), env };
     case "phpunit": {
       const vendorBin = Path.join(rootDir, "vendor", "bin", "phpunit");
       const bin = Fs.existsSync(vendorBin) ? vendorBin : "phpunit";
@@ -1100,8 +1171,17 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd: gleamCommand(filter !== undefined || !allFiles), env };
     case "roc-test":
       return { cmd: rocCommand(files, filter), env };
-    case "mojo":
-      return { cmd: mojoCommand({ rootDir, files, filter }), env };
+    case "dart-test":
+    case "flutter-test":
+      return { cmd: dartCommand({ runner, files, filter, jobs }), env };
+    case "moonbit":
+      return { cmd: moonbitCommand(files, filter), env };
+    case "exunit": {
+      // Phoenix projects name the test database after this, so shards do not share one.
+      if (shardCount > 1) env.MIX_TEST_PARTITION = String(shardIndex + 1);
+      const { supportsSharding } = elixirSuite([], (f) => readText(Path.join(rootDir, f)));
+      return { cmd: elixirCommand(supportsSharding ? files : [], filter), env };
+    }
   }
 };
 
@@ -1267,8 +1347,15 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     if (!counts) return { passed: exitCode === 0 ? 1 : 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
     return { ...counts, failed: counts.failed || (exitCode === 0 ? 0 : 1) };
   }
+  if (runner === "moonbit") return parseMoonbit(Bun.stripANSI(stdout), exitCode);
+  if (runner === "swift-test") return parseSwiftOutput(combined, exitCode);
+  if (runner === "exunit") return parseExUnit(combined, exitCode);
 
   if (runner === "roc-test") return parseRocOutput(combined, exitCode);
+  if (runner === "dart-test" || runner === "flutter-test") {
+    const counts = exitCode === DART_NO_TESTS ? { passed: 0, failed: 0, skipped: 0 } : parseDartCounts(combined);
+    if (counts) return { ...counts, failed: counts.failed || (exitCode === 0 || exitCode === DART_NO_TESTS ? 0 : 1) };
+  }
 
   const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
   const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];

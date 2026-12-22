@@ -48,6 +48,7 @@ body:
         - maven
         - ctest
         - gtest
+        - swift-test
         - zig-test
         - dotnet-test
         - rspec
@@ -57,6 +58,10 @@ body:
         - odin-test
         - gleam
         - roc-test
+        - dart-test
+        - flutter-test
+        - moonbit
+        - exunit
         - mojo
         - other / not runner-specific
     validations:
