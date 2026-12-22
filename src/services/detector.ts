@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { cppCommand } from "./cpp.ts";
+import { besideTUnit, findTUnit, hasOtherDotnetTests, parseTUnit, tunitCommand } from "./tunit.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
 export interface ShardCommand {
@@ -20,7 +21,8 @@ export interface ParsedTestCounts {
 /** The tool stopped because the name filter matched nothing in these files. Not a failing test. */
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
-  (runner === "pytest" && exitCode === 5);
+  (runner === "pytest" && exitCode === 5) ||
+  (runner === "tunit" && exitCode === 8);
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -376,6 +378,7 @@ const discoverTestsForRunner = (
     case "zig-test":
       return allFiles.filter(isZigTestFile);
     case "dotnet-test":
+    case "tunit": // Only when chosen by hand: `findTUnit` reads the files instead.
       return allFiles.filter(isDotnetTestFile);
     case "rspec":
       return allFiles.filter(isRspecTestFile);
@@ -394,7 +397,9 @@ const supportsShardingFor = (kind: RunnerKind): boolean =>
   kind !== "zig-test" &&
   // One build, and ctest runs the tests side by side itself.
   kind !== "ctest" &&
-  kind !== "gtest";
+  kind !== "gtest" &&
+  // The same: one build, and TUnit runs its tests side by side.
+  kind !== "tunit";
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -428,6 +433,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "zig build test";
     case "dotnet-test":
       return "dotnet test --filter <shard-classes>";
+    case "tunit":
+      return "dotnet build && dotnet exec <test-dll>";
     case "rspec":
       return "bundle exec rspec <shard-files>";
     case "phpunit":
@@ -696,8 +703,16 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
 
   // 13. C# / .NET
   const hasDotnet = allFiles.some((f) => /\.(?:csproj|sln)$/.test(f));
+  const tunit = hasDotnet ? findTUnit(rootDir, allFiles) : null;
+  if (tunit) {
+    push(makeSuite("tunit", 0.95, "Found a .csproj that references TUnit", allFiles, [...tunit.testFiles]));
+  }
   if (hasDotnet) {
-    push(makeSuite("dotnet-test", 0.94, "Found .csproj / .sln", allFiles));
+    // `dotnet test` can't run TUnit projects, so it only gets the tests of the others.
+    const others = tunit ? allFiles.filter((f) => isDotnetTestFile(f) && !tunit.owns(f)) : undefined;
+    if (others === undefined || hasOtherDotnetTests(rootDir, others)) {
+      push(makeSuite("dotnet-test", 0.94, "Found .csproj / .sln", allFiles, others));
+    }
   }
 
   // 14. Ruby / RSpec
@@ -938,8 +953,21 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
           .join("|");
         cmd.push("--filter", expr);
       }
-      return { cmd, env };
+      const tunit = findTUnit(rootDir, walkFiles(rootDir));
+      return { cmd: tunit ? besideTUnit(tunit, files, cmd) : cmd, env };
     }
+    case "tunit":
+      return {
+        cmd: tunitCommand({
+          rootDir,
+          projects: findTUnit(rootDir, walkFiles(rootDir))?.projects ?? [],
+          files: allFiles ? undefined : files,
+          filter,
+          jobs,
+        }),
+        // The summary is read, so it has to be in English.
+        env: { ...env, DOTNET_CLI_UI_LANGUAGE: "en", DOTNET_NOLOGO: "1", MSBUILDDISABLENODEREUSE: "1" },
+      };
     case "rspec": {
       const cmd = ["bundle", "exec", "rspec", ...files];
       if (filter) cmd.push("-e", filter);
@@ -1084,6 +1112,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
       return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
     }
   }
+
+  if (runner === "tunit") return parseTUnit(combined, exitCode);
 
   if (runner === "dotnet-test") {
     // A filter that matches nothing, or an assembly without tests, ends with exit code 0.

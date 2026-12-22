@@ -49,6 +49,7 @@ body:
         - gtest
         - zig-test
         - dotnet-test
+        - tunit
         - rspec
         - phpunit
         - other / not runner-specific
