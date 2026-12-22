@@ -7,6 +7,14 @@ import { cppCommand } from "./cpp.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
 import { odinCommand, odinCounts, odinTestPackages } from "./odin.ts";
+import {
+  isMinitestFile,
+  minitestCommand,
+  minitestFiles,
+  minitestMatchedNothing,
+  minitestSupportsSharding,
+  parseMinitest,
+} from "./minitest.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
 export interface ShardCommand {
@@ -23,7 +31,8 @@ export interface ParsedTestCounts {
 /** The tool stopped because the name filter matched nothing in these files. Not a failing test. */
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
-  (runner === "pytest" && exitCode === 5);
+  (runner === "pytest" && exitCode === 5) ||
+  (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output)));
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -385,6 +394,8 @@ const discoverTestsForRunner = (
       return allFiles.filter(isDotnetTestFile);
     case "rspec":
       return allFiles.filter(isRspecTestFile);
+    case "minitest":
+      return minitestFiles(allFiles);
     case "phpunit":
       return allFiles.filter(isPhpUnitTestFile);
     case "deno":
@@ -400,12 +411,13 @@ const localBin = (rootDir: string, bin: string): string => {
   return Fs.existsSync(candidate) ? candidate : bin;
 };
 
-const supportsShardingFor = (kind: RunnerKind): boolean =>
+const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>): boolean =>
   kind !== "cargo-test" &&
   kind !== "zig-test" &&
   // One build, and ctest runs the tests side by side itself.
   kind !== "ctest" &&
-  kind !== "gtest";
+  kind !== "gtest" &&
+  (kind !== "minitest" || minitestSupportsSharding(allFiles));
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -443,6 +455,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "dotnet test --filter <shard-classes>";
     case "rspec":
       return "bundle exec rspec <shard-files>";
+    case "minitest":
+      return "bin/rails test <files> | ruby -Ilib -Itest <shard-files>";
     case "phpunit":
       return "phpunit <shard-files>";
     case "deno":
@@ -463,7 +477,7 @@ const makeSuite = (
   confidence,
   reason,
   commandPreview: previewCommand(kind),
-  supportsSharding: supportsShardingFor(kind),
+  supportsSharding: supportsShardingFor(kind, allFiles),
   testFiles: explicitTests ?? discoverTestsForRunner(allFiles, kind),
 });
 
@@ -766,6 +780,11 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     );
   }
 
+  // Ruby / Minitest (beside RSpec when a repo has both: spec/ is RSpec's, test/ is Minitest's)
+  if (allFiles.some(isMinitestFile)) {
+    push(makeSuite("minitest", 0.93, "Found Ruby test files (test/**/*_test.rb / test_*.rb)", allFiles));
+  }
+
   // 15. PHP / PHPUnit
   const phpTests = allFiles.filter(isPhpUnitTestFile);
   if (
@@ -1013,6 +1032,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) cmd.push("-e", filter);
       return { cmd, env };
     }
+    case "minitest": {
+      const mt = minitestCommand({ rootDir, files, ...(filter !== undefined ? { filter } : {}) });
+      return { cmd: mt.cmd, env: { ...env, ...mt.env } };
+    }
     case "phpunit": {
       const vendorBin = Path.join(rootDir, "vendor", "bin", "phpunit");
       const bin = Fs.existsSync(vendorBin) ? vendorBin : "phpunit";
@@ -1183,6 +1206,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "deno") return parseDenoCounts(combined, exitCode);
+  if (runner === "minitest") return parseMinitest(combined, exitCode);
 
   if (runner === "phpunit") {
     if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };

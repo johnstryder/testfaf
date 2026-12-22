@@ -15,6 +15,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Sharded runs in `all`, `affected` (reverse import-graph selection) and explicit `files` modes, with a content-addressed SQLite shard cache.
 - Pluggable isolation backends: `process`, `namespace` (Linux PID/mount namespaces) and `firecracker` (KVM microVM RAM snapshots).
 - Language adapters for 17 runners: `bun`, `vitest`, `jest`, `node-test`, `playwright`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec` and `phpunit`.
+- `minitest` runner for Ruby: `bin/rails test` in Rails apps (system tests left out, one shard because the tests share a database), and file-level sharding everywhere else.
 - Polyglot monorepo detection: `upload_test` reports every suite found in `detected.suites[]`.
 - Multi-language benchmark harness (`bun run bench:langs`) and recorded results in `BENCHMARKS.md`.
 - `cloudflare` isolation backend and Worker (`deploy/cloudflare/`), for running shards in your own Cloudflare account.

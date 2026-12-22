@@ -18,6 +18,7 @@ export const RunnerKind = Schema.Literals([
   "zig-test",
   "dotnet-test",
   "rspec",
+  "minitest",
   "phpunit",
   "deno",
   "odin-test",
