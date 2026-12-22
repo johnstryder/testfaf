@@ -8,7 +8,16 @@ import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutp
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
 import { odinCommand, odinCounts, odinTestPackages } from "./odin.ts";
+import {
+  isMinitestFile,
+  minitestCommand,
+  minitestFiles,
+  minitestMatchedNothing,
+  minitestSupportsSharding,
+  parseMinitest,
+} from "./minitest.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
+import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
 export interface ShardCommand {
   readonly cmd: ReadonlyArray<string>;
@@ -24,7 +33,8 @@ export interface ParsedTestCounts {
 /** The tool stopped because the name filter matched nothing in these files. Not a failing test. */
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
-  (runner === "pytest" && exitCode === 5);
+  (runner === "pytest" && exitCode === 5) ||
+  (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output)));
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -387,6 +397,8 @@ const discoverTestsForRunner = (
       return allFiles.filter(isDotnetTestFile);
     case "rspec":
       return allFiles.filter(isRspecTestFile);
+    case "minitest":
+      return minitestFiles(allFiles);
     case "phpunit":
       return allFiles.filter(isPhpUnitTestFile);
     case "deno":
@@ -404,12 +416,13 @@ const localBin = (rootDir: string, bin: string): string => {
   return Fs.existsSync(candidate) ? candidate : bin;
 };
 
-const supportsShardingFor = (kind: RunnerKind): boolean =>
+const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>): boolean =>
   kind !== "cargo-test" &&
   kind !== "zig-test" &&
   // One build, and ctest runs the tests side by side itself.
   kind !== "ctest" &&
-  kind !== "gtest";
+  kind !== "gtest" &&
+  (kind !== "minitest" || minitestSupportsSharding(allFiles));
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -447,6 +460,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "dotnet test --filter <shard-classes>";
     case "rspec":
       return "bundle exec rspec <shard-files>";
+    case "minitest":
+      return "bin/rails test <files> | ruby -Ilib -Itest <shard-files>";
     case "phpunit":
       return "phpunit <shard-files>";
     case "deno":
@@ -469,7 +484,7 @@ const makeSuite = (
   confidence,
   reason,
   commandPreview: previewCommand(kind),
-  supportsSharding: supportsShardingFor(kind),
+  supportsSharding: supportsShardingFor(kind, allFiles),
   testFiles: explicitTests ?? discoverTestsForRunner(allFiles, kind),
 });
 
@@ -772,6 +787,11 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     );
   }
 
+  // Ruby / Minitest (beside RSpec when a repo has both: spec/ is RSpec's, test/ is Minitest's)
+  if (allFiles.some(isMinitestFile)) {
+    push(makeSuite("minitest", 0.93, "Found Ruby test files (test/**/*_test.rb / test_*.rb)", allFiles));
+  }
+
   // 15. PHP / PHPUnit
   const phpTests = allFiles.filter(isPhpUnitTestFile);
   if (
@@ -867,9 +887,6 @@ const detectRunnerSync = (
     suites,
   };
 };
-
-const jvmClassName = (rel: string): string =>
-  Path.posix.basename(rel).replace(/\.(?:java|kt|scala|groovy)$/, "");
 
 const cppStemName = (rel: string): string =>
   Path.posix.basename(rel).replace(/\.(?:c|cc|cpp|cxx)$/, "");
@@ -986,21 +1003,20 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) {
         cmd.push("--tests", filter);
       } else {
-        for (const f of files) {
-          cmd.push("--tests", `*${jvmClassName(f)}`);
-        }
+        for (const pattern of gradleTestPatterns(rootDir, files)) cmd.push("--tests", pattern);
       }
-      return { cmd, env };
+      return { cmd: jvmCommand("gradle", cmd, shardCount), env };
     }
     case "maven": {
       const bin = Fs.existsSync(Path.join(rootDir, "mvnw")) ? "./mvnw" : "mvn";
-      const cmd = [bin, "test", "-B"];
+      // A module with none of these classes passes: the second name is for Surefire before 3.0.
+      const cmd = [bin, "test", "-B", "-Dsurefire.failIfNoSpecifiedTests=false", "-DfailIfNoTests=false"];
       if (filter) {
         cmd.push(`-Dtest=${filter}`);
       } else if (files.length > 0) {
-        cmd.push(`-Dtest=${files.map(jvmClassName).join(",")}`);
+        cmd.push(`-Dtest=${mavenTestPatterns(rootDir, files).join(",")}`);
       }
-      return { cmd, env };
+      return { cmd: jvmCommand("maven", cmd, shardCount), env };
     }
     case "ctest":
     case "gtest": {
@@ -1033,6 +1049,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       const cmd = ["bundle", "exec", "rspec", ...files];
       if (filter) cmd.push("-e", filter);
       return { cmd, env };
+    }
+    case "minitest": {
+      const mt = minitestCommand({ rootDir, files, ...(filter !== undefined ? { filter } : {}) });
+      return { cmd: mt.cmd, env: { ...env, ...mt.env } };
     }
     case "phpunit": {
       const vendorBin = Path.join(rootDir, "vendor", "bin", "phpunit");
@@ -1121,26 +1141,9 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
 
-  if (runner === "maven") {
-    // e.g. "Tests run: 12, Failures: 1, Errors: 0, Skipped: 2"
-    const m = combined.match(
-      /Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)/,
-    );
-    if (m) {
-      const total = Number(m[1]);
-      const failed = Number(m[2]) + Number(m[3]);
-      const skipped = Number(m[4]);
-      return { passed: Math.max(0, total - failed - skipped), failed, skipped };
-    }
-  }
-
-  if (runner === "gradle") {
-    const passed = (combined.match(/\bPASSED\b/g) ?? []).length;
-    const failed = (combined.match(/\bFAILED\b/g) ?? []).length;
-    const skipped = (combined.match(/\bSKIPPED\b/g) ?? []).length;
-    if (passed || failed || skipped) {
-      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
-    }
+  if (runner === "gradle" || runner === "maven") {
+    const counts = parseJvmCounts(runner, combined, exitCode);
+    if (counts) return counts;
   }
 
   if (runner === "ctest") {
@@ -1208,6 +1211,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "deno") return parseDenoCounts(combined, exitCode);
+  if (runner === "minitest") return parseMinitest(combined, exitCode);
 
   if (runner === "phpunit") {
     if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };

@@ -65,6 +65,7 @@ const MCP_TOOLS = [
             "zig-test",
             "dotnet-test",
             "rspec",
+            "minitest",
             "phpunit",
             "deno",
             "odin-test",
