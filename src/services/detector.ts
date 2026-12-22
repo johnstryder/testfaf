@@ -21,6 +21,7 @@ import { gleamCommand, gleamCounts, gleamFoundNoTests } from "./gleam.ts";
 import { parseRocOutput, rocCommand, rocTestFiles } from "./roc.ts";
 import { DART_NO_TESTS, dartCommand, dartRunnerFor, dartTestFiles, parseDartCounts } from "./dart.ts";
 import { moonbitCommand, moonbitManifest, moonbitNoneSupported, moonbitPackages, parseMoonbit } from "./moonbit.ts";
+import { elixirCommand, elixirSuite, isElixirTestFile, isMixOutput, mixMatchedNoTests, parseExUnit } from "./elixir.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
@@ -43,7 +44,8 @@ export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: num
   (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
   (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output))) ||
   ((runner === "dart-test" || runner === "flutter-test") && exitCode === DART_NO_TESTS) ||
-  (runner === "moonbit" && exitCode !== 0 && moonbitNoneSupported(Bun.stripANSI(output)));
+  (runner === "moonbit" && exitCode !== 0 && moonbitNoneSupported(Bun.stripANSI(output))) ||
+  (runner === "exunit" && mixMatchedNoTests(output, exitCode));
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -431,6 +433,8 @@ const discoverTestsForRunner = (
     case "dart-test":
     case "flutter-test":
       return allFiles.filter((f) => /^test\/.*_test\.dart$/.test(f));
+    case "exunit":
+      return allFiles.filter((f) => isElixirTestFile(f) && !isMixOutput(f));
   }
 };
 
@@ -513,6 +517,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "flutter test <files>";
     case "moonbit":
       return "moon test <shard-pkgs>";
+    case "exunit":
+      return "mix test <shard-files>";
   }
 };
 
@@ -536,7 +542,10 @@ const makeSuite = (
  * test suites ordered from highest confidence / primary suite to secondary suites.
  */
 const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
-  const everyFile = walkFiles(rootDir);
+  const found = walkFiles(rootDir);
+  // Hex packages bring their own C, Rust or Erlang sources, which are not suites of this project.
+  const isMixProject = found.includes("mix.exs");
+  const everyFile = isMixProject ? found.filter((f) => !isMixOutput(f)) : found;
   const cypress = cypressSpecs(rootDir, everyFile);
   // Cypress specs can be named like another runner's tests (`cypress/e2e/a.spec.ts`).
   const cypressFiles = new Set(cypress?.files);
@@ -904,6 +913,14 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     push(makeSuite("moonbit", 0.95, `Found ${moonManifest}`, allFiles, moonbitPackages(rootDir)));
   }
 
+  // Elixir / ExUnit
+  if (isMixProject) {
+    push({
+      ...makeSuite("exunit", 0.95, "Found mix.exs", allFiles),
+      ...elixirSuite(allFiles, (f) => readText(Path.join(rootDir, f))),
+    });
+  }
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -1164,6 +1181,12 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd: dartCommand({ runner, files, filter, jobs }), env };
     case "moonbit":
       return { cmd: moonbitCommand(files, filter), env };
+    case "exunit": {
+      // Phoenix projects name the test database after this, so shards do not share one.
+      if (shardCount > 1) env.MIX_TEST_PARTITION = String(shardIndex + 1);
+      const { supportsSharding } = elixirSuite([], (f) => readText(Path.join(rootDir, f)));
+      return { cmd: elixirCommand(supportsSharding ? files : [], filter), env };
+    }
   }
 };
 
@@ -1330,6 +1353,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
   if (runner === "moonbit") return parseMoonbit(Bun.stripANSI(stdout), exitCode);
   if (runner === "swift-test") return parseSwiftOutput(combined, exitCode);
+  if (runner === "exunit") return parseExUnit(combined, exitCode);
 
   if (runner === "roc-test") return parseRocOutput(combined, exitCode);
   if (runner === "dart-test" || runner === "flutter-test") {

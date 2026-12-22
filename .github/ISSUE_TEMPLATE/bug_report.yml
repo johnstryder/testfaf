@@ -62,6 +62,7 @@ body:
         - dart-test
         - flutter-test
         - moonbit
+        - exunit
         - other / not runner-specific
     validations:
       required: true
