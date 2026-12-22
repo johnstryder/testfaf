@@ -352,7 +352,17 @@ export const cloneDirFast = (
     }
   };
 
-  const clone = (srcDir: string, dstDir: string) => {
+  /** Lake runs git in its packages, so they are linked whole, `.git` included. */
+  const linkLakePackages = (srcDir: string, dstDir: string) => {
+    Fs.mkdirSync(dstDir);
+    for (const entry of Fs.readdirSync(srcDir, { withFileTypes: true })) {
+      const src = Path.join(srcDir, entry.name);
+      if (entry.isSymbolicLink()) cloneLink(src, Path.join(dstDir, entry.name));
+      else if (entry.isDirectory()) Fs.symlinkSync(Path.resolve(src), Path.join(dstDir, entry.name));
+    }
+  };
+
+  const clone = (srcDir: string, dstDir: string, copy: boolean) => {
     Fs.mkdirSync(dstDir, { recursive: true });
     for (const entry of Fs.readdirSync(srcDir, { withFileTypes: true })) {
       if (SKIP_COPY_ENTRIES.has(entry.name)) continue;
@@ -363,8 +373,11 @@ export const cloneDirFast = (
       if (entry.isSymbolicLink()) {
         cloneLink(src, dst);
       } else if (entry.isDirectory()) {
-        if (SYMLINK_HEAVY_DIRS.has(entry.name)) linkHeavy(src, dst);
-        else clone(src, dst);
+        const inLake = Path.relative(srcRoot, srcDir).split(Path.sep).includes(".lake");
+        if (entry.name === "packages" && Path.basename(srcDir) === ".lake") linkLakePackages(src, dst);
+        else if (!inLake && SYMLINK_HEAVY_DIRS.has(entry.name)) linkHeavy(src, dst);
+        // Each revision needs Lake's build files to itself: some versions of Lake write them in place.
+        else clone(src, dst, copy || entry.name === ".lake");
       } else if (entry.isFile()) {
         if (copy) {
           Fs.copyFileSync(src, dst, Fs.constants.COPYFILE_FICLONE);
@@ -378,7 +391,7 @@ export const cloneDirFast = (
       }
     }
   };
-  clone(srcRoot, dstRoot);
+  clone(srcRoot, dstRoot, copy);
 };
 
 /**

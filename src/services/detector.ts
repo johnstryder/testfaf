@@ -28,6 +28,7 @@ import { moonbitCommand, moonbitManifest, moonbitNoneSupported, moonbitPackages,
 import { elixirCommand, elixirSuite, isElixirTestFile, isMixOutput, mixMatchedNoTests, parseExUnit } from "./elixir.ts";
 import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutput } from "./mojo.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
+import { isLeanTestFile, leanCommand, leanSuite, parseLean } from "./lean.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
 export interface ShardCommand {
@@ -163,6 +164,7 @@ const IGNORED_DIRS = new Set([
   "target",
   ".gradle",
   ".build",
+  ".lake",
   "bin",
   "obj",
   "vendor",
@@ -453,6 +455,8 @@ const discoverTestsForRunner = (
       return allFiles.filter((f) => /^test\/.*_test\.dart$/.test(f));
     case "exunit":
       return allFiles.filter((f) => isElixirTestFile(f) && !isMixOutput(f));
+    case "lean":
+      return allFiles.filter(isLeanTestFile);
   }
 };
 
@@ -545,6 +549,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "moon test <shard-pkgs>";
     case "exunit":
       return "mix test <shard-files>";
+    case "lean":
+      return "lake lean <each-shard-file>";
   }
 };
 
@@ -987,6 +993,10 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     );
   }
 
+  // Lean 4 / Lake
+  const lean = leanSuite(rootDir, allFiles);
+  if (lean) push({ ...makeSuite("lean", lean.testFiles.length > 0 ? 0.95 : 0.8, lean.reason, allFiles), ...lean });
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -1284,6 +1294,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       const { supportsSharding } = elixirSuite([], (f) => readText(Path.join(rootDir, f)));
       return { cmd: elixirCommand(supportsSharding ? files : [], filter), env };
     }
+    case "lean":
+      return { cmd: leanCommand({ rootDir, files, allFiles, filter }), env };
   }
 };
 
@@ -1294,6 +1306,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   exitCode,
 ) => {
   if (runner === "mojo") return parseMojoOutput(Bun.stripANSI(stdout), Bun.stripANSI(stderr), exitCode);
+  if (runner === "lean") return parseLean(Bun.stripANSI(stdout), Bun.stripANSI(stderr), exitCode);
 
   const combined = Bun.stripANSI(`${stdout}\n${stderr}`);
 

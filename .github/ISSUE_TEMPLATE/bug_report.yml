@@ -67,6 +67,7 @@ body:
         - moonbit
         - exunit
         - mojo
+        - lean
         - other / not runner-specific
     validations:
       required: true
