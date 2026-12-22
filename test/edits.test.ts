@@ -205,4 +205,31 @@ describe("a run tests your edit", () => {
     expect(afterRename.deletedFiles).toEqual(["old-name.ts"]);
     expect(afterRename.changedFiles).toEqual(["new-name.ts", "old-name.ts"]);
   });
+
+  test("a file deleted by the patch and written again by files is not in deletedFiles", async () => {
+    const root = tempDir();
+    write(root, {
+      "a.test.ts": `import { expect, test } from "bun:test"; test("t", () => expect(1).toBe(1));\n`,
+      "value.ts": "export const value = 1;\n",
+    });
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", { sourceDir: root });
+
+    const patch = [
+      "diff --git a/value.ts b/value.ts",
+      "deleted file mode 100644",
+      "--- a/value.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-export const value = 1;",
+      "",
+    ].join("\n");
+    const res = await post("/v0/modify_test", {
+      workspaceId,
+      patch,
+      files: { "value.ts": "export const value = 2;\n" },
+    });
+    expect(res.deletedFiles).toEqual([]);
+    expect(res.changedFiles).toEqual(["value.ts"]);
+  });
 });
