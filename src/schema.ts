@@ -24,6 +24,8 @@ export const RunnerKind = Schema.Literals([
   "odin-test",
   "gleam",
   "roc-test",
+  "dart-test",
+  "flutter-test",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
 

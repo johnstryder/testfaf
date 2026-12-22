@@ -71,6 +71,8 @@ const MCP_TOOLS = [
             "odin-test",
             "gleam",
             "roc-test",
+            "dart-test",
+            "flutter-test",
           ],
         },
       },

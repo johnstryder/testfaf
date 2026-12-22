@@ -17,6 +17,7 @@ import {
 } from "./minitest.ts";
 import { gleamCommand, gleamCounts, gleamFoundNoTests } from "./gleam.ts";
 import { parseRocOutput, rocCommand, rocTestFiles } from "./roc.ts";
+import { DART_NO_TESTS, dartCommand, dartRunnerFor, dartTestFiles, parseDartCounts } from "./dart.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
@@ -36,7 +37,8 @@ export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: num
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
   (runner === "pytest" && exitCode === 5) ||
   (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
-  (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output)));
+  (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output))) ||
+  ((runner === "dart-test" || runner === "flutter-test") && exitCode === DART_NO_TESTS);
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -415,6 +417,9 @@ const discoverTestsForRunner = (
     case "roc-test":
       // Only a file's text shows whether it has tests: see rocTestFiles.
       return [];
+    case "dart-test":
+    case "flutter-test":
+      return allFiles.filter((f) => /^test\/.*_test\.dart$/.test(f));
   }
 };
 
@@ -433,7 +438,9 @@ const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>):
   kind !== "gtest" &&
   (kind !== "minitest" || minitestSupportsSharding(allFiles)) &&
   // The project's own test program runs everything.
-  kind !== "gleam";
+  kind !== "gleam" &&
+  // Parallel `flutter test` processes overwrite each other's `build/unit_test_assets`.
+  kind !== "flutter-test";
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -483,6 +490,10 @@ const previewCommand = (kind: RunnerKind): string => {
       return "gleam test";
     case "roc-test":
       return "roc test --verbose <each-file>";
+    case "dart-test":
+      return "dart test <shard-files>";
+    case "flutter-test":
+      return "flutter test <files>";
   }
 };
 
@@ -841,6 +852,20 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     push(makeSuite("roc-test", 0.93, "Found expects in .roc files", allFiles, rocTests));
   }
 
+  // 18. Dart / Flutter
+  if (fileSet.has("pubspec.yaml")) {
+    const kind = dartRunnerFor(rootDir);
+    push(
+      makeSuite(
+        kind,
+        0.95,
+        kind === "flutter-test" ? "Found pubspec.yaml that uses the Flutter SDK" : "Found pubspec.yaml",
+        allFiles,
+        dartTestFiles(rootDir, kind),
+      ),
+    );
+  }
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -1079,6 +1104,9 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd: gleamCommand(filter !== undefined || !allFiles), env };
     case "roc-test":
       return { cmd: rocCommand(files, filter), env };
+    case "dart-test":
+    case "flutter-test":
+      return { cmd: dartCommand({ runner, files, filter, jobs }), env };
   }
 };
 
@@ -1244,6 +1272,10 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "roc-test") return parseRocOutput(combined, exitCode);
+  if (runner === "dart-test" || runner === "flutter-test") {
+    const counts = exitCode === DART_NO_TESTS ? { passed: 0, failed: 0, skipped: 0 } : parseDartCounts(combined);
+    if (counts) return { ...counts, failed: counts.failed || (exitCode === 0 || exitCode === DART_NO_TESTS ? 0 : 1) };
+  }
 
   const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
   const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];
