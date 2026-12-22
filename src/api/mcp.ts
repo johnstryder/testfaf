@@ -67,6 +67,7 @@ const MCP_TOOLS = [
             "rspec",
             "phpunit",
             "deno",
+            "odin-test",
           ],
         },
       },

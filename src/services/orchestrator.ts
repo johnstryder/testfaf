@@ -61,6 +61,7 @@ import {
   toHunks,
   vetMutants,
 } from "./mutate.ts";
+import { odinPackagesOf } from "./odin.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 import { extractJunit, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, parseJunit, REPORTS_TESTS } from "./test-report.ts";
@@ -238,7 +239,9 @@ export const TestOrchestratorLive = Layer.effect(
           /** Every test passed before, and this run covers all that could have changed since. */
           let provenBefore = false;
           if (mode === "files") {
-            selectedTests = req.files ? [...req.files] : [];
+            const named = req.files ?? [];
+            // Files of one Odin package must not land in two shards: each would run all its tests.
+            selectedTests = runner === "odin-test" ? odinPackagesOf(named) : [...named];
             selection = { coverage: "files", reason: `Running the ${selectedTests.length} file(s) named` };
           } else if (mode === "affected") {
             const changedFiles = yield* store.changesSinceGreen(rev, runner);

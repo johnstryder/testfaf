@@ -24,7 +24,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`snapshotHash`** | main / #13 | Hash of everything a test can see in a revision: every file, whether it is executable, and where in-project links point (`computeSnapshotHash`, `fingerprint.ts`). |
 | **`linkedFingerprint`** / `linked` | #13 | Hash of what a revision only *links* to, such as `node_modules`, using sizes and times, not contents. Read before every run because installed packages can change after upload. `null` means something was unreadable, and then no cached result may answer (`fingerprint.ts`). Tool caches such as `.vite`, `.pytest_cache` and `Testing` are ignored. |
 | **`detected`** | main | What the detector found on upload: the runner, the test files (`detected.testFiles`) and, in polyglot repos, `suites[]`. Since #15, `all` and `affected` run **every** detected suite, not just the primary. |
-| **runner** (`RunnerKind`) | main | `bun`, `vitest`, `playwright`, `cypress`, `jest`, `node-test`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`, `deno`, `lean`, `rattle`. Since #5, a runner you choose is kept by later edits. |
+| **runner** (`RunnerKind`) | main | `bun`, `vitest`, `playwright`, `cypress`, `jest`, `node-test`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`, `odin-test`, `deno`, `lean`, `rattle`. Since #5, a runner you choose is kept by later edits. |
 
 ## 2. Tools and entry points
 
@@ -77,7 +77,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **exit 124** | main | The timeout convention. A timed-out shard reports exit code 124 and `timedOut: true`. |
 | **128 KiB truncation** | main | Shard stdout and stderr are each cut at 128 KiB (`MAX_OUTPUT_BYTES`, `backend.ts`). |
 | **`durationMs`** | main | One number per shard whose meaning differs by backend: spawn→exit for process; `max(guest, host)` for Firecracker, which excludes snapshot restore; and Worker-side time for Cloudflare, which excludes the ~150 ms network round trip. It is set to 0 on a cache hit, and since #31 `cachedFromMs` holds the original. For timing that means the same on every backend, use the phases (§8). |
-| **nested fan-out** | main | N shards × M workers inside each runner. vitest (`--maxWorkers=1`) and jest (`--runInBand`) are capped. Playwright, go-test (`-p`) and nextest (`test-threads`) are not. |
+| **nested fan-out** | main | N shards × M workers inside each runner. vitest (`--maxWorkers=1`) and jest (`--runInBand`) are capped. odin-test gets `jobs / shards` test threads (`ODIN_TEST_THREADS`); its compiler is not capped. Playwright, go-test (`-p`) and nextest (`test-threads`) are not. |
 
 ## 5. Isolation modes (`IsolationMode`)
 

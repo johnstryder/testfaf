@@ -53,6 +53,7 @@ body:
         - rspec
         - phpunit
         - deno
+        - odin-test
         - other / not runner-specific
     validations:
       required: true
