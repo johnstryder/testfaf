@@ -212,6 +212,7 @@ describe("boundary tests", () => {
     expect(boundary(js)).toEqual(["z.test.ts"]);
     expect(boundary({ "a.test.ts": direct })).toEqual([]);
     expect(boundary({ "e2e/a.spec.ts": "" }, "playwright", ["e2e/a.spec.ts"])).toEqual(["e2e/a.spec.ts"]);
+    expect(boundary({ "src/a.cy.tsx": "" }, "cypress", ["src/a.cy.tsx"])).toEqual(["src/a.cy.tsx"]);
     const py = ["tests/test_api.py", "tests/test_unit.py"];
     const live = { "tests/test_api.py": "import httpx\n", "tests/test_unit.py": "from app import add\n" };
     expect(boundary(live, "pytest", py)).toEqual(["tests/test_api.py"]);
