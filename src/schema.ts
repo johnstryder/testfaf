@@ -8,6 +8,7 @@ export const RunnerKind = Schema.Literals([
   "maestro",
   "jest",
   "node-test",
+  "rstest",
   "pytest",
   "cargo-nextest",
   "cargo-test",
@@ -389,8 +390,8 @@ export const SuiteRunResult = Schema.Struct({
   /**
    * Ids (`file::describe > … > name`) of the tests that failed, at most 200, from the shards'
    * `tests`. Absent when the list would be incomplete: a failing shard has no test cases (a
-   * timeout, an unreadable report, or a runner that does not report them: only bun, vitest and
-   * pytest do). `[]` means every test that ran is known and none failed.
+   * timeout, an unreadable report, or a runner that does not report them: only bun, vitest,
+   * pytest and rstest do). `[]` means every test that ran is known and none failed.
    */
   failedTests: Schema.optionalKey(Schema.Array(Schema.String)),
   imbalance: Schema.optionalKey(Imbalance),
@@ -431,8 +432,8 @@ export const RunTestResponse = Schema.Struct({
   /**
    * Ids (`file::describe > … > name`) of the tests that failed, at most 200, from every suite's
    * shards. Absent when the list would be incomplete: a failing shard has no test cases (a
-   * timeout, an unreadable report, or a runner that does not report them: only bun, vitest and
-   * pytest do). `[]` means every test that ran is known and none failed.
+   * timeout, an unreadable report, or a runner that does not report them: only bun, vitest,
+   * pytest and rstest do). `[]` means every test that ran is known and none failed.
    */
   failedTests: Schema.optionalKey(Schema.Array(Schema.String)),
   /** The primary suite's `imbalance`; `suites[]` has each suite's own (suites run one after another). */
