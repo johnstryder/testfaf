@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { cppCommand } from "./cpp.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
+import { discoverMaestroFlows, maestroCommand, maestroMatchedNothing, parseMaestroCounts } from "./maestro.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
 import { odinCommand, odinCounts, odinTestPackages } from "./odin.ts";
 import {
@@ -39,6 +40,7 @@ export interface ParsedTestCounts {
 /** The tool stopped because the name filter, or the backend in use, left nothing to run in these files. Not a failing test. */
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
+  (runner === "maestro" && exitCode !== 0 && maestroMatchedNothing(output)) ||
   (runner === "pytest" && exitCode === 5) ||
   (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
   (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output))) ||
@@ -384,6 +386,8 @@ const discoverTestsForRunner = (
       return allFiles.filter(
         (f) => isJsTestFile(f) && !isPlaywrightTestFile(f),
       );
+    case "maestro":
+      return []; // Which flows count depends on what is in them: see `discoverMaestroFlows`.
     case "pytest":
       return allFiles.filter(isPythonTestFile);
     case "go-test": {
@@ -472,6 +476,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "jest --runInBand <shard-files>";
     case "node-test":
       return "node --test <shard-files>";
+    case "maestro":
+      return "maestro test --headless <shard-files>";
     case "pytest":
       return "pytest -q <shard-files>";
     case "cargo-nextest":
@@ -685,6 +691,16 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
         cypress.files,
       ),
     );
+  }
+
+  // Maestro web flows
+  const flows = discoverMaestroFlows(rootDir, allFiles);
+  if (flows.web.length > 0) {
+    const left = flows.mobile > 0 ? `; ${flows.mobile} mobile flow(s) need a device and are not run` : "";
+    push({
+      ...makeSuite("maestro", 0.85, `Found Maestro web flows in .maestro/${left}`, allFiles, flows.web),
+      supportsSharding: !flows.ordered,
+    });
   }
 
   // 6. Python / pytest
@@ -1055,6 +1071,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       const pattern = filter ? [`--test-name-pattern=${filter}`] : [];
       return { cmd: ["node", "--test", ...pattern, ...files], env };
     }
+    case "maestro": {
+      const maestro = maestroCommand({ rootDir, files, filter });
+      return { cmd: maestro.cmd, env: { ...env, ...maestro.env } };
+    }
     case "pytest": {
       const pytestCmd = ["pytest", "-q", ...files];
       if (filter) pytestCmd.push("-k", filter);
@@ -1288,6 +1308,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
       return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
     }
   }
+
+  if (runner === "maestro") return parseMaestroCounts(combined, exitCode);
 
   if (runner === "playwright") {
     // Summary lines such as "  3 passed (1.2s)", "  1 flaky", "  2 skipped". A flaky test passed on a retry.

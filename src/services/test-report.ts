@@ -8,7 +8,7 @@ import type { RunnerKind, ShardResult, TestCaseResult } from "../schema.ts";
 const MAX_MESSAGE = 300;
 
 /** Runners whose shard command asks for a JUnit report on stdout. */
-export const REPORTS_TESTS: ReadonlySet<RunnerKind> = new Set<RunnerKind>(["bun", "vitest", "pytest"]);
+export const REPORTS_TESTS: ReadonlySet<RunnerKind> = new Set<RunnerKind>(["bun", "vitest", "pytest", "maestro"]);
 
 /** Runners fail-before judges. Narrower than `REPORTS_TESTS` until it is checked on each. */
 export const FAIL_BEFORE_RUNNERS: ReadonlySet<RunnerKind> = new Set<RunnerKind>(["bun"]);

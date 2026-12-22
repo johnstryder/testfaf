@@ -44,6 +44,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - `odin-test` runner for Odin (`odin test`). A package with an `@(test)` procedure is what gets sharded, and `filter` takes exact test names, as `ODIN_TEST_NAMES` does.
 - `gleam` runner: detects `gleam.toml` and runs `gleam test` on the target it names, as one shard, in a build folder of its own. Counts are read from gleeunit, unitest and startest.
 - Registry metadata: `server.json` (MCP Registry), `glama.json`, `llms-install.md`, and a Claude Code plugin (`.claude-plugin/`) with a `testfaf` skill.
+- `maestro` runner: runs the web flows in `.maestro/` in headless Chromium, following the `flows` patterns, tags and `executionOrder` in `config.yaml`. Mobile flows need a device and are not run. The app the flows open has to be running already.
 
 ### Changed
 

@@ -52,6 +52,7 @@ const MCP_TOOLS = [
             "vitest",
             "playwright",
             "cypress",
+            "maestro",
             "jest",
             "node-test",
             "pytest",
