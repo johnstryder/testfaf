@@ -28,7 +28,7 @@ If the server sets `TESTFAF_API_TOKEN`, add the token as a header: `"headers": {
 
 Only these tools exist — **never guess test runner flags or shell out to slow CI**:
 
-1. **`upload_test`** *(once per repo/session)* — Snapshots the repo and auto-detects the runner (`bun`, `vitest`, `playwright`, `jest`, `pytest`, `go-test`, `cargo-nextest`) + all test files. Save the returned `workspaceId`.
+1. **`upload_test`** *(once per repo/session)* — Snapshots the repo and auto-detects the runner (see [SUPPORT.md](https://github.com/johnstryder/testfaf/blob/main/SUPPORT.md) for all supported runners) + all test files. Save the returned `workspaceId`.
 2. **`modify_test`** *(after each edit)* — Sends only your changed `files`, `deletePaths`, or unified git `patch` (works for both **app code** and **tests**). Forks an immutable `revisionId` without touching the base snapshot.
 3. **`run_test`** *(tight loop + final gate)* — Runs parallel shards with content-addressed caching:
    - During iteration: pass `mode: "affected"` (runs only tests impacted by your edit).
