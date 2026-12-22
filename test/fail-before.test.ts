@@ -277,9 +277,15 @@ describe("fail-before on run_test", () => {
     expect(second.failBefore).toEqual(first.failBefore);
   });
 
-  for (const color of ["0", "1"]) {
-    test(`says why each test file did not load on before (FORCE_COLOR=${color})`, async () => {
-      const { workspaceId } = await uploadGreen();
+  for (const env of [
+    { FORCE_COLOR: "0", GITHUB_ACTIONS: "" },
+    { FORCE_COLOR: "1", GITHUB_ACTIONS: "" },
+    { FORCE_COLOR: "0", GITHUB_ACTIONS: "true" },
+    { FORCE_COLOR: "1", GITHUB_ACTIONS: "true" },
+  ]) {
+    test(`says why each test file did not load on before (${JSON.stringify(env)})`, async () => {
+      // Different content per case, so none is answered from another's cached result.
+      const { workspaceId } = await uploadGreen({ "env.json": JSON.stringify(env) });
       const importing = (from: string, body: string) =>
         `import { expect, test } from "bun:test";\nimport * as all from "${from}";\n${body};\ntest("t", () => expect(1).toBe(1));\n`;
       await post("/v0/modify_test", {
@@ -292,8 +298,8 @@ describe("fail-before on run_test", () => {
           "test/call.test.ts": importing("../src/refund", "(all as any).limit(5)"),
         },
       });
-      const saved = process.env.FORCE_COLOR;
-      process.env.FORCE_COLOR = color;
+      const saved = Object.keys(env).map((k) => [k, process.env[k]] as const);
+      Object.assign(process.env, env);
       try {
         // One shard, so each file must get its own error and not its neighbour's.
         const r = await post("/v0/run_test", { workspaceId, shards: 1 });
@@ -305,8 +311,10 @@ describe("fail-before on run_test", () => {
           "test/call.test.ts": expect.stringMatching(/^Did not load on before: TypeError: all\.limit is not a function/),
         });
       } finally {
-        if (saved === undefined) delete process.env.FORCE_COLOR;
-        else process.env.FORCE_COLOR = saved;
+        for (const [k, v] of saved) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
       }
     });
   }

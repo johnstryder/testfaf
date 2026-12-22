@@ -50,7 +50,8 @@ export const UNHANDLED_ERROR = "(unhandled error)";
  * sometimes the source lines and a caret, then "error: …" or "<ErrorName>: …".
  */
 export const loadErrorOf = (file: string, stderr: string): string | undefined => {
-  const lines = Bun.stripANSI(stderr).split("\n");
+  // Under GITHUB_ACTIONS the header is "::group::<file>:".
+  const lines = Bun.stripANSI(stderr).replace(/^::group::/gm, "").split("\n");
   const isHeader = (line: string) => /^\S.*\.[cm]?[jt]sx?:$/.test(line);
   const start = lines.indexOf(`${file}:`);
   // bun stopped before it reached any file, as when a preload is missing.
