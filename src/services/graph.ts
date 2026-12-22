@@ -117,7 +117,10 @@ const LEAF_FILE = /\.(?:json|css|scss|sass|less|png|jpe?g|gif|webp|avif|ico|bmp|
 const CONFIG_FILE =
   /(?:^|\/)(?:[^/]*\.config\.(?:[cm]?[jt]s|json)|vitest\.(?:workspace|projects)\.(?:[cm]?[jt]s|json)|bunfig\.toml|\.[^/]*rc(?:\.(?:json|[cm]?js|ya?ml))?)$/;
 
-/** Runners whose tests reach the code through JS/TS imports, which is all the graph can read. */
+/**
+ * Runners whose tests reach the code through JS/TS imports, which is all the graph can read.
+ * Not Deno: it type-checks its tests, and the graph does not see `import type`.
+ */
 export const GRAPH_RUNNERS = new Set<RunnerKind>(["bun", "vitest", "jest", "node-test"]);
 
 /** Files that test runners load by themselves, without any import. */
@@ -143,7 +146,7 @@ const UNTRACEABLE_MODULES =
 const BOUNDARY_PRAGMA = /@testfaf-boundary\b/;
 /** Calls that leave the process: a test using one may reach the code over HTTP, not imports. */
 const NETWORK_CALL =
-  /\bfetch\s*\(|\bnew\s+(?:WebSocket|EventSource|XMLHttpRequest)\b|\bBun\.(?:connect|udpSocket)\b|["'`]https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])\b/;
+  /\bfetch\s*\(|\bnew\s+(?:WebSocket|EventSource|XMLHttpRequest)\b|\b(?:Bun\.(?:connect|udpSocket)|Deno\.connect(?:Tls)?)\b|["'`]https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])\b/;
 const NETWORK_MODULES =
   /^(?:node:)?(?:http|https|http2|net|tls|dgram)$|^(?:undici|axios|supertest|superagent|got|ky|node-fetch|cross-fetch|isomorphic-fetch|ws|socket\.io-client|graphql-request|@grpc\/grpc-js|@playwright\/test|playwright|puppeteer|webdriverio)$/;
 const PY_NETWORK =
@@ -343,7 +346,7 @@ const boundaryTestsSync = (
   allTests: ReadonlyArray<string>,
 ): Array<string> => {
   if (runner === "playwright" || runner === "cypress") return [...allTests];
-  if (GRAPH_RUNNERS.has(runner)) return jsBoundaryTests(buildGraph(rootDir), allTests);
+  if (GRAPH_RUNNERS.has(runner) || runner === "deno") return jsBoundaryTests(buildGraph(rootDir), allTests);
   if (runner === "pytest") return pyBoundaryTests(rootDir, allTests);
   return markedTests(rootDir, allTests);
 };

@@ -20,6 +20,7 @@ export const RunnerKind = Schema.Literals([
   "tunit",
   "rspec",
   "phpunit",
+  "deno",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
 

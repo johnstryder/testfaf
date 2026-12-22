@@ -53,6 +53,7 @@ body:
         - tunit
         - rspec
         - phpunit
+        - deno
         - other / not runner-specific
     validations:
       required: true
