@@ -84,16 +84,16 @@ describe("Storybook stories under vitest", () => {
     expect(detect(files("export default {};")).testFiles).toEqual([]);
   });
 
-  test("run beside another runner's unit tests", () => {
+  test.each<[RunnerKind, string]>([["jest", "jest"], ["rstest", "@rstest/core"]])("run beside %s unit tests", (runner, dep) => {
     const files = {
       ...base,
-      "package.json": `{"scripts":{"test":"jest"},"devDependencies":{"jest":"30","vitest":"5"}}`,
+      "package.json": `{"scripts":{"test":"${runner}"},"devDependencies":{"${dep}":"*","vitest":"5"}}`,
       "src/math.test.ts": "",
       "src/v.test.ts": `import { test } from "vitest";`,
     };
     const suites = suitesToRun(detect(files), "all", false).map((s) => [s.kind, s.testFiles]);
     expect(suites).toEqual([
-      ["jest", ["src/math.test.ts", "src/v.test.ts"]],
+      [runner, ["src/math.test.ts", "src/v.test.ts"]],
       ["vitest", ["src/Button.stories.tsx"]],
     ]);
     expect(detect(files, "vitest").testFiles).toEqual(["src/Button.stories.tsx", "src/v.test.ts"]);

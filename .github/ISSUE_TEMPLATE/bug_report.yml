@@ -38,6 +38,7 @@ body:
         - vitest
         - jest
         - node-test
+        - rstest
         - playwright
         - cypress
         - maestro

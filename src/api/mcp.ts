@@ -55,6 +55,7 @@ const MCP_TOOLS = [
             "maestro",
             "jest",
             "node-test",
+            "rstest",
             "pytest",
             "cargo-nextest",
             "cargo-test",

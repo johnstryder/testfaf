@@ -23,8 +23,8 @@ Fix the code and repeat until `ok` is true.
 
 ## 3. Read the result
 
-- `failedTests` names the failures (bun, vitest, pytest). For other runners read `shards[].stderr`.
-- `selection.coverage: "graph"` means only tests linked by imports ran. Only bun, vitest, jest and node-test are narrowed; other runners run everything.
+- `failedTests` names the failures (bun, vitest, pytest, rstest). For other runners read `shards[].stderr`.
+- `selection.coverage: "graph"` means only tests linked by imports ran. Only bun, vitest, jest, node-test and rstest are narrowed; other runners run everything.
 - `flakeStatus` already includes reruns. `failed` is a real failure. Report `flaky`; don't rerun to get green.
 - `integrity.notes[]` flags an edit that may weaken tests. Fix the code instead, or tell the user why the test change is intended.
 - `failBefore.tests[]` (bun) says whether a new test fails without the fix. `passes_on_both` means it does not reproduce the bug, so tighten it.

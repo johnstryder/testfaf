@@ -122,7 +122,7 @@ const CONFIG_FILE =
  * Runners whose tests reach the code through JS/TS imports, which is all the graph can read.
  * Not Deno: it type-checks its tests, and the graph does not see `import type`.
  */
-export const GRAPH_RUNNERS = new Set<RunnerKind>(["bun", "vitest", "jest", "node-test"]);
+export const GRAPH_RUNNERS = new Set<RunnerKind>(["bun", "vitest", "jest", "node-test", "rstest"]);
 
 /** Files that test runners load by themselves, without any import. */
 const LOADED_BY_RUNNER =
@@ -138,6 +138,8 @@ const UNTRACEABLE = new RegExp(
     "\\bBun\\.(?:file|spawn|spawnSync|Glob|build|\\$)",
     "\\bnew\\s+Worker\\b",
     "\\bcreateRequire\\b",
+    "\\brequire\\.context\\b", // Rspack and webpack: every file in a folder
+    "\\bwebpackContext\\b",
   ].join("|"),
 );
 const UNTRACEABLE_MODULES =
@@ -154,7 +156,7 @@ const PY_NETWORK =
   /^\s*(?:from|import)\s+(?:requests|httpx|aiohttp|urllib3|urllib\.request|http\.client|websockets?|websocket|grpc|playwright|selenium)\b|["']https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)\b/m;
 
 /** Module paths passed to test helpers such as `vi.mock("./a")`. */
-const HELPER_SPEC = /\b(?:mock|doMock|requireActual|importActual)\s*(?:<[^>]*>)?\(\s*["']([^"']+)["']/g;
+const HELPER_SPEC = /\b(?:mock|doMock|mockRequire|doMockRequire|requireMock|importMock|requireActual|importActual)\s*(?:<[^>]*>)?\(\s*["']([^"']+)["']/g;
 
 const transpilers = {
   ts: new Bun.Transpiler({ loader: "ts" }),

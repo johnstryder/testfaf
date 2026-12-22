@@ -1,12 +1,12 @@
 # `testfaf` Supported Test Suites, Languages & Snapshot Systems
 
-Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **26 runners** and **polyglot monorepos** out of the box.
+Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **32 runners** and **polyglot monorepos** out of the box.
 
 ## 1. Languages & Test Runners
 
 | Tier | Ecosystem | Runners | Sharding Strategy | Status |
 |---|---|---|---|---|
-| **Tier 1** *(Agent core)* | **JS / TS** | `bun`, `vitest`, `jest`, `node-test` | File-level + reverse import graph (the only runners `affected` narrows today) | **Adapter + Firecracker Bun VM live** |
+| **Tier 1** *(Agent core)* | **JS / TS** | `bun`, `vitest`, `jest`, `node-test`, `rstest` | File-level + reverse import graph (the only runners `affected` narrows today) | **Adapter + Firecracker Bun VM live** |
 | **Tier 1** *(Agent core)* | **Deno** | `deno` (`deno test`) | File-level; `affected` runs all tests (type-only imports are not traced). Permissions come from the `test` task or `test.permissions` | **Adapter live**; Deno VM next |
 | **Tier 1** *(E2E)* | **Browser E2E** | `playwright`, `cypress` ([notes](#cypress)) | File-level + warm Chromium snapshot | **Adapters live**; Chromium VM next |
 | **Tier 1** *(E2E)* | **Maestro (web flows)** | `maestro` | File-level; 1 shard when `config.yaml` sets an `executionOrder` | **Adapter live**, `process` isolation only (`namespace` runs as root, where Chrome refuses to start). Needs Maestro, Java 17+ and Chrome, and the app already running. Mobile flows need a device and are not run |

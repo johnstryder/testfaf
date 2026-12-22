@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { STORYBOOK_REPORTER, storyTestFiles } from "./storybook.ts";
 import { cppCommand } from "./cpp.ts";
+import { isRstestTestFile, parseRstestCounts, RSTEST_CONFIG, rstestArgs, rstestMatchesExactly } from "./rstest.ts";
 import { parsePestOutput, pestCommand, pestFoundNoTests, pestTestFiles, usesPest } from "./pest.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { discoverMaestroFlows, maestroCommand, maestroMatchedNothing, parseMaestroCounts } from "./maestro.ts";
@@ -392,6 +393,8 @@ const discoverTestsForRunner = (
       return allFiles.filter(
         (f) => isJsTestFile(f) && !isPlaywrightTestFile(f),
       );
+    case "rstest":
+      return allFiles.filter((f) => isRstestTestFile(f) && !isPlaywrightTestFile(f));
     case "maestro":
       return []; // Which flows count depends on what is in them: see `discoverMaestroFlows`.
     case "pytest":
@@ -483,6 +486,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "jest --runInBand <shard-files>";
     case "node-test":
       return "node --test <shard-files>";
+    case "rstest":
+      return "rstest run <shard-files>";
     case "maestro":
       return "maestro test --headless <shard-files>";
     case "pytest":
@@ -576,6 +581,9 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     suites.push(suite);
   };
 
+  const pushRstest = (confidence: number, reason: string) =>
+    push({ ...makeSuite("rstest", confidence, reason, allFiles), supportsSharding: rstestMatchesExactly(rootDir) });
+
   const hasRootVitestConfig = allFiles.some((f) =>
     /^vitest\.config\.(ts|js|mts|mjs|cts|cjs)$/.test(f),
   );
@@ -595,6 +603,8 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     push(makeSuite("bun", 0.99, "Root package.json scripts.test runs bun test", allFiles));
   } else if (testScript.includes("node --test")) {
     push(makeSuite("node-test", 0.95, "Root package.json scripts.test runs node --test", allFiles));
+  } else if (/\brstest\b/.test(testScript)) {
+    pushRstest(0.99, "Root package.json scripts.test runs rstest");
   }
 
   // 2. Vitest (config or dep)
@@ -619,6 +629,14 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
         allFiles,
       ),
     );
+  }
+
+  // Rstest (config or dep). Its tests import `@rstest/core`, which only runs under rstest, so
+  // they are not bun's even when a bun.lock is here.
+  if (allFiles.some((f) => RSTEST_CONFIG.test(f))) {
+    pushRstest(0.97, "Found root rstest.config.*");
+  } else if (hasDep(pkg, "@rstest/core")) {
+    pushRstest(0.96, "Found @rstest/core in package.json");
   }
 
   // 4. Bun (bun.lock / bunfig.toml / bun:test import)
@@ -671,7 +689,7 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     pwFiles.length > 0
   ) {
     const hasUnitRunner =
-      seen.has("vitest") || seen.has("jest") || seen.has("node-test") || testScript.includes("bun test");
+      seen.has("vitest") || seen.has("jest") || seen.has("rstest") || seen.has("node-test") || testScript.includes("bun test");
     push(
       makeSuite(
         "playwright",
@@ -688,7 +706,7 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
   // Cypress E2E and component tests
   if (cypress) {
     const hasUnitRunner =
-      seen.has("vitest") || seen.has("jest") || seen.has("node-test") || testScript.includes("bun test");
+      seen.has("vitest") || seen.has("jest") || seen.has("rstest") || seen.has("node-test") || testScript.includes("bun test");
     push(
       makeSuite(
         "cypress",
@@ -967,7 +985,7 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     const vitest = suites[vitestAt]!;
     // When another runner owns the unit tests, vitest is here for the stories. Listing the unit
     // tests too would make the suites overlap, and a run would then leave the stories out.
-    const outranked = suites.slice(0, vitestAt).some((s) => s.kind === "jest" || s.kind === "bun" || s.kind === "node-test");
+    const outranked = suites.slice(0, vitestAt).some((s) => s.kind === "jest" || s.kind === "rstest" || s.kind === "bun" || s.kind === "node-test");
     const units = !outranked
       ? vitest.testFiles
       : override === "vitest"
@@ -1103,6 +1121,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       const pattern = filter ? [`--test-name-pattern=${filter}`] : [];
       return { cmd: ["node", "--test", ...pattern, ...files], env };
     }
+    case "rstest":
+      return { cmd: [localBin(rootDir, "rstest"), ...rstestArgs(rootDir, files, filter)], env };
     case "maestro": {
       const maestro = maestroCommand({ rootDir, files, filter });
       return { cmd: maestro.cmd, env: { ...env, ...maestro.env } };
@@ -1287,6 +1307,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     );
     return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
+
+  if (runner === "rstest") return parseRstestCounts(combined, exitCode);
 
   if (runner === "pytest") {
     // An expected failure (xfail) ran and did what it should.
