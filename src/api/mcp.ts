@@ -70,6 +70,7 @@ const MCP_TOOLS = [
             "rspec",
             "minitest",
             "phpunit",
+            "pest",
             "deno",
             "odin-test",
             "gleam",
