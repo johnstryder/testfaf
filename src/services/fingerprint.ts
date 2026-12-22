@@ -24,7 +24,7 @@ const TOOL_CACHES = new Set([
  * back into the project (a pnpm workspace's `node_modules`). In the second case a tool cache
  * directly inside is a link of its own, and is left out just the same.
  */
-const LINKED_FOLDERS = new Set(["node_modules", ".venv", "venv", "target", "build"]);
+const LINKED_FOLDERS = new Set(["node_modules", ".venv", "venv", ".pixi", "target", "build"]);
 
 /** Python's compiled copies of the files next to them, which are counted themselves. */
 const COMPILED = "__pycache__";

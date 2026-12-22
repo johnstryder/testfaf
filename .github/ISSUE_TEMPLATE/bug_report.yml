@@ -63,6 +63,7 @@ body:
         - flutter-test
         - moonbit
         - exunit
+        - mojo
         - other / not runner-specific
     validations:
       required: true

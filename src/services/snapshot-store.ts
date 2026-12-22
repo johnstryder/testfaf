@@ -268,7 +268,7 @@ export const safeRelativePath = (
 
 // Python trusts a compiled copy when the file's size and second match, so a quick edit would be missed.
 const SKIP_COPY_ENTRIES = new Set([".git", ".testfaf", "__pycache__"]);
-const SYMLINK_HEAVY_DIRS = new Set(["node_modules", ".venv", "venv", "target", "build"]);
+const SYMLINK_HEAVY_DIRS = new Set(["node_modules", ".venv", "venv", ".pixi", "target", "build"]);
 
 /** Where `link` points, as a path inside `root`, or null when it leads outside. */
 const targetInside = (root: string, link: string): string | null => {

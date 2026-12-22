@@ -1,6 +1,6 @@
 # `testfaf` Supported Test Suites, Languages & Snapshot Systems
 
-Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **29 runners** and **polyglot monorepos** out of the box.
+Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **30 runners** and **polyglot monorepos** out of the box.
 
 ## 1. Languages & Test Runners
 
@@ -22,6 +22,7 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | **Tier 3** *(Ecosystems)* | **Dart / Flutter** | `dart-test`, `flutter-test` | File-level for Dart; Flutter runs as one shard with `-j` | **Adapters live**; VMs next |
 | **Tier 3** *(Ecosystems)* | **MoonBit** | `moonbit` (`moon test`, needs `moon.mod` or `moon.work` in the top folder) | Package-level; runs on the module's `preferred_target`, else moon's default backend | **Adapter live**; VM next |
 | **Tier 3** *(Ecosystems)* | **Elixir** | `exunit` (`mix test`) | File-level, umbrellas under `apps/` included; `affected` runs all tests | **Adapter live**; VM next |
+| **Tier 3** *(Ecosystems)* | **Mojo** | `mojo` (`TestSuite` files, each run with `mojo run`) | File-level; `affected` runs all tests | **Adapter live** |
 
 ## 2. Polyglot Monorepo Detection (Live)
 

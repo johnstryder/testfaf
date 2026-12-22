@@ -14,7 +14,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Immutable revisions: every edit forks a new revision as a hardlink/reflink clone, and the base is never touched.
 - Sharded runs in `all`, `affected` (reverse import-graph selection) and explicit `files` modes, with a content-addressed SQLite shard cache.
 - Pluggable isolation backends: `process`, `namespace` (Linux PID/mount namespaces) and `firecracker` (KVM microVM RAM snapshots).
-- Language adapters for 29 runners: `bun`, `vitest`, `jest`, `node-test`, `playwright`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`, `cypress`, `minitest`, `deno`, `odin-test`, `gleam`, `roc-test`, `dart-test`, `flutter-test`, `moonbit`, `swift-test`, `exunit` and `tunit`.
+- Language adapters for 30 runners: `bun`, `vitest`, `jest`, `node-test`, `playwright`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`, `cypress`, `minitest`, `deno`, `odin-test`, `gleam`, `roc-test`, `dart-test`, `flutter-test`, `moonbit`, `swift-test`, `exunit`, `mojo` and `tunit`.
 - `minitest` runner for Ruby: `bin/rails test` in Rails apps (system tests left out, one shard because the tests share a database), and file-level sharding everywhere else.
 - Dart (`dart-test`) and Flutter (`flutter-test`) adapters for the package in the top folder. Packages are resolved once per revision. Dart shards by file; Flutter runs as one shard with `-j`.
 - `moonbit` runner (`moon test`): sharded by package, for single modules and `moon.work` workspaces.
@@ -38,6 +38,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Roc: the `roc-test` runner runs the `expect`s in `.roc` files (Roc 0.1.0 or later) and counts a module that several files import once.
 
 - `run_test` reports `failedTests`, the ids of the tests that failed, on the run and on each suite. vitest and pytest now write per-test results to `shards[].tests` too, as bun already did, so they show up there as well.
+- `mojo` runner: `test_*.mojo` and `*_test.mojo` files, each run with `mojo run`, sharded by file. It uses the Mojo in the project's `.pixi` or `.venv` before one on `PATH`, and the import folders its pixi tasks pass with `-I`. A `.pixi` folder is now linked into revisions, as `.venv` is.
 - `cypress` runner: end-to-end and component tests from `cypress.config.*`, sharded by spec file, without Cypress Cloud.
 - `deno` runner: Deno's built-in `deno test`, sharded by test file, with the flags and permissions of the project's own `test` task or `test.permissions`.
 - `odin-test` runner for Odin (`odin test`). A package with an `@(test)` procedure is what gets sharded, and `filter` takes exact test names, as `ODIN_TEST_NAMES` does.

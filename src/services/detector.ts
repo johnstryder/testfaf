@@ -22,6 +22,7 @@ import { parseRocOutput, rocCommand, rocTestFiles } from "./roc.ts";
 import { DART_NO_TESTS, dartCommand, dartRunnerFor, dartTestFiles, parseDartCounts } from "./dart.ts";
 import { moonbitCommand, moonbitManifest, moonbitNoneSupported, moonbitPackages, parseMoonbit } from "./moonbit.ts";
 import { elixirCommand, elixirSuite, isElixirTestFile, isMixOutput, mixMatchedNoTests, parseExUnit } from "./elixir.ts";
+import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutput } from "./mojo.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
@@ -151,6 +152,7 @@ const IGNORED_DIRS = new Set([
   "coverage",
   ".venv",
   "venv",
+  ".pixi",
   "__pycache__",
   "target",
   ".gradle",
@@ -416,6 +418,8 @@ const discoverTestsForRunner = (
       return allFiles.filter(isRspecTestFile);
     case "minitest":
       return minitestFiles(allFiles);
+    case "mojo":
+      return allFiles.filter(isMojoTestFile);
     case "phpunit":
       return allFiles.filter(isPhpUnitTestFile);
     case "deno":
@@ -501,6 +505,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "bundle exec rspec <shard-files>";
     case "minitest":
       return "bin/rails test <files> | ruby -Ilib -Itest <shard-files>";
+    case "mojo":
+      return "mojo run <each-shard-file>";
     case "phpunit":
       return "phpunit <shard-files>";
     case "deno":
@@ -921,6 +927,21 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     });
   }
 
+  // Mojo. Below pytest (0.9 or more) in a repo that also has Python tests.
+  const mojoTests = mojoTestFiles(rootDir, allFiles);
+  const usesMojo = declaresMojo(rootDir);
+  if (mojoTests.length > 0 || (usesMojo && suites.length === 0)) {
+    push(
+      makeSuite(
+        "mojo",
+        usesMojo && pyTests.length === 0 ? 0.95 : 0.88,
+        usesMojo ? "Found a Mojo dependency (pixi.toml / mojoproject.toml / pyproject.toml)" : "Found test_*.mojo files",
+        allFiles,
+        mojoTests,
+      ),
+    );
+  }
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -1161,6 +1182,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       const mt = minitestCommand({ rootDir, files, ...(filter !== undefined ? { filter } : {}) });
       return { cmd: mt.cmd, env: { ...env, ...mt.env } };
     }
+    case "mojo":
+      return { cmd: mojoCommand({ rootDir, files, filter }), env };
     case "phpunit": {
       const vendorBin = Path.join(rootDir, "vendor", "bin", "phpunit");
       const bin = Fs.existsSync(vendorBin) ? vendorBin : "phpunit";
@@ -1196,6 +1219,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   stderr,
   exitCode,
 ) => {
+  if (runner === "mojo") return parseMojoOutput(Bun.stripANSI(stdout), Bun.stripANSI(stderr), exitCode);
+
   const combined = Bun.stripANSI(`${stdout}\n${stderr}`);
 
   if (runner === "node-test") {
