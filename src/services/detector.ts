@@ -1,5 +1,6 @@
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { parseSwiftOutput, swiftCommand, swiftSelection, swiftTestFiles } from "./swift.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,6 +20,7 @@ import {
 import { gleamCommand, gleamCounts, gleamFoundNoTests } from "./gleam.ts";
 import { parseRocOutput, rocCommand, rocTestFiles } from "./roc.ts";
 import { DART_NO_TESTS, dartCommand, dartRunnerFor, dartTestFiles, parseDartCounts } from "./dart.ts";
+import { moonbitCommand, moonbitManifest, moonbitNoneSupported, moonbitPackages, parseMoonbit } from "./moonbit.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
@@ -33,14 +35,15 @@ export interface ParsedTestCounts {
   readonly skipped: number;
 }
 
-/** The tool stopped because the name filter matched nothing in these files. Not a failing test. */
+/** The tool stopped because the name filter, or the backend in use, left nothing to run in these files. Not a failing test. */
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
   (runner === "pytest" && exitCode === 5) ||
   (runner === "tunit" && exitCode === 8) ||
   (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
   (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output))) ||
-  ((runner === "dart-test" || runner === "flutter-test") && exitCode === DART_NO_TESTS);
+  ((runner === "dart-test" || runner === "flutter-test") && exitCode === DART_NO_TESTS) ||
+  (runner === "moonbit" && exitCode !== 0 && moonbitNoneSupported(Bun.stripANSI(output)));
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -149,6 +152,7 @@ const IGNORED_DIRS = new Set([
   "__pycache__",
   "target",
   ".gradle",
+  ".build",
   "bin",
   "obj",
   "vendor",
@@ -399,6 +403,8 @@ const discoverTestsForRunner = (
     case "ctest":
     case "gtest":
       return allFiles.filter(isCppTestFile);
+    case "swift-test":
+      return allFiles.filter((f) => /(?:^|\/)Tests\/.*\.swift$/.test(f));
     case "zig-test":
       return allFiles.filter(isZigTestFile);
     case "dotnet-test":
@@ -414,6 +420,8 @@ const discoverTestsForRunner = (
       return allFiles.filter(isDenoTestFile);
     case "odin-test":
       // Only the sources tell: the detector reads them (`odinTestPackages`), and found none.
+    case "moonbit":
+      // Packages, found by `moonbitPackages`: `allFiles` leaves out folders that moon does test.
       return [];
     case "gleam":
       return allFiles.filter(isGleamTestFile);
@@ -477,6 +485,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "cmake --build && ctest --output-on-failure";
     case "gtest":
       return "cmake --build && <gtest-bin>";
+    case "swift-test":
+      return "swift test --filter <shard-tests>";
     case "zig-test":
       return "zig build test";
     case "dotnet-test":
@@ -501,6 +511,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "dart test <shard-files>";
     case "flutter-test":
       return "flutter test <files>";
+    case "moonbit":
+      return "moon test <shard-pkgs>";
   }
 };
 
@@ -793,6 +805,11 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     );
   }
 
+  // Swift packages (SwiftPM)
+  if (fileSet.has("Package.swift")) {
+    push(makeSuite("swift-test", 0.95, "Found Package.swift", allFiles, swiftTestFiles(rootDir, allFiles)));
+  }
+
   // 12. Zig
   if (fileSet.has("build.zig") || fileSet.has("build.zig.zon")) {
     push(makeSuite("zig-test", 0.95, "Found build.zig", allFiles));
@@ -879,6 +896,12 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
         dartTestFiles(rootDir, kind),
       ),
     );
+  }
+
+  // MoonBit
+  const moonManifest = moonbitManifest(rootDir);
+  if (moonManifest) {
+    push(makeSuite("moonbit", 0.95, `Found ${moonManifest}`, allFiles, moonbitPackages(rootDir)));
   }
 
   // Sort by highest confidence first, breaking ties by more discovered test files
@@ -1077,6 +1100,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
         env,
       };
     }
+    case "swift-test": {
+      const suite = allFiles ? swiftTestFiles(rootDir, walkFiles(rootDir)) : null;
+      return { cmd: swiftCommand(swiftSelection({ rootDir, files, suite, filter })), env };
+    }
     case "zig-test": {
       const cmd = Fs.existsSync(Path.join(rootDir, "build.zig"))
         ? ["zig", "build", "test"]
@@ -1135,6 +1162,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "dart-test":
     case "flutter-test":
       return { cmd: dartCommand({ runner, files, filter, jobs }), env };
+    case "moonbit":
+      return { cmd: moonbitCommand(files, filter), env };
   }
 };
 
@@ -1299,6 +1328,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     if (!counts) return { passed: exitCode === 0 ? 1 : 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
     return { ...counts, failed: counts.failed || (exitCode === 0 ? 0 : 1) };
   }
+  if (runner === "moonbit") return parseMoonbit(Bun.stripANSI(stdout), exitCode);
+  if (runner === "swift-test") return parseSwiftOutput(combined, exitCode);
 
   if (runner === "roc-test") return parseRocOutput(combined, exitCode);
   if (runner === "dart-test" || runner === "flutter-test") {

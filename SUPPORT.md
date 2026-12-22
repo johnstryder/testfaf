@@ -1,6 +1,6 @@
 # `testfaf` Supported Test Suites, Languages & Snapshot Systems
 
-Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **25 runners** and **polyglot monorepos** out of the box.
+Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **26 runners** and **polyglot monorepos** out of the box.
 
 ## 1. Languages & Test Runners
 
@@ -14,11 +14,13 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | **Tier 2** *(Backend)* | **Go** | `go-test` | Package-level (`./pkg/...`) | **Adapter live**; Go VM next |
 | **Tier 2** *(Enterprise)* | **Java / Kotlin** | `gradle`, `maven` (JUnit/TestNG/Kotest) | `--tests` / `-Dtest=` class sharding; no Kotlin Multiplatform yet | **Adapter live**; warm JVM VM next |
 | **Tier 2** *(Native)* | **C / C++** | `ctest` (CMake), `gtest` (GoogleTest) | `-R` regex / `--gtest_filter=` sharding | **Adapter live**; C/C++ VM next |
+| **Tier 3** *(Ecosystems)* | **Swift packages** (Linux, Swift 6.0+) | `swift-test` (Swift Testing and XCTest) | File-level `--filter` / `--skip` after one shared build; `affected` runs all tests | **Adapter live**; no VM. Xcode projects are not supported |
 | **Tier 3** *(Ecosystems)* | **Zig / .NET / Ruby / PHP** | `zig-test`, `dotnet-test`, `tunit`, `rspec`, `minitest`, `phpunit` | Filter / file-level sharding (`minitest` in a Rails app: one shard, Rails parallelizes inside it; `tunit`: one shard, its tests side by side) | **Adapters live**; VMs next |
 | **Tier 3** *(Ecosystems)* | **Odin** | `odin-test` | Package-level (one folder per `odin test`); `affected` runs all tests. Collections and `-define:`s come from `ols.json` | **Adapter live**; VM next |
 | **Tier 3** *(Ecosystems)* | **Gleam** | `gleam` (gleeunit, unitest, startest; Erlang and JavaScript targets) | None: `gleam test` runs the project's own test program, so every run is the whole suite in one shard; `filter` and `files` cannot narrow it | **Adapter live**; no VM |
 | **Tier 3** *(Ecosystems)* | **Roc** (0.1.0 or later) | `roc-test` | None: `roc test` also runs the tests of imported modules, so one shard runs each file in turn and counts each `expect` once | **Adapter live**; VM next |
 | **Tier 3** *(Ecosystems)* | **Dart / Flutter** | `dart-test`, `flutter-test` | File-level for Dart; Flutter runs as one shard with `-j` | **Adapters live**; VMs next |
+| **Tier 3** *(Ecosystems)* | **MoonBit** | `moonbit` (`moon test`, needs `moon.mod` or `moon.work` in the top folder) | Package-level; runs on the module's `preferred_target`, else moon's default backend | **Adapter live**; VM next |
 
 ## 2. Polyglot Monorepo Detection (Live)
 

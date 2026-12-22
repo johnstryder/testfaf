@@ -15,6 +15,7 @@ export const RunnerKind = Schema.Literals([
   "maven",
   "ctest",
   "gtest",
+  "swift-test",
   "zig-test",
   "dotnet-test",
   "tunit",
@@ -27,6 +28,7 @@ export const RunnerKind = Schema.Literals([
   "roc-test",
   "dart-test",
   "flutter-test",
+  "moonbit",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
 

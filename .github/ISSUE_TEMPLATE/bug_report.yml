@@ -48,6 +48,7 @@ body:
         - maven
         - ctest
         - gtest
+        - swift-test
         - zig-test
         - dotnet-test
         - tunit
@@ -60,6 +61,7 @@ body:
         - roc-test
         - dart-test
         - flutter-test
+        - moonbit
         - other / not runner-specific
     validations:
       required: true
