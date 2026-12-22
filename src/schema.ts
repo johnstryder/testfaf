@@ -187,7 +187,7 @@ export const RunTestRequest = Schema.Struct({
   files: Schema.optionalKey(Schema.Array(Schema.String)),
   /** Substring or regex test-name filter passed to the runner. */
   filter: Schema.optionalKey(Schema.String),
-  /** Number of parallel shards (defaults to auto based on test count & CPUs). */
+  /** Number of parallel shards: min(shards ?? maxConcurrency, maxConcurrency, selected tests), where maxConcurrency defaults to the local CPU count. */
   shards: Schema.optionalKey(Schema.Number),
   /** Explicit runner override; otherwise uses detected runner. */
   runner: Schema.optionalKey(RunnerKind),
