@@ -1,0 +1,12 @@
+{
+  "name": "testfaf",
+  "description": "The testfaf plugin: a fast, self-hosted test loop for coding agents.",
+  "owner": { "name": "John Stryder", "url": "https://github.com/johnstryder" },
+  "plugins": [
+    {
+      "name": "testfaf",
+      "description": "Run only the tests an edit can affect, in parallel shards, through your own testfaf server.",
+      "source": "./"
+    }
+  ]
+}

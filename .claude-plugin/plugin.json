@@ -1,0 +1,17 @@
+{
+  "name": "testfaf",
+  "version": "0.1.0",
+  "description": "Run only the tests an edit can affect, in parallel shards, through your own testfaf server.",
+  "author": { "name": "John Stryder", "url": "https://github.com/johnstryder" },
+  "homepage": "https://github.com/johnstryder/testfaf#readme",
+  "repository": "https://github.com/johnstryder/testfaf",
+  "license": "MIT",
+  "keywords": ["testing", "mcp", "ci", "test-runner", "coding-agents", "self-hosted"],
+  "mcpServers": {
+    "testfaf": {
+      "type": "http",
+      "url": "${TESTFAF_URL:-http://127.0.0.1:8787}/mcp",
+      "headers": { "Authorization": "Bearer ${TESTFAF_API_TOKEN:-}" }
+    }
+  }
+}

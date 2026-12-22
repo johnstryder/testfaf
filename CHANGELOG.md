@@ -32,6 +32,8 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Contributor docs: `CONTRIBUTING.md`, this changelog, issue and pull request templates, `CODE_OF_CONDUCT.md` and `SECURITY.md`.
 
 - `run_test` reports `failedTests`, the ids of the tests that failed, on the run and on each suite. vitest and pytest now write per-test results to `shards[].tests` too, as bun already did, so they show up there as well.
+- Registry metadata: `server.json` (MCP Registry), `glama.json`, `llms-install.md`, and a Claude Code plugin (`.claude-plugin/`) with a `testfaf` skill.
+
 ### Changed
 
 - The project was renamed from snaptest to testfaf.

@@ -29,7 +29,14 @@ claude mcp add --transport http testfaf http://127.0.0.1:8787/mcp \
   --header "Authorization: Bearer $TESTFAF_API_TOKEN"
 ```
 
-Add `--scope project` to write it to a shared `.mcp.json`, or `--scope user` for every project. Check it with `claude mcp list` (`testfaf: ... ✔ Connected`).
+Or install the plugin, which registers the server and adds a skill that teaches the loop below (it reads `TESTFAF_URL` and `TESTFAF_API_TOKEN` if you set them):
+
+```bash
+claude plugin marketplace add johnstryder/testfaf
+claude plugin install testfaf@testfaf
+```
+
+Without the plugin, add `--scope project` to write it to a shared `.mcp.json`, or `--scope user` for every project. Check it with `claude mcp list` (`testfaf: ... ✔ Connected`).
 
 **Cursor**: `.cursor/mcp.json` in your project, or `~/.cursor/mcp.json` for all projects:
 

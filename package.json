@@ -1,6 +1,7 @@
 {
   "name": "testfaf",
   "version": "0.1.0",
+  "mcpName": "io.github.johnstryder/testfaf",
   "description": "Fast, sharded, snapshot-cached test execution API & MCP for coding agents (Effect v4 + TypeScript)",
   "license": "MIT",
   "author": "John Stryder",
@@ -19,6 +20,8 @@
     "ci",
     "github-action",
     "mcp",
+    "mcp-server",
+    "model-context-protocol",
     "coding-agents",
     "firecracker",
     "bun",
@@ -27,13 +30,12 @@
   ],
   "type": "module",
   "bin": {
-    "testfaf": "./src/cli.ts"
+    "testfaf": "src/cli.ts"
   },
   "files": [
     "src/",
     "!src/**/*.test.ts",
     "action.yml",
-    "docs/",
     "AGENT.md",
     "SUPPORT.md"
   ],

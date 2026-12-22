@@ -1,0 +1,40 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.johnstryder/testfaf",
+  "title": "testfaf",
+  "description": "Self-hosted test runner for coding agents: affected tests only, parallel shards, cached results.",
+  "websiteUrl": "https://github.com/johnstryder/testfaf#readme",
+  "repository": {
+    "url": "https://github.com/johnstryder/testfaf",
+    "source": "github",
+    "id": "1497900787"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "testfaf",
+      "version": "0.1.0",
+      "runtimeHint": "bunx",
+      "packageArguments": [{ "type": "positional", "value": "serve" }],
+      "environmentVariables": [
+        {
+          "name": "TESTFAF_PORT",
+          "description": "Port the server listens on",
+          "format": "number",
+          "default": "8787"
+        },
+        {
+          "name": "TESTFAF_API_TOKEN",
+          "description": "Optional. When set, clients must send it as `Authorization: Bearer <token>`",
+          "isSecret": true
+        }
+      ],
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:{TESTFAF_PORT}/mcp"
+      }
+    }
+  ]
+}
