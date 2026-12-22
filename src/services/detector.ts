@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { cppCommand } from "./cpp.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
+import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
 export interface ShardCommand {
@@ -385,6 +386,8 @@ const discoverTestsForRunner = (
       return allFiles.filter(isRspecTestFile);
     case "phpunit":
       return allFiles.filter(isPhpUnitTestFile);
+    case "deno":
+      return allFiles.filter(isDenoTestFile);
   }
 };
 
@@ -438,6 +441,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "bundle exec rspec <shard-files>";
     case "phpunit":
       return "phpunit <shard-files>";
+    case "deno":
+      return "deno test <shard-files>";
   }
 };
 
@@ -549,6 +554,20 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
         ),
       );
     }
+  }
+
+  // Deno. Files written for it are taken off the other JS runners' suites, which cannot run them.
+  const deno = detectDeno(
+    rootDir,
+    allFiles,
+    suites.length > 0 || (testScript !== "" && !/\bdeno test\b/.test(testScript))
+      ? allFiles.filter((f) => isJsTestFile(f) && !isPlaywrightTestFile(f))
+      : null,
+  );
+  if (deno) {
+    const own = new Set(deno.testFiles);
+    for (const [i, s] of suites.entries()) suites[i] = { ...s, testFiles: s.testFiles.filter((f) => !own.has(f)) };
+    push(makeSuite("deno", deno.confidence, deno.reason, allFiles, deno.testFiles));
   }
 
   // 5. Playwright E2E (even alongside unit runner in polyglot monorepos!)
@@ -796,7 +815,13 @@ const detectRunnerSync = (
       };
     }
     const allFiles = walkFiles(rootDir);
-    const custom = makeSuite(override, 1, "Explicit runner override", allFiles);
+    const custom = makeSuite(
+      override,
+      1,
+      "Explicit runner override",
+      allFiles,
+      override === "deno" ? denoTestFiles(rootDir, allFiles) : undefined,
+    );
     return {
       ...custom,
       suites: [custom, ...suites],
@@ -983,6 +1008,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) cmd.push("--filter", filter);
       return { cmd, env };
     }
+    case "deno":
+      return { cmd: denoCommand(rootDir, files, filter), env: { ...env, DENO_NO_UPDATE_CHECK: "1" } };
   }
 };
 
@@ -1140,6 +1167,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
       return { passed: Math.max(0, total - failed - skipped), failed, skipped };
     }
   }
+
+  if (runner === "deno") return parseDenoCounts(combined, exitCode);
 
   if (runner === "phpunit") {
     if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };

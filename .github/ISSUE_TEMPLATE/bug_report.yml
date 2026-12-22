@@ -52,6 +52,7 @@ body:
         - dotnet-test
         - rspec
         - phpunit
+        - deno
         - other / not runner-specific
     validations:
       required: true

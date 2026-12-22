@@ -19,6 +19,7 @@ export const RunnerKind = Schema.Literals([
   "dotnet-test",
   "rspec",
   "phpunit",
+  "deno",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
 
