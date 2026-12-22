@@ -6,6 +6,8 @@ import * as Layer from "effect/Layer";
 import { cppCommand } from "./cpp.ts";
 import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutput } from "./mojo.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
+import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
+import { odinCommand, odinCounts, odinTestPackages } from "./odin.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
 export interface ShardCommand {
@@ -387,6 +389,11 @@ const discoverTestsForRunner = (
       return allFiles.filter(isRspecTestFile);
     case "phpunit":
       return allFiles.filter(isPhpUnitTestFile);
+    case "deno":
+      return allFiles.filter(isDenoTestFile);
+    case "odin-test":
+      // Only the sources tell: the detector reads them (`odinTestPackages`), and found none.
+      return [];
     case "mojo":
       return allFiles.filter(isMojoTestFile);
   }
@@ -442,6 +449,10 @@ const previewCommand = (kind: RunnerKind): string => {
       return "bundle exec rspec <shard-files>";
     case "phpunit":
       return "phpunit <shard-files>";
+    case "deno":
+      return "deno test <shard-files>";
+    case "odin-test":
+      return "odin test <shard-pkg>";
     case "mojo":
       return "mojo run <each-shard-file>";
   }
@@ -555,6 +566,20 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
         ),
       );
     }
+  }
+
+  // Deno. Files written for it are taken off the other JS runners' suites, which cannot run them.
+  const deno = detectDeno(
+    rootDir,
+    allFiles,
+    suites.length > 0 || (testScript !== "" && !/\bdeno test\b/.test(testScript))
+      ? allFiles.filter((f) => isJsTestFile(f) && !isPlaywrightTestFile(f))
+      : null,
+  );
+  if (deno) {
+    const own = new Set(deno.testFiles);
+    for (const [i, s] of suites.entries()) suites[i] = { ...s, testFiles: s.testFiles.filter((f) => !own.has(f)) };
+    push(makeSuite("deno", deno.confidence, deno.reason, allFiles, deno.testFiles));
   }
 
   // 5. Playwright E2E (even alongside unit runner in polyglot monorepos!)
@@ -765,7 +790,13 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     );
   }
 
-  // 16. Mojo. Below pytest (0.9 or more) in a repo that also has Python tests.
+  // 16. Odin
+  const odinPkgs = odinTestPackages(rootDir, allFiles);
+  if (odinPkgs.length > 0) {
+    push(makeSuite("odin-test", 0.93, "Found @(test) procedures in .odin files", allFiles, odinPkgs));
+  }
+
+  // 17. Mojo. Below pytest (0.9 or more) in a repo that also has Python tests.
   const mojoTests = mojoTestFiles(rootDir, allFiles);
   const usesMojo = declaresMojo(rootDir);
   if (mojoTests.length > 0 || (usesMojo && suites.length === 0)) {
@@ -817,7 +848,13 @@ const detectRunnerSync = (
       };
     }
     const allFiles = walkFiles(rootDir);
-    const custom = makeSuite(override, 1, "Explicit runner override", allFiles);
+    const custom = makeSuite(
+      override,
+      1,
+      "Explicit runner override",
+      allFiles,
+      override === "deno" ? denoTestFiles(rootDir, allFiles) : undefined,
+    );
     return {
       ...custom,
       suites: [custom, ...suites],
@@ -1004,6 +1041,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) cmd.push("--filter", filter);
       return { cmd, env };
     }
+    case "deno":
+      return { cmd: denoCommand(rootDir, files, filter), env: { ...env, DENO_NO_UPDATE_CHECK: "1" } };
+    case "odin-test":
+      return { cmd: odinCommand({ rootDir, packages: files, filter, threads: jobs / shardCount }), env };
     case "mojo":
       return { cmd: mojoCommand({ rootDir, files, filter }), env };
   }
@@ -1166,6 +1207,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     }
   }
 
+  if (runner === "deno") return parseDenoCounts(combined, exitCode);
+
   if (runner === "phpunit") {
     if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
     const ok = combined.match(/OK\s*\((\d+)\s+tests?/i);
@@ -1177,6 +1220,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
       return { passed: Math.max(0, total - failed), failed, skipped: 0 };
     }
   }
+
+  if (runner === "odin-test") return odinCounts(combined, exitCode);
 
   const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
   const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];

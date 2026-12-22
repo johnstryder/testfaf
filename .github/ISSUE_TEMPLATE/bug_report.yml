@@ -52,6 +52,8 @@ body:
         - dotnet-test
         - rspec
         - phpunit
+        - deno
+        - odin-test
         - mojo
         - other / not runner-specific
     validations:

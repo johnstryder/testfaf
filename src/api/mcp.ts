@@ -66,6 +66,8 @@ const MCP_TOOLS = [
             "dotnet-test",
             "rspec",
             "phpunit",
+            "deno",
+            "odin-test",
             "mojo",
           ],
         },

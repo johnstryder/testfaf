@@ -7,6 +7,7 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | Tier | Ecosystem | Runners | Sharding Strategy | Status |
 |---|---|---|---|---|
 | **Tier 1** *(Agent core)* | **JS / TS** | `bun`, `vitest`, `jest`, `node-test` | File-level + reverse import graph (the only runners `affected` narrows today) | **Adapter + Firecracker Bun VM live** |
+| **Tier 1** *(Agent core)* | **Deno** | `deno` (`deno test`) | File-level; `affected` runs all tests (type-only imports are not traced). Permissions come from the `test` task or `test.permissions` | **Adapter live**; Deno VM next |
 | **Tier 1** *(E2E)* | **Browser E2E** | `playwright`, `cypress` ([notes](#cypress)) | File-level + warm Chromium snapshot | **Adapters live**; Chromium VM next |
 | **Tier 1** *(AI/Backend)* | **Python** | `pytest` | File-level; `affected` runs all tests (runtime tracing proposed) | **Adapter live**; Python/`uv` VM next |
 | **Tier 2** *(Systems)* | **Rust** | `cargo-nextest`, `cargo-test` | Native `--partition count:i/n` | **Adapter live**; Rust VM next |
@@ -14,6 +15,7 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | **Tier 2** *(Enterprise)* | **Java / Kotlin** | `gradle`, `maven` (JUnit/TestNG) | `--tests` / `-Dtest=` class sharding | **Adapter live**; warm JVM VM next |
 | **Tier 2** *(Native)* | **C / C++** | `ctest` (CMake), `gtest` (GoogleTest) | `-R` regex / `--gtest_filter=` sharding | **Adapter live**; C/C++ VM next |
 | **Tier 3** *(Ecosystems)* | **Zig / .NET / Ruby / PHP** | `zig-test`, `dotnet-test`, `rspec`, `phpunit` | Filter / file-level sharding | **Adapters live**; VMs next |
+| **Tier 3** *(Ecosystems)* | **Odin** | `odin-test` | Package-level (one folder per `odin test`); `affected` runs all tests. Collections and `-define:`s come from `ols.json` | **Adapter live**; VM next |
 | **Tier 3** *(Ecosystems)* | **Mojo** | `mojo` (`TestSuite` files, each run with `mojo run`) | File-level; `affected` runs all tests | **Adapter live** |
 
 ## 2. Polyglot Monorepo Detection (Live)
