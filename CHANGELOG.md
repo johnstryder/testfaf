@@ -18,6 +18,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - `minitest` runner for Ruby: `bin/rails test` in Rails apps (system tests left out, one shard because the tests share a database), and file-level sharding everywhere else.
 - Dart (`dart-test`) and Flutter (`flutter-test`) adapters for the package in the top folder. Packages are resolved once per revision. Dart shards by file; Flutter runs as one shard with `-j`.
 - `moonbit` runner (`moon test`): sharded by package, for single modules and `moon.work` workspaces.
+- `exunit` runner for Elixir (`mix test`): sharded by file, with umbrella apps, doctests and properties. Each revision is compiled once. Needs a `mix.exs` in the top folder, and `deps/` fetched before the upload.
 - Polyglot monorepo detection: `upload_test` reports every suite found in `detected.suites[]`.
 - `swift-test` runner for Swift packages on Linux, covering Swift Testing and XCTest. The package is built once per revision, and every test runs in exactly one shard.
 - Multi-language benchmark harness (`bun run bench:langs`) and recorded results in `BENCHMARKS.md`.
