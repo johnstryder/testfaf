@@ -57,6 +57,7 @@ body:
         - deno
         - odin-test
         - gleam
+        - roc-test
         - other / not runner-specific
     validations:
       required: true
