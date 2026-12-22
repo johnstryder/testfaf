@@ -22,6 +22,7 @@ export const RunnerKind = Schema.Literals([
   "rspec",
   "minitest",
   "phpunit",
+  "pest",
   "deno",
   "odin-test",
   "gleam",

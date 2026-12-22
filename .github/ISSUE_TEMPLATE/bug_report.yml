@@ -55,6 +55,7 @@ body:
         - rspec
         - minitest
         - phpunit
+        - pest
         - deno
         - odin-test
         - gleam

@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { STORYBOOK_REPORTER, storyTestFiles } from "./storybook.ts";
 import { cppCommand } from "./cpp.ts";
+import { parsePestOutput, pestCommand, pestFoundNoTests, pestTestFiles, usesPest } from "./pest.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { discoverMaestroFlows, maestroCommand, maestroMatchedNothing, parseMaestroCounts } from "./maestro.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
@@ -43,6 +44,7 @@ export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: num
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
   (runner === "maestro" && exitCode !== 0 && maestroMatchedNothing(output)) ||
   (runner === "pytest" && exitCode === 5) ||
+  (runner === "pest" && exitCode !== 0 && pestFoundNoTests(Bun.stripANSI(output))) ||
   (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
   (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output))) ||
   ((runner === "dart-test" || runner === "flutter-test") && exitCode === DART_NO_TESTS) ||
@@ -426,6 +428,7 @@ const discoverTestsForRunner = (
     case "mojo":
       return allFiles.filter(isMojoTestFile);
     case "phpunit":
+    case "pest":
       return allFiles.filter(isPhpUnitTestFile);
     case "deno":
       return allFiles.filter(isDenoTestFile);
@@ -512,6 +515,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "mojo run <each-shard-file>";
     case "phpunit":
       return "phpunit <shard-files>";
+    case "pest":
+      return "pest <shard-files>";
     case "deno":
       return "deno test <shard-files>";
     case "odin-test":
@@ -868,9 +873,11 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     push(makeSuite("minitest", 0.93, "Found Ruby test files (test/**/*_test.rb / test_*.rb)", allFiles));
   }
 
-  // 15. PHP / PHPUnit
+  // 15. PHP / Pest, or PHPUnit. Never both: Pest runs the PHPUnit classes too.
   const phpTests = allFiles.filter(isPhpUnitTestFile);
-  if (
+  if (usesPest(rootDir)) {
+    push(makeSuite("pest", 0.93, "Found Pest (composer.json / vendor/bin/pest / tests/Pest.php)", allFiles, pestTestFiles(rootDir, allFiles)));
+  } else if (
     fileSet.has("phpunit.xml") ||
     fileSet.has("phpunit.xml.dist") ||
     phpTests.length > 0
@@ -1208,6 +1215,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) cmd.push("--filter", filter);
       return { cmd, env };
     }
+    case "pest":
+      return { cmd: pestCommand(rootDir, files, filter), env };
     case "deno":
       return { cmd: denoCommand(rootDir, files, filter), env: { ...env, DENO_NO_UPDATE_CHECK: "1" } };
     case "odin-test":
@@ -1376,6 +1385,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
 
   if (runner === "deno") return parseDenoCounts(combined, exitCode);
   if (runner === "minitest") return parseMinitest(combined, exitCode);
+  if (runner === "pest") return parsePestOutput(combined, exitCode);
 
   if (runner === "phpunit") {
     if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
