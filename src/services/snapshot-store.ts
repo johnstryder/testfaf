@@ -700,6 +700,12 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       `);
     })();
   }
+  // Before user_version 1, a phpunit run could be green though only some of its files had run
+  // (see phpunit.ts), and `affected` runs skip what a green run is said to have covered.
+  db.transaction(() => {
+    const { user_version } = db.query("PRAGMA user_version").get() as { user_version: number };
+    if (user_version < 1) db.exec("DELETE FROM green_runs WHERE runner = 'phpunit'; PRAGMA user_version = 1;");
+  }).immediate();
   return db;
 };
 

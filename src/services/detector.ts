@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import { STORYBOOK_REPORTER, storyTestFiles } from "./storybook.ts";
 import { cppCommand } from "./cpp.ts";
 import { isRstestTestFile, parseRstestCounts, RSTEST_CONFIG, rstestArgs, rstestMatchesExactly } from "./rstest.ts";
+import { parsePhpunitCounts, phpunitCommand } from "./phpunit.ts";
 import { parsePestOutput, pestCommand, pestFoundNoTests, pestTestFiles, usesPest } from "./pest.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { discoverMaestroFlows, maestroCommand, maestroMatchedNothing, parseMaestroCounts } from "./maestro.ts";
@@ -1256,13 +1257,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     }
     case "mojo":
       return { cmd: mojoCommand({ rootDir, files, filter }), env };
-    case "phpunit": {
-      const vendorBin = Path.join(rootDir, "vendor", "bin", "phpunit");
-      const bin = Fs.existsSync(vendorBin) ? vendorBin : "phpunit";
-      const cmd = [bin, ...files];
-      if (filter) cmd.push("--filter", filter);
-      return { cmd, env };
-    }
+    case "phpunit":
+      return { cmd: phpunitCommand(rootDir, files, filter), env };
     case "pest":
       return { cmd: pestCommand(rootDir, files, filter), env };
     case "deno":
@@ -1439,15 +1435,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   if (runner === "pest") return parsePestOutput(combined, exitCode);
 
   if (runner === "phpunit") {
-    if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
-    const ok = combined.match(/OK\s*\((\d+)\s+tests?/i);
-    if (ok) return { passed: Number(ok[1]), failed: 0, skipped: 0 };
-    const fail = combined.match(/Tests:\s*(\d+).*?Failures:\s*(\d+)/i);
-    if (fail) {
-      const total = Number(fail[1]);
-      const failed = Number(fail[2]);
-      return { passed: Math.max(0, total - failed), failed, skipped: 0 };
-    }
+    const counts = parsePhpunitCounts(combined, exitCode);
+    if (counts) return counts;
   }
 
   if (runner === "odin-test") return odinCounts(combined, exitCode);
