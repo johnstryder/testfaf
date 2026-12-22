@@ -461,6 +461,14 @@ const localBin = (rootDir: string, bin: string): string => {
   return Fs.existsSync(candidate) ? candidate : bin;
 };
 
+/**
+ * Makes vitest run only the files named, not every path that contains one. Passed inline rather
+ * than by path, so it also loads where testfaf's own files are not, as in a remote sandbox.
+ */
+const VITEST_EXACT_FILES = `data:text/javascript,${encodeURIComponent(
+  Fs.readFileSync(Path.join(import.meta.dir, "vitest-exact-files.mjs"), "utf-8"),
+)}`;
+
 const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>): boolean =>
   kind !== "cargo-test" &&
   kind !== "zig-test" &&
@@ -1112,6 +1120,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "vitest": {
       // The default reporter prints each file's time, even when vitest thinks an agent is reading.
       const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", "--reporter=default", ...files];
+      if (files.length > 0) cmd.push(`--reporter=${VITEST_EXACT_FILES}`);
       if (files.some(isStoryFile)) cmd.push(`--reporter=${STORYBOOK_REPORTER}`);
       if (filter) cmd.push("-t", filter);
       // A second reporter: the default one still prints the per-file times.

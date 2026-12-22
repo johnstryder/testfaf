@@ -59,6 +59,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 
 ### Fixed
 
+- vitest runs each test file in one shard only. It matches the files on its command line as substrings, so the shard given `a.test.ts` also ran `src/a.test.ts`, which inflated counts and could put a failure on the wrong shard. Naming a file in `files` mode now runs just that file too.
 - Kotest projects run under `gradle` and `maven`: every spec class in a file is run once, and no shard fails because its files hold only helpers. For every Gradle and Maven project, shards now build in separate copies instead of one shared folder, counts are exact without any test logging set up, and a run with a name filter uses one shard, so no test runs twice. Kotlin Multiplatform projects (`jvmTest`, `commonTest`) are not supported yet.
 - A filtered `bun` run is no longer red when `FORCE_COLOR` makes bun color its output.
 - Fail-before says why a test file did not load when the error is not a plain `error:` line (such as the `SyntaxError` for a missing export), when bun colors its output, and on bun 1.5.
