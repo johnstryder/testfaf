@@ -64,6 +64,7 @@ import {
 import { odinPackagesOf } from "./odin.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
+import { filterReplacesFiles } from "./jvm.ts";
 import { extractJunit, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, parseJunit, REPORTS_TESTS } from "./test-report.ts";
 
 export interface TestOrchestratorService {
@@ -321,7 +322,7 @@ export const TestOrchestratorLive = Layer.effect(
             return { selected: selectedTests, result };
           }
 
-          const desiredShards = suite.supportsSharding
+          const desiredShards = suite.supportsSharding && !(req.filter !== undefined && filterReplacesFiles(runner))
             ? Math.max(
                 1,
                 Math.min(

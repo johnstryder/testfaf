@@ -15,6 +15,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Sharded runs in `all`, `affected` (reverse import-graph selection) and explicit `files` modes, with a content-addressed SQLite shard cache.
 - Pluggable isolation backends: `process`, `namespace` (Linux PID/mount namespaces) and `firecracker` (KVM microVM RAM snapshots).
 - Language adapters for 17 runners: `bun`, `vitest`, `jest`, `node-test`, `playwright`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec` and `phpunit`.
+- `minitest` runner for Ruby: `bin/rails test` in Rails apps (system tests left out, one shard because the tests share a database), and file-level sharding everywhere else.
 - Polyglot monorepo detection: `upload_test` reports every suite found in `detected.suites[]`.
 - Multi-language benchmark harness (`bun run bench:langs`) and recorded results in `BENCHMARKS.md`.
 - `cloudflare` isolation backend and Worker (`deploy/cloudflare/`), for running shards in your own Cloudflare account.
@@ -35,6 +36,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - `cypress` runner: end-to-end and component tests from `cypress.config.*`, sharded by spec file, without Cypress Cloud.
 - `deno` runner: Deno's built-in `deno test`, sharded by test file, with the flags and permissions of the project's own `test` task or `test.permissions`.
 - `odin-test` runner for Odin (`odin test`). A package with an `@(test)` procedure is what gets sharded, and `filter` takes exact test names, as `ODIN_TEST_NAMES` does.
+- `gleam` runner: detects `gleam.toml` and runs `gleam test` on the target it names, as one shard, in a build folder of its own. Counts are read from gleeunit, unitest and startest.
 - Registry metadata: `server.json` (MCP Registry), `glama.json`, `llms-install.md`, and a Claude Code plugin (`.claude-plugin/`) with a `testfaf` skill.
 - `tunit` runner for .NET projects that use TUnit, which `dotnet test --filter` cannot run: it failed on .NET 10, and ran every test in every shard before that. TUnit runs in one shard and spreads its tests over the cores itself.
 
@@ -47,6 +49,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 
 ### Fixed
 
+- Kotest projects run under `gradle` and `maven`: every spec class in a file is run once, and no shard fails because its files hold only helpers. For every Gradle and Maven project, shards now build in separate copies instead of one shared folder, counts are exact without any test logging set up, and a run with a name filter uses one shard, so no test runs twice. Kotlin Multiplatform projects (`jvmTest`, `commonTest`) are not supported yet.
 - A filtered `bun` run is no longer red when `FORCE_COLOR` makes bun color its output.
 - Fail-before says why a test file did not load when the error is not a plain `error:` line (such as the `SyntaxError` for a missing export), when bun colors its output, and on bun 1.5.
 - vitest runs with `--maxWorkers=1` inside a shard, cargo-nextest shards from a lockless archive, and Playwright gets the right detection priority.

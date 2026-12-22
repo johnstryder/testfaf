@@ -8,7 +8,17 @@ import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
 import { odinCommand, odinCounts, odinTestPackages } from "./odin.ts";
 import { besideTUnit, findTUnit, hasOtherDotnetTests, parseTUnit, tunitCommand } from "./tunit.ts";
+import {
+  isMinitestFile,
+  minitestCommand,
+  minitestFiles,
+  minitestMatchedNothing,
+  minitestSupportsSharding,
+  parseMinitest,
+} from "./minitest.ts";
+import { gleamCommand, gleamCounts, gleamFoundNoTests } from "./gleam.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
+import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
 export interface ShardCommand {
   readonly cmd: ReadonlyArray<string>;
@@ -25,7 +35,9 @@ export interface ParsedTestCounts {
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
   (runner === "pytest" && exitCode === 5) ||
-  (runner === "tunit" && exitCode === 8);
+  (runner === "tunit" && exitCode === 8) ||
+  (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
+  (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output)));
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -341,6 +353,9 @@ const isRspecTestFile = (rel: string): boolean => /_spec\.rb$/.test(rel);
 
 const isPhpUnitTestFile = (rel: string): boolean => /Test\.php$/.test(rel);
 
+/** gleeunit runs the `_test` functions of every Gleam and Erlang module under `test/`. */
+const isGleamTestFile = (rel: string): boolean => /^test\/.*\.(?:gleam|erl)$/.test(rel);
+
 const discoverTestsForRunner = (
   allFiles: ReadonlyArray<string>,
   kind: RunnerKind,
@@ -388,6 +403,8 @@ const discoverTestsForRunner = (
       return allFiles.filter(isDotnetTestFile);
     case "rspec":
       return allFiles.filter(isRspecTestFile);
+    case "minitest":
+      return minitestFiles(allFiles);
     case "phpunit":
       return allFiles.filter(isPhpUnitTestFile);
     case "deno":
@@ -395,6 +412,8 @@ const discoverTestsForRunner = (
     case "odin-test":
       // Only the sources tell: the detector reads them (`odinTestPackages`), and found none.
       return [];
+    case "gleam":
+      return allFiles.filter(isGleamTestFile);
   }
 };
 
@@ -403,14 +422,17 @@ const localBin = (rootDir: string, bin: string): string => {
   return Fs.existsSync(candidate) ? candidate : bin;
 };
 
-const supportsShardingFor = (kind: RunnerKind): boolean =>
+const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>): boolean =>
   kind !== "cargo-test" &&
   kind !== "zig-test" &&
   // One build, and ctest runs the tests side by side itself.
   kind !== "ctest" &&
   kind !== "gtest" &&
   // The same: one build, and TUnit runs its tests side by side.
-  kind !== "tunit";
+  kind !== "tunit" &&
+  (kind !== "minitest" || minitestSupportsSharding(allFiles)) &&
+  // The project's own test program runs everything.
+  kind !== "gleam";
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -450,12 +472,16 @@ const previewCommand = (kind: RunnerKind): string => {
       return "dotnet build && dotnet exec <test-dll>";
     case "rspec":
       return "bundle exec rspec <shard-files>";
+    case "minitest":
+      return "bin/rails test <files> | ruby -Ilib -Itest <shard-files>";
     case "phpunit":
       return "phpunit <shard-files>";
     case "deno":
       return "deno test <shard-files>";
     case "odin-test":
       return "odin test <shard-pkg>";
+    case "gleam":
+      return "gleam test";
   }
 };
 
@@ -470,7 +496,7 @@ const makeSuite = (
   confidence,
   reason,
   commandPreview: previewCommand(kind),
-  supportsSharding: supportsShardingFor(kind),
+  supportsSharding: supportsShardingFor(kind, allFiles),
   testFiles: explicitTests ?? discoverTestsForRunner(allFiles, kind),
 });
 
@@ -781,6 +807,11 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     );
   }
 
+  // Ruby / Minitest (beside RSpec when a repo has both: spec/ is RSpec's, test/ is Minitest's)
+  if (allFiles.some(isMinitestFile)) {
+    push(makeSuite("minitest", 0.93, "Found Ruby test files (test/**/*_test.rb / test_*.rb)", allFiles));
+  }
+
   // 15. PHP / PHPUnit
   const phpTests = allFiles.filter(isPhpUnitTestFile);
   if (
@@ -803,6 +834,12 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
   const odinPkgs = odinTestPackages(rootDir, allFiles);
   if (odinPkgs.length > 0) {
     push(makeSuite("odin-test", 0.93, "Found @(test) procedures in .odin files", allFiles, odinPkgs));
+  }
+
+  // 17. Gleam. Projects for the JavaScript target often have a bun.lock too, for their npm packages.
+  if (fileSet.has("gleam.toml")) {
+    const hasTests = allFiles.some(isGleamTestFile);
+    push(makeSuite("gleam", hasTests ? 0.97 : 0.9, "Found gleam.toml", allFiles));
   }
 
   // Sort by highest confidence first, breaking ties by more discovered test files
@@ -861,9 +898,6 @@ const detectRunnerSync = (
     suites,
   };
 };
-
-const jvmClassName = (rel: string): string =>
-  Path.posix.basename(rel).replace(/\.(?:java|kt|scala|groovy)$/, "");
 
 const cppStemName = (rel: string): string =>
   Path.posix.basename(rel).replace(/\.(?:c|cc|cpp|cxx)$/, "");
@@ -980,21 +1014,20 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) {
         cmd.push("--tests", filter);
       } else {
-        for (const f of files) {
-          cmd.push("--tests", `*${jvmClassName(f)}`);
-        }
+        for (const pattern of gradleTestPatterns(rootDir, files)) cmd.push("--tests", pattern);
       }
-      return { cmd, env };
+      return { cmd: jvmCommand("gradle", cmd, shardCount), env };
     }
     case "maven": {
       const bin = Fs.existsSync(Path.join(rootDir, "mvnw")) ? "./mvnw" : "mvn";
-      const cmd = [bin, "test", "-B"];
+      // A module with none of these classes passes: the second name is for Surefire before 3.0.
+      const cmd = [bin, "test", "-B", "-Dsurefire.failIfNoSpecifiedTests=false", "-DfailIfNoTests=false"];
       if (filter) {
         cmd.push(`-Dtest=${filter}`);
       } else if (files.length > 0) {
-        cmd.push(`-Dtest=${files.map(jvmClassName).join(",")}`);
+        cmd.push(`-Dtest=${mavenTestPatterns(rootDir, files).join(",")}`);
       }
-      return { cmd, env };
+      return { cmd: jvmCommand("maven", cmd, shardCount), env };
     }
     case "ctest":
     case "gtest": {
@@ -1041,6 +1074,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) cmd.push("-e", filter);
       return { cmd, env };
     }
+    case "minitest": {
+      const mt = minitestCommand({ rootDir, files, ...(filter !== undefined ? { filter } : {}) });
+      return { cmd: mt.cmd, env: { ...env, ...mt.env } };
+    }
     case "phpunit": {
       const vendorBin = Path.join(rootDir, "vendor", "bin", "phpunit");
       const bin = Fs.existsSync(vendorBin) ? vendorBin : "phpunit";
@@ -1052,6 +1089,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd: denoCommand(rootDir, files, filter), env: { ...env, DENO_NO_UPDATE_CHECK: "1" } };
     case "odin-test":
       return { cmd: odinCommand({ rootDir, packages: files, filter, threads: jobs / shardCount }), env };
+    case "gleam":
+      return { cmd: gleamCommand(filter !== undefined || !allFiles), env };
   }
 };
 
@@ -1124,26 +1163,9 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
 
-  if (runner === "maven") {
-    // e.g. "Tests run: 12, Failures: 1, Errors: 0, Skipped: 2"
-    const m = combined.match(
-      /Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)/,
-    );
-    if (m) {
-      const total = Number(m[1]);
-      const failed = Number(m[2]) + Number(m[3]);
-      const skipped = Number(m[4]);
-      return { passed: Math.max(0, total - failed - skipped), failed, skipped };
-    }
-  }
-
-  if (runner === "gradle") {
-    const passed = (combined.match(/\bPASSED\b/g) ?? []).length;
-    const failed = (combined.match(/\bFAILED\b/g) ?? []).length;
-    const skipped = (combined.match(/\bSKIPPED\b/g) ?? []).length;
-    if (passed || failed || skipped) {
-      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
-    }
+  if (runner === "gradle" || runner === "maven") {
+    const counts = parseJvmCounts(runner, combined, exitCode);
+    if (counts) return counts;
   }
 
   if (runner === "ctest") {
@@ -1212,6 +1234,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "deno") return parseDenoCounts(combined, exitCode);
+  if (runner === "minitest") return parseMinitest(combined, exitCode);
 
   if (runner === "phpunit") {
     if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
@@ -1226,6 +1249,12 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "odin-test") return odinCounts(combined, exitCode);
+  if (runner === "gleam") {
+    const counts = gleamCounts(combined);
+    // A test program without a summary is one test. A crash after the summary is still a failure.
+    if (!counts) return { passed: exitCode === 0 ? 1 : 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
+    return { ...counts, failed: counts.failed || (exitCode === 0 ? 0 : 1) };
+  }
 
   const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
   const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];

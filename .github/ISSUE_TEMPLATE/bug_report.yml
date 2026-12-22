@@ -52,9 +52,11 @@ body:
         - dotnet-test
         - tunit
         - rspec
+        - minitest
         - phpunit
         - deno
         - odin-test
+        - gleam
         - other / not runner-specific
     validations:
       required: true
