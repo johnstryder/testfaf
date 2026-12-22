@@ -9,7 +9,7 @@ import * as Layer from "effect/Layer";
 import type { RunnerKind } from "../src/schema.ts";
 import { makeWebHandler } from "../src/server.ts";
 import { ResultCache, SqliteResultCacheLive } from "../src/services/cache.ts";
-import { RunnerDetector, RunnerDetectorLive, type RunnerDetectorService } from "../src/services/detector.ts";
+import { matchedNoTests, RunnerDetector, RunnerDetectorLive, type RunnerDetectorService } from "../src/services/detector.ts";
 import { TestfafDb } from "../src/services/snapshot-store.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -123,6 +123,21 @@ describe("phpunit", () => {
       expect(parse("OK (2 tests, 2 assertions)\n\nNo tests executed!\n\nOK (1 test, 1 assertion)\nPHP Fatal error: x", 255)).toEqual({ passed: 3, failed: 1, skipped: 0 });
     });
   });
+});
+
+test("a filter that matches nothing in a shard is not a failure; a file that did not load is", () => {
+  const none = (body: string, exitCode = 1) => matchedNoTests("phpunit", `PHPUnit 13.5.5\n\n${body}\n`, exitCode);
+  expect(none("No tests executed!")).toBe(true);
+  expect(none("\x1b[30;43mNo tests executed!\x1b[0m")).toBe(true);
+  expect(none("There was 1 PHPUnit test runner deprecation:\n\n1) x\n\nNo tests executed!")).toBe(true);
+
+  expect(none("There was 1 PHPUnit error:\n\n1) PTest::testP\nThe data provider is invalid\n\nNo tests executed!", 2)).toBe(false);
+  expect(none('There was 1 PHPUnit test runner warning:\n\n1) No tests found in class "ETest".\n\nNo tests executed!')).toBe(false);
+  expect(none("There were 2 PHPUnit test runner warnings:\n\n1) x\n\nNo tests executed!")).toBe(false);
+  expect(none("No tests executed!\nPHP Fatal error: x", 255)).toBe(false);
+  // Started once per file: one had no match, another failed.
+  expect(none("No tests executed!\n\nFAILURES!\nTests: 1, Assertions: 1, Failures: 1.")).toBe(false);
+  expect(none("Class BaseTest declared in /p/BaseTest.php is abstract")).toBe(false);
 });
 
 describe("passes from before every file ran", () => {

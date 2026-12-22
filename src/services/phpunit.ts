@@ -67,13 +67,26 @@ export const phpunitCommand = (rootDir: string, files: ReadonlyArray<string>, fi
   return ["sh", "-c", EVERY_FILE, "sh", bin, filter ?? "", ...files];
 };
 
+const SUMMARY = /^(?:OK \((\d+) tests?, \d+ assertions?\)|Tests: (\d+), Assertions: \d+(.*)\.)\s*$/gm;
+const NO_TESTS = /^No tests executed!\s*$/m;
+
+/**
+ * A filter that matches nothing in the shard's files: PHPUnit 12+ then exits with 1, as do earlier
+ * ones with failOnEmptyTestSuite. A file that could not be loaded also ends this way, but is listed.
+ */
+export const phpunitMatchedNothing = (output: string, exitCode: number): boolean =>
+  exitCode === 1 &&
+  NO_TESTS.test(output) &&
+  output.match(SUMMARY) === null &&
+  !/^There (?:was|were) \d+ .*(?:error|warning)s?:\s*$/m.test(output);
+
 /** Counts from PHPUnit's summaries, one for each time it was started, or null when it printed none. */
 export const parsePhpunitCounts = (
   output: string,
   exitCode: number,
 ): { readonly passed: number; readonly failed: number; readonly skipped: number } | null => {
-  const summaries = [...output.matchAll(/^(?:OK \((\d+) tests?, \d+ assertions?\)|Tests: (\d+), Assertions: \d+(.*)\.)\s*$/gm)];
-  if (summaries.length === 0 && !/^No tests executed!\s*$/m.test(output)) return null;
+  const summaries = [...output.matchAll(SUMMARY)];
+  if (summaries.length === 0 && !NO_TESTS.test(output)) return null;
   let total = 0;
   let failed = 0;
   let skipped = 0;

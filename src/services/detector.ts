@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer";
 import { STORYBOOK_REPORTER, storyTestFiles } from "./storybook.ts";
 import { cppCommand } from "./cpp.ts";
 import { isRstestTestFile, parseRstestCounts, RSTEST_CONFIG, rstestArgs, rstestMatchesExactly } from "./rstest.ts";
-import { parsePhpunitCounts, phpunitCommand } from "./phpunit.ts";
+import { parsePhpunitCounts, phpunitCommand, phpunitMatchedNothing } from "./phpunit.ts";
 import { parsePestOutput, pestCommand, pestFoundNoTests, pestTestFiles, usesPest } from "./pest.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { discoverMaestroFlows, maestroCommand, maestroMatchedNothing, parseMaestroCounts } from "./maestro.ts";
@@ -48,6 +48,7 @@ export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: num
   (runner === "maestro" && exitCode !== 0 && maestroMatchedNothing(output)) ||
   (runner === "pytest" && exitCode === 5) ||
   (runner === "tunit" && exitCode === 8) ||
+  (runner === "phpunit" && phpunitMatchedNothing(Bun.stripANSI(output), exitCode)) ||
   (runner === "pest" && exitCode !== 0 && pestFoundNoTests(Bun.stripANSI(output))) ||
   (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
   (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output))) ||
