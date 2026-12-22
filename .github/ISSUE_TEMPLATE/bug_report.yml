@@ -58,6 +58,8 @@ body:
         - odin-test
         - gleam
         - roc-test
+        - dart-test
+        - flutter-test
         - other / not runner-specific
     validations:
       required: true
