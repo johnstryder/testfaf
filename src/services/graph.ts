@@ -24,7 +24,7 @@ export interface DependencyGraphService {
 
   /**
    * The **boundary tests** of a suite: tests that may reach the code over a process or network
-   * boundary, which no import shows. Every Playwright test; a JS/TS or Python test that uses the
+   * boundary, which no import shows. Every Playwright or Cypress test; a JS/TS or Python test that uses the
    * network itself or through a helper only tests use; and any test marked `@testfaf-boundary`
    * (directly or in such a helper). A pass of one may depend on something outside the workspace.
    */
@@ -342,7 +342,7 @@ const boundaryTestsSync = (
   runner: RunnerKind,
   allTests: ReadonlyArray<string>,
 ): Array<string> => {
-  if (runner === "playwright") return [...allTests];
+  if (runner === "playwright" || runner === "cypress") return [...allTests];
   if (GRAPH_RUNNERS.has(runner)) return jsBoundaryTests(buildGraph(rootDir), allTests);
   if (runner === "pytest") return pyBoundaryTests(rootDir, allTests);
   return markedTests(rootDir, allTests);

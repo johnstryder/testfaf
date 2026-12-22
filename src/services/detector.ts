@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { cppCommand } from "./cpp.ts";
+import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
 export interface ShardCommand {
@@ -345,6 +346,9 @@ const discoverTestsForRunner = (
       const e2e = allFiles.filter(isPlaywrightTestFile);
       return e2e.length > 0 ? e2e : allFiles.filter(isJsTestFile);
     }
+    case "cypress":
+      // Only reached without a cypress.config.*; with one, `cypressSpecs` finds the files.
+      return allFiles.filter((f) => /\.cy\.[jt]sx?$/.test(f));
     case "bun":
     case "vitest":
     case "jest":
@@ -404,6 +408,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "vitest run <shard-files>";
     case "playwright":
       return "playwright test <shard-files>";
+    case "cypress":
+      return "cypress run --spec <shard-files>";
     case "jest":
       return "jest --runInBand <shard-files>";
     case "node-test":
@@ -455,7 +461,11 @@ const makeSuite = (
  * test suites ordered from highest confidence / primary suite to secondary suites.
  */
 const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
-  const allFiles = walkFiles(rootDir);
+  const everyFile = walkFiles(rootDir);
+  const cypress = cypressSpecs(rootDir, everyFile);
+  // Cypress specs can be named like another runner's tests (`cypress/e2e/a.spec.ts`).
+  const cypressFiles = new Set(cypress?.files);
+  const allFiles = everyFile.filter((f) => !cypressFiles.has(f));
   const fileSet = new Set(allFiles);
   const pkg = readPackageJson(rootDir);
   const testScript = pkg?.scripts?.test ?? "";
@@ -559,6 +569,23 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
           : "Found Playwright E2E specs / @playwright/test",
         allFiles,
         pwFiles.length > 0 ? pwFiles : undefined,
+      ),
+    );
+  }
+
+  // Cypress E2E and component tests
+  if (cypress) {
+    const hasUnitRunner =
+      seen.has("vitest") || seen.has("jest") || seen.has("node-test") || testScript.includes("bun test");
+    push(
+      makeSuite(
+        "cypress",
+        hasUnitRunner ? 0.94 : 0.98,
+        cypress.exact
+          ? "Found root cypress.config.*"
+          : "Found root cypress.config.*; its specPattern could not be read, so Cypress' default is used",
+        everyFile,
+        cypress.files,
       ),
     );
   }
@@ -843,6 +870,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) cmd.push("-g", filter);
       return { cmd, env };
     }
+    case "cypress": {
+      const cmd = cypressCommand({ rootDir, bin: localBin(rootDir, "cypress"), files, filter });
+      return { cmd, env };
+    }
     case "jest": {
       const cmd = [localBin(rootDir, "jest"), "--runInBand", ...files];
       if (filter) cmd.push("-t", filter);
@@ -1084,6 +1115,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
       return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
     }
   }
+
+  if (runner === "cypress") return parseCypressCounts(combined, exitCode);
 
   if (runner === "dotnet-test") {
     // A filter that matches nothing, or an assembly without tests, ends with exit code 0.

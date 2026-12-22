@@ -39,6 +39,7 @@ body:
         - jest
         - node-test
         - playwright
+        - cypress
         - pytest
         - cargo-nextest
         - cargo-test

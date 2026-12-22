@@ -23,7 +23,7 @@ const DISABLED =
 const ASSERTION = /(?<![.\w$])(?:expect\s*(?:\.\s*soft\s*)?\(|assert(?:\s*\.\s*[A-Za-z_$][\w$]*)?\s*\()/g;
 
 /** Drops `//` and block comments, so a commented-out test or assertion is not counted. Strings are left alone. */
-const stripComments = (src: string): string =>
+export const stripComments = (src: string): string =>
   src.replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (m, str) =>
     str ?? "",
   );
@@ -52,7 +52,7 @@ export const countJsTest = (src: string): JsTestCounts => {
 };
 
 const TEST_CONFIG =
-  /(?:^|\/)(?:(?:jest|vitest|playwright|vite)\.config\.[cm]?[jt]s|bunfig\.toml|conftest\.py|pytest\.ini|tox\.ini|\.mocharc\.[\w.]+|nextest\.toml)$/;
+  /(?:^|\/)(?:(?:jest|vitest|playwright|cypress|vite)\.config\.[cm]?[jt]s|bunfig\.toml|conftest\.py|pytest\.ini|tox\.ini|\.mocharc\.[\w.]+|nextest\.toml)$/;
 const TEST_DIR = /(?:^|\/)(?:tests?|__tests__|__mocks__|__snapshots__|fixtures|testdata|spec)\//;
 
 /** A test file, test config, snapshot, or anything under a test folder. */

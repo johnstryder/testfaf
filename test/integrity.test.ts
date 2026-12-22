@@ -47,6 +47,7 @@ test("test support files: tests, test config, snapshots and test folders, but no
     "vitest.config.ts",
     "jest.config.js",
     "playwright.config.mts",
+    "cypress.config.ts",
     "bunfig.toml",
     "src/__snapshots__/add.test.ts.snap",
     "test/helpers.ts",
