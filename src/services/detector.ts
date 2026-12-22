@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import { cppCommand } from "./cpp.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
+import { odinCommand, odinCounts, odinTestPackages } from "./odin.ts";
 import { besideTUnit, findTUnit, hasOtherDotnetTests, parseTUnit, tunitCommand } from "./tunit.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
@@ -391,6 +392,9 @@ const discoverTestsForRunner = (
       return allFiles.filter(isPhpUnitTestFile);
     case "deno":
       return allFiles.filter(isDenoTestFile);
+    case "odin-test":
+      // Only the sources tell: the detector reads them (`odinTestPackages`), and found none.
+      return [];
   }
 };
 
@@ -450,6 +454,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "phpunit <shard-files>";
     case "deno":
       return "deno test <shard-files>";
+    case "odin-test":
+      return "odin test <shard-pkg>";
   }
 };
 
@@ -793,6 +799,12 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     );
   }
 
+  // 16. Odin
+  const odinPkgs = odinTestPackages(rootDir, allFiles);
+  if (odinPkgs.length > 0) {
+    push(makeSuite("odin-test", 0.93, "Found @(test) procedures in .odin files", allFiles, odinPkgs));
+  }
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -1038,6 +1050,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     }
     case "deno":
       return { cmd: denoCommand(rootDir, files, filter), env: { ...env, DENO_NO_UPDATE_CHECK: "1" } };
+    case "odin-test":
+      return { cmd: odinCommand({ rootDir, packages: files, filter, threads: jobs / shardCount }), env };
   }
 };
 
@@ -1210,6 +1224,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
       return { passed: Math.max(0, total - failed), failed, skipped: 0 };
     }
   }
+
+  if (runner === "odin-test") return odinCounts(combined, exitCode);
 
   const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
   const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];

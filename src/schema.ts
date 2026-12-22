@@ -21,6 +21,7 @@ export const RunnerKind = Schema.Literals([
   "rspec",
   "phpunit",
   "deno",
+  "odin-test",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
 
