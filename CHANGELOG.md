@@ -33,6 +33,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 
 - `run_test` reports `failedTests`, the ids of the tests that failed, on the run and on each suite. vitest and pytest now write per-test results to `shards[].tests` too, as bun already did, so they show up there as well.
 - `mojo` runner: `test_*.mojo` and `*_test.mojo` files, each run with `mojo run`, sharded by file. It uses the Mojo in the project's `.pixi` or `.venv` before one on `PATH`, and the import folders its pixi tasks pass with `-I`. A `.pixi` folder is now linked into revisions, as `.venv` is.
+- `cypress` runner: end-to-end and component tests from `cypress.config.*`, sharded by spec file, without Cypress Cloud.
 - Registry metadata: `server.json` (MCP Registry), `glama.json`, `llms-install.md`, and a Claude Code plugin (`.claude-plugin/`) with a `testfaf` skill.
 
 ### Changed

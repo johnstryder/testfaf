@@ -7,7 +7,7 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | Tier | Ecosystem | Runners | Sharding Strategy | Status |
 |---|---|---|---|---|
 | **Tier 1** *(Agent core)* | **JS / TS** | `bun`, `vitest`, `jest`, `node-test` | File-level + reverse import graph (the only runners `affected` narrows today) | **Adapter + Firecracker Bun VM live** |
-| **Tier 1** *(E2E)* | **Browser E2E** | `playwright` | File-level + warm Chromium snapshot | **Adapter live**; Chromium VM next |
+| **Tier 1** *(E2E)* | **Browser E2E** | `playwright`, `cypress` ([notes](#cypress)) | File-level + warm Chromium snapshot | **Adapters live**; Chromium VM next |
 | **Tier 1** *(AI/Backend)* | **Python** | `pytest` | File-level; `affected` runs all tests (runtime tracing proposed) | **Adapter live**; Python/`uv` VM next |
 | **Tier 2** *(Systems)* | **Rust** | `cargo-nextest`, `cargo-test` | Native `--partition count:i/n` | **Adapter live**; Rust VM next |
 | **Tier 2** *(Backend)* | **Go** | `go-test` | Package-level (`./pkg/...`) | **Adapter live**; Go VM next |
@@ -19,6 +19,16 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 ## 2. Polyglot Monorepo Detection (Live)
 
 Real repos (e.g., **PostHog**, **Cal.com**, **Next.js**) mix multiple runners in one repo. `upload_test` returns every suite found in `detected.suites[]`, and `run_test` accepts `runner: "<kind>"` to target any discovered suite cleanly.
+
+### Cypress
+
+E2E and component tests run in one `cypress` suite, found from a `cypress.config.*` in the top folder (Cypress 10 or later).
+
+- **Specs** come from the `specPattern` and `excludeSpecPattern` written in the config, or Cypress' defaults. A pattern built by code is not read; the suite's `reason` then says the default is used.
+- **The Cypress binary** is a separate download. Run `npx cypress install` on the machine that runs the tests, as the same user (or set `CYPRESS_CACHE_FOLDER` for both). Linux also needs Xvfb, unless `DISPLAY` is set. The Firecracker and Cloudflare images have neither.
+- **The app under test:** testfaf does not start it. Start it first (all shards share it), or start one per shard in `setupNodeEvents` on a port of its own, e.g. `4000 + Number(process.env.TESTFAF_SHARD_INDEX ?? 0)`, and set `baseUrl` to match.
+- **Screenshots, videos and downloads** go to a folder that is deleted after the shard. Read downloads from `Cypress.config("downloadsFolder")`, not `cypress/downloads`.
+- **`filter`** fails the suite: Cypress cannot pick tests by name. Pass spec files instead.
 
 ## 3. Stateful Service & Environment Snapshots (Roadmap)
 
