@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { RunnerKind } from "../schema.ts";
 import { walkFiles } from "./detector.ts";
+import { storybookConfigDirs } from "./storybook.ts";
 
 export interface DependencyGraphService {
   /**
@@ -24,7 +25,7 @@ export interface DependencyGraphService {
 
   /**
    * The **boundary tests** of a suite: tests that may reach the code over a process or network
-   * boundary, which no import shows. Every Playwright or Cypress test; a JS/TS or Python test that uses the
+   * boundary, which no import shows. Every Playwright or Cypress test and Maestro flow; a JS/TS or Python test that uses the
    * network itself or through a helper only tests use; and any test marked `@testfaf-boundary`
    * (directly or in such a helper). A pass of one may depend on something outside the workspace.
    */
@@ -345,7 +346,7 @@ const boundaryTestsSync = (
   runner: RunnerKind,
   allTests: ReadonlyArray<string>,
 ): Array<string> => {
-  if (runner === "playwright" || runner === "cypress") return [...allTests];
+  if (runner === "playwright" || runner === "cypress" || runner === "maestro") return [...allTests];
   if (GRAPH_RUNNERS.has(runner) || runner === "deno") return jsBoundaryTests(buildGraph(rootDir), allTests);
   if (runner === "pytest") return pyBoundaryTests(rootDir, allTests);
   return markedTests(rootDir, allTests);
@@ -367,8 +368,11 @@ const selectAffectedSync = (
 
   const allFiles = walkFiles(rootDir);
   const present = new Set(allFiles);
+  // Storybook loads its config folder (preview.ts and the like) before every story.
+  const storybookDirs = storybookConfigDirs(rootDir, allFiles);
+  const loadedByRunner = (f: string) => LOADED_BY_RUNNER.test(f) || storybookDirs.some((d) => f.startsWith(`${d}/`));
   for (const file of changedFiles) {
-    if (GLOBAL_INVALIDATORS.has(Path.posix.basename(file)) || LOADED_BY_RUNNER.test(file)) {
+    if (GLOBAL_INVALIDATORS.has(Path.posix.basename(file)) || loadedByRunner(file)) {
       return everything(`Project-wide file changed (${file})`);
     }
     if (!present.has(file)) return everything(`${file} was deleted or is not traced`);
@@ -384,12 +388,14 @@ const selectAffectedSync = (
     }
     // A config file, or a setup file it names, runs before every test, even if a test imports it too.
     const entry = [...reached].find(
-      (f) => !testSet.has(f) && (LOADED_BY_RUNNER.test(f) || CONFIG_FILE.test(f) || namedInConfig(configText, f)),
+      (f) => !testSet.has(f) && (loadedByRunner(f) || CONFIG_FILE.test(f) || namedInConfig(configText, f)),
     );
     if (entry) return everything(`${file} is used by ${entry}, which the test config loads`);
   }
 
-  const affected = dependentsIn(graph, [...changedFiles, ...graph.unclear]);
+  // A test the graph cannot read (Button.stories.svelte) may import anything.
+  const unreadable = allTests.filter((t) => !CODE_FILE.test(t));
+  const affected = dependentsIn(graph, [...changedFiles, ...graph.unclear, ...unreadable]);
   // A boundary test may reach any source file over the network, so it runs for any source change.
   const boundary = changedFiles.some((f) => !testSet.has(f))
     ? jsBoundaryTests(graph, allTests).filter((t) => !affected.has(t))

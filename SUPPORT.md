@@ -1,6 +1,6 @@
 # `testfaf` Supported Test Suites, Languages & Snapshot Systems
 
-Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **30 runners** and **polyglot monorepos** out of the box.
+Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **31 runners** and **polyglot monorepos** out of the box.
 
 ## 1. Languages & Test Runners
 
@@ -9,6 +9,7 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | **Tier 1** *(Agent core)* | **JS / TS** | `bun`, `vitest`, `jest`, `node-test` | File-level + reverse import graph (the only runners `affected` narrows today) | **Adapter + Firecracker Bun VM live** |
 | **Tier 1** *(Agent core)* | **Deno** | `deno` (`deno test`) | File-level; `affected` runs all tests (type-only imports are not traced). Permissions come from the `test` task or `test.permissions` | **Adapter live**; Deno VM next |
 | **Tier 1** *(E2E)* | **Browser E2E** | `playwright`, `cypress` ([notes](#cypress)) | File-level + warm Chromium snapshot | **Adapters live**; Chromium VM next |
+| **Tier 1** *(E2E)* | **Maestro (web flows)** | `maestro` | File-level; 1 shard when `config.yaml` sets an `executionOrder` | **Adapter live**, `process` isolation only (`namespace` runs as root, where Chrome refuses to start). Needs Maestro, Java 17+ and Chrome, and the app already running. Mobile flows need a device and are not run |
 | **Tier 1** *(AI/Backend)* | **Python** | `pytest` | File-level; `affected` runs all tests (runtime tracing proposed) | **Adapter live**; Python/`uv` VM next |
 | **Tier 2** *(Systems)* | **Rust** | `cargo-nextest`, `cargo-test` | Native `--partition count:i/n` | **Adapter live**; Rust VM next |
 | **Tier 2** *(Backend)* | **Go** | `go-test` | Package-level (`./pkg/...`) | **Adapter live**; Go VM next |
@@ -23,6 +24,8 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | **Tier 3** *(Ecosystems)* | **MoonBit** | `moonbit` (`moon test`, needs `moon.mod` or `moon.work` in the top folder) | Package-level; runs on the module's `preferred_target`, else moon's default backend | **Adapter live**; VM next |
 | **Tier 3** *(Ecosystems)* | **Elixir** | `exunit` (`mix test`) | File-level, umbrellas under `apps/` included; `affected` runs all tests | **Adapter live**; VM next |
 | **Tier 3** *(Ecosystems)* | **Mojo** | `mojo` (`TestSuite` files, each run with `mojo run`) | File-level; `affected` runs all tests | **Adapter live** |
+
+**Storybook** stories run under the `vitest` runner, through [`@storybook/addon-vitest`](https://storybook.js.org/docs/writing-tests/integrations/vitest-addon) (tested with Storybook 10 and 11; it needs a Vite builder). testfaf finds them from the `stories` globs in your Storybook config when the root vitest config, or a project config it names, uses the addon's plugin. The machine that runs the shards needs the Playwright browser installed (`npx playwright install chromium`). The older `@storybook/test-runner`, which needs a running Storybook, is not supported.
 
 ## 2. Polyglot Monorepo Detection (Live)
 

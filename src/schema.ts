@@ -5,6 +5,7 @@ export const RunnerKind = Schema.Literals([
   "vitest",
   "playwright",
   "cypress",
+  "maestro",
   "jest",
   "node-test",
   "pytest",
