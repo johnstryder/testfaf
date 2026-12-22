@@ -23,6 +23,8 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | **Tier 3** *(Ecosystems)* | **MoonBit** | `moonbit` (`moon test`, needs `moon.mod` or `moon.work` in the top folder) | Package-level; runs on the module's `preferred_target`, else moon's default backend | **Adapter live**; VM next |
 | **Tier 3** *(Ecosystems)* | **Elixir** | `exunit` (`mix test`) | File-level, umbrellas under `apps/` included; `affected` runs all tests | **Adapter live**; VM next |
 
+**Storybook** stories run under the `vitest` runner, through [`@storybook/addon-vitest`](https://storybook.js.org/docs/writing-tests/integrations/vitest-addon) (tested with Storybook 10 and 11; it needs a Vite builder). testfaf finds them from the `stories` globs in your Storybook config when the root vitest config, or a project config it names, uses the addon's plugin. The machine that runs the shards needs the Playwright browser installed (`npx playwright install chromium`). The older `@storybook/test-runner`, which needs a running Storybook, is not supported.
+
 ## 2. Polyglot Monorepo Detection (Live)
 
 Real repos (e.g., **PostHog**, **Cal.com**, **Next.js**) mix multiple runners in one repo. `upload_test` returns every suite found in `detected.suites[]`, and `run_test` accepts `runner: "<kind>"` to target any discovered suite cleanly.

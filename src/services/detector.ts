@@ -4,6 +4,7 @@ import { parseSwiftOutput, swiftCommand, swiftSelection, swiftTestFiles } from "
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { STORYBOOK_REPORTER, storyTestFiles } from "./storybook.ts";
 import { cppCommand } from "./cpp.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
@@ -211,6 +212,9 @@ const isJsTestFile = (rel: string): boolean =>
   /(?:^|\/)(?:__tests__\/.*\.(?:ts|tsx|js|jsx|mts|mjs|cts|cjs)|.*\.(?:test|spec)\.(?:ts|tsx|js|jsx|mts|mjs|cts|cjs))$/.test(
     rel,
   );
+
+/** A file only Storybook's config makes a test. Its `stories` globs may use any name. */
+const isStoryFile = (rel: string): boolean => /\.stor(?:y|ies)\.\w+$/.test(rel) || !isJsTestFile(rel);
 
 const isPlaywrightTestFile = (rel: string): boolean =>
   /(?:^|\/)(?:e2e|playwright|tests-e2e|__checks__)\/.*\.(?:spec|test)\.(?:ts|js)$/.test(
@@ -534,7 +538,7 @@ const makeSuite = (
  * Polyglot suite detector: scans the workspace once and returns ALL detected
  * test suites ordered from highest confidence / primary suite to secondary suites.
  */
-const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
+const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<DetectedSuite> => {
   const found = walkFiles(rootDir);
   // Hex packages bring their own C, Rust or Erlang sources, which are not suites of this project.
   const isMixProject = found.includes("mix.exs");
@@ -912,6 +916,26 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     return b.testFiles.length - a.testFiles.length;
   });
 
+  // Storybook stories run as vitest tests.
+  const vitestAt = suites.findIndex((s) => s.kind === "vitest");
+  const stories = vitestAt < 0 ? [] : storyTestFiles(rootDir, allFiles);
+  if (stories.length > 0) {
+    const vitest = suites[vitestAt]!;
+    // When another runner owns the unit tests, vitest is here for the stories. Listing the unit
+    // tests too would make the suites overlap, and a run would then leave the stories out.
+    const outranked = suites.slice(0, vitestAt).some((s) => s.kind === "jest" || s.kind === "bun" || s.kind === "node-test");
+    const units = !outranked
+      ? vitest.testFiles
+      : override === "vitest"
+        ? vitest.testFiles.filter((f) => /["']vitest["']/.test(readText(Path.join(rootDir, f)) ?? ""))
+        : [];
+    suites[vitestAt] = {
+      ...vitest,
+      reason: `${vitest.reason}, with Storybook stories`,
+      testFiles: [...new Set([...units, ...stories])].sort(),
+    };
+  }
+
   if (suites.length === 0) {
     suites.push(
       makeSuite(
@@ -930,7 +954,7 @@ const detectRunnerSync = (
   rootDir: string,
   override?: RunnerKind,
 ): DetectedRunner => {
-  const suites = detectAllSuitesSync(rootDir);
+  const suites = detectAllSuitesSync(rootDir, override);
 
   if (override) {
     const matched = suites.find((s) => s.kind === override);
@@ -1011,6 +1035,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "vitest": {
       // The default reporter prints each file's time, even when vitest thinks an agent is reading.
       const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", "--reporter=default", ...files];
+      if (files.some(isStoryFile)) cmd.push(`--reporter=${STORYBOOK_REPORTER}`);
       if (filter) cmd.push("-t", filter);
       // A second reporter: the default one still prints the per-file times.
       return { cmd: withJunitOnStdout(cmd, '--reporter=junit --outputFile.junit="$f"'), env };
@@ -1197,6 +1222,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "vitest" || runner === "jest") {
+    // vitest's summary when no file had a test, e.g. stories all tagged "!test".
+    if (/^\s*Tests\s+no tests\s*$/m.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
     // The last such line is the summary; tests can print lines that look alike.
     const testsLine = [...combined.matchAll(/^\s*Tests:?\s+(\d+ [^\n]+)$/gm)].at(-1)?.[1] ?? combined;
     const passed = Number(testsLine.match(/(\d+)\s+passed/i)?.[1] ?? 0);

@@ -37,6 +37,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Contributor docs: `CONTRIBUTING.md`, this changelog, issue and pull request templates, `CODE_OF_CONDUCT.md` and `SECURITY.md`.
 - Roc: the `roc-test` runner runs the `expect`s in `.roc` files (Roc 0.1.0 or later) and counts a module that several files import once.
 
+- Storybook stories run as tests under the `vitest` runner when the project uses `@storybook/addon-vitest`: discovery from the Storybook config, sharding, `affected` and per-test results.
 - `run_test` reports `failedTests`, the ids of the tests that failed, on the run and on each suite. vitest and pytest now write per-test results to `shards[].tests` too, as bun already did, so they show up there as well.
 - `cypress` runner: end-to-end and component tests from `cypress.config.*`, sharded by spec file, without Cypress Cloud.
 - `deno` runner: Deno's built-in `deno test`, sharded by test file, with the flags and permissions of the project's own `test` task or `test.permissions`.
