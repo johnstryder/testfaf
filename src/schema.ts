@@ -22,6 +22,7 @@ export const RunnerKind = Schema.Literals([
   "phpunit",
   "deno",
   "odin-test",
+  "gleam",
   "mojo",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
