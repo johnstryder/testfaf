@@ -31,6 +31,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Property-based oracles in `oracles/` (`bun run test:oracles`) for affected-mode selection, the cache, edits, C++ runs and runs in which no test ran.
 - Docs: `AGENT.md` (setup guide for coding agents), `SUPPORT.md` (language and snapshot matrix), `docs/GLOSSARY.md`, and design explorations in `docs/explore/` (flake quarantine, shard balancing, E2E selection, fail-before/pass-after, test weakening). ([#16](https://github.com/johnstryder/testfaf/pull/16), [#17](https://github.com/johnstryder/testfaf/pull/17), [#18](https://github.com/johnstryder/testfaf/pull/18), [#19](https://github.com/johnstryder/testfaf/pull/19), [#21](https://github.com/johnstryder/testfaf/pull/21))
 - Contributor docs: `CONTRIBUTING.md`, this changelog, issue and pull request templates, `CODE_OF_CONDUCT.md` and `SECURITY.md`.
+- Roc: the `roc-test` runner runs the `expect`s in `.roc` files (Roc 0.1.0 or later) and counts a module that several files import once.
 
 - `run_test` reports `failedTests`, the ids of the tests that failed, on the run and on each suite. vitest and pytest now write per-test results to `shards[].tests` too, as bun already did, so they show up there as well.
 - `mojo` runner: `test_*.mojo` and `*_test.mojo` files, each run with `mojo run`, sharded by file. It uses the Mojo in the project's `.pixi` or `.venv` before one on `PATH`, and the import folders its pixi tasks pass with `-I`. A `.pixi` folder is now linked into revisions, as `.venv` is.

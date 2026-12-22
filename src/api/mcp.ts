@@ -70,6 +70,7 @@ const MCP_TOOLS = [
             "deno",
             "odin-test",
             "gleam",
+            "roc-test",
             "mojo",
           ],
         },
