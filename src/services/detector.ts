@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { cppCommand } from "./cpp.ts";
+import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutput } from "./mojo.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
 export interface ShardCommand {
@@ -126,6 +127,7 @@ const IGNORED_DIRS = new Set([
   "coverage",
   ".venv",
   "venv",
+  ".pixi",
   "__pycache__",
   "target",
   ".gradle",
@@ -381,6 +383,8 @@ const discoverTestsForRunner = (
       return allFiles.filter(isRspecTestFile);
     case "phpunit":
       return allFiles.filter(isPhpUnitTestFile);
+    case "mojo":
+      return allFiles.filter(isMojoTestFile);
   }
 };
 
@@ -432,6 +436,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "bundle exec rspec <shard-files>";
     case "phpunit":
       return "phpunit <shard-files>";
+    case "mojo":
+      return "mojo run <each-shard-file>";
   }
 };
 
@@ -732,6 +738,21 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     );
   }
 
+  // 16. Mojo. Below pytest (0.9 or more) in a repo that also has Python tests.
+  const mojoTests = mojoTestFiles(rootDir, allFiles);
+  const usesMojo = declaresMojo(rootDir);
+  if (mojoTests.length > 0 || (usesMojo && suites.length === 0)) {
+    push(
+      makeSuite(
+        "mojo",
+        usesMojo && pyTests.length === 0 ? 0.95 : 0.88,
+        usesMojo ? "Found a Mojo dependency (pixi.toml / mojoproject.toml / pyproject.toml)" : "Found test_*.mojo files",
+        allFiles,
+        mojoTests,
+      ),
+    );
+  }
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -952,6 +973,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) cmd.push("--filter", filter);
       return { cmd, env };
     }
+    case "mojo":
+      return { cmd: mojoCommand({ rootDir, files, filter }), env };
   }
 };
 
@@ -961,6 +984,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   stderr,
   exitCode,
 ) => {
+  if (runner === "mojo") return parseMojoOutput(Bun.stripANSI(stdout), Bun.stripANSI(stderr), exitCode);
+
   const combined = Bun.stripANSI(`${stdout}\n${stderr}`);
 
   if (runner === "node-test") {

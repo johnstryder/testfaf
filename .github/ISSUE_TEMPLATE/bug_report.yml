@@ -51,6 +51,7 @@ body:
         - dotnet-test
         - rspec
         - phpunit
+        - mojo
         - other / not runner-specific
     validations:
       required: true

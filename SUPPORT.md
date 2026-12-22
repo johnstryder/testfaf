@@ -14,6 +14,7 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | **Tier 2** *(Enterprise)* | **Java / Kotlin** | `gradle`, `maven` (JUnit/TestNG) | `--tests` / `-Dtest=` class sharding | **Adapter live**; warm JVM VM next |
 | **Tier 2** *(Native)* | **C / C++** | `ctest` (CMake), `gtest` (GoogleTest) | `-R` regex / `--gtest_filter=` sharding | **Adapter live**; C/C++ VM next |
 | **Tier 3** *(Ecosystems)* | **Zig / .NET / Ruby / PHP** | `zig-test`, `dotnet-test`, `rspec`, `phpunit` | Filter / file-level sharding | **Adapters live**; VMs next |
+| **Tier 3** *(Ecosystems)* | **Mojo** | `mojo` (`TestSuite` files, each run with `mojo run`) | File-level; `affected` runs all tests | **Adapter live** |
 
 ## 2. Polyglot Monorepo Detection (Live)
 
