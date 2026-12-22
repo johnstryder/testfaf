@@ -356,6 +356,8 @@ export const cloneDirFast = (
     Fs.mkdirSync(dstDir, { recursive: true });
     for (const entry of Fs.readdirSync(srcDir, { withFileTypes: true })) {
       if (SKIP_COPY_ENTRIES.has(entry.name)) continue;
+      // SwiftPM's build folder: it can't be used from another path, and testfaf builds in its own.
+      if (entry.name === ".build" && Fs.existsSync(Path.join(srcDir, "Package.swift"))) continue;
       const src = Path.join(srcDir, entry.name);
       const dst = Path.join(dstDir, entry.name);
       if (entry.isSymbolicLink()) {

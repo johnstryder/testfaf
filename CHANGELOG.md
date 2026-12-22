@@ -19,6 +19,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Dart (`dart-test`) and Flutter (`flutter-test`) adapters for the package in the top folder. Packages are resolved once per revision. Dart shards by file; Flutter runs as one shard with `-j`.
 - `moonbit` runner (`moon test`): sharded by package, for single modules and `moon.work` workspaces.
 - Polyglot monorepo detection: `upload_test` reports every suite found in `detected.suites[]`.
+- `swift-test` runner for Swift packages on Linux, covering Swift Testing and XCTest. The package is built once per revision, and every test runs in exactly one shard.
 - Multi-language benchmark harness (`bun run bench:langs`) and recorded results in `BENCHMARKS.md`.
 - `cloudflare` isolation backend and Worker (`deploy/cloudflare/`), for running shards in your own Cloudflare account.
 - Optional bearer auth on `/v0/*` and `/mcp` via `TESTFAF_API_TOKEN`.

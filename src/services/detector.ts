@@ -1,5 +1,6 @@
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { parseSwiftOutput, swiftCommand, swiftSelection, swiftTestFiles } from "./swift.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -149,6 +150,7 @@ const IGNORED_DIRS = new Set([
   "__pycache__",
   "target",
   ".gradle",
+  ".build",
   "bin",
   "obj",
   "vendor",
@@ -399,6 +401,8 @@ const discoverTestsForRunner = (
     case "ctest":
     case "gtest":
       return allFiles.filter(isCppTestFile);
+    case "swift-test":
+      return allFiles.filter((f) => /(?:^|\/)Tests\/.*\.swift$/.test(f));
     case "zig-test":
       return allFiles.filter(isZigTestFile);
     case "dotnet-test":
@@ -476,6 +480,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "cmake --build && ctest --output-on-failure";
     case "gtest":
       return "cmake --build && <gtest-bin>";
+    case "swift-test":
+      return "swift test --filter <shard-tests>";
     case "zig-test":
       return "zig build test";
     case "dotnet-test":
@@ -792,6 +798,11 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     );
   }
 
+  // Swift packages (SwiftPM)
+  if (fileSet.has("Package.swift")) {
+    push(makeSuite("swift-test", 0.95, "Found Package.swift", allFiles, swiftTestFiles(rootDir, allFiles)));
+  }
+
   // 12. Zig
   if (fileSet.has("build.zig") || fileSet.has("build.zig.zon")) {
     push(makeSuite("zig-test", 0.95, "Found build.zig", allFiles));
@@ -1074,6 +1085,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
         env,
       };
     }
+    case "swift-test": {
+      const suite = allFiles ? swiftTestFiles(rootDir, walkFiles(rootDir)) : null;
+      return { cmd: swiftCommand(swiftSelection({ rootDir, files, suite, filter })), env };
+    }
     case "zig-test": {
       const cmd = Fs.existsSync(Path.join(rootDir, "build.zig"))
         ? ["zig", "build", "test"]
@@ -1285,6 +1300,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     return { ...counts, failed: counts.failed || (exitCode === 0 ? 0 : 1) };
   }
   if (runner === "moonbit") return parseMoonbit(Bun.stripANSI(stdout), exitCode);
+  if (runner === "swift-test") return parseSwiftOutput(combined, exitCode);
 
   if (runner === "roc-test") return parseRocOutput(combined, exitCode);
   if (runner === "dart-test" || runner === "flutter-test") {

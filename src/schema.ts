@@ -15,6 +15,7 @@ export const RunnerKind = Schema.Literals([
   "maven",
   "ctest",
   "gtest",
+  "swift-test",
   "zig-test",
   "dotnet-test",
   "rspec",
