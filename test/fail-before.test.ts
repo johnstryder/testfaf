@@ -255,6 +255,25 @@ describe("fail-before on run_test", () => {
     expect(second.failBefore).toEqual(first.failBefore);
   });
 
+  test("says why a test file did not load on before when the runner colors its output", async () => {
+    const { workspaceId } = await uploadGreen();
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/limit.ts": FIXED, "test/limit.test.ts": NEW_SYMBOL_TEST.replace("src/refund", "src/limit") },
+    });
+    const color = process.env.FORCE_COLOR;
+    process.env.FORCE_COLOR = "1";
+    try {
+      const r = await post("/v0/run_test", { workspaceId });
+      expect(r.failBefore.tests.map((t: any) => t.reason)).toEqual([
+        expect.stringMatching(/^Did not load on before: Cannot find module [^\x1b]*src\/limit[^\x1b]*$/),
+      ]);
+    } finally {
+      if (color === undefined) delete process.env.FORCE_COLOR;
+      else process.env.FORCE_COLOR = color;
+    }
+  });
+
   test("a change to tests only is not judged", async () => {
     const { workspaceId, root } = await uploadGreen();
     await post("/v0/modify_test", { workspaceId, files: { "test/cap.test.ts": NEW_TEST.replace("toBe(10)", "toBe(40)") } });

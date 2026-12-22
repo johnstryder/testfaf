@@ -43,6 +43,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 
 ### Fixed
 
+- A filtered `bun` run is no longer red, and fail-before still says why a test file did not load, when `FORCE_COLOR` makes bun color its output.
 - vitest runs with `--maxWorkers=1` inside a shard, cargo-nextest shards from a lockless archive, and Playwright gets the right detection priority.
 - **Affected mode** no longer skips tests a change can break. ([#2](https://github.com/johnstryder/testfaf/pull/2)) In detail:
   - It runs everything when it cannot see a config file or an import it could not parse.

@@ -157,7 +157,8 @@ const driver = async (plan: Plan, observe: (checkpoint: string, value: unknown) 
       `  const name = "./m" + new URL(req.url).pathname.slice(1) + ".ts";`,
       `  try { return Response.json((await import(name)).v); } catch { return new Response("gone", { status: 500 }); }`,
       `} });`,
-      `console.log(server.port);`,
+      // A string, because a bare number is printed in color under FORCE_COLOR.
+      `console.log(String(server.port));`,
       `// Stop with the test process that started it.`,
       `setInterval(() => { try { process.kill(Number(process.argv[2]), 0); } catch { process.exit(0); } }, 50);`,
     ].join("\n");

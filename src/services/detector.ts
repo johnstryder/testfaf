@@ -19,7 +19,7 @@ export interface ParsedTestCounts {
 
 /** The tool stopped because the name filter matched nothing in these files. Not a failing test. */
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
-  (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(output)) ||
+  (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
   (runner === "pytest" && exitCode === 5);
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;

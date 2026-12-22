@@ -133,6 +133,21 @@ test("a filtered all run is noted as gate narrowing", async () => {
   ]);
 });
 
+test("a filtered run stays green when the runner colors its output", async () => {
+  const { workspaceId } = await greenWorkspace();
+  const before = process.env.FORCE_COLOR;
+  process.env.FORCE_COLOR = "1";
+  try {
+    // The shard without a matching test exits 1 with a colored `error: regex "add" matched 0 tests`.
+    const res = await post("/v0/run_test", { workspaceId, filter: "add", noCache: true });
+    expect(res.shards.some((s: any) => s.stderr.includes("\x1b["))).toBe(true);
+    expect([res.ok, res.passed, res.failed]).toEqual([true, 1, 0]);
+  } finally {
+    if (before === undefined) delete process.env.FORCE_COLOR;
+    else process.env.FORCE_COLOR = before;
+  }
+});
+
 test("send_code_diff carries the edit's findings and the trajectory", async () => {
   const { workspaceId } = await greenWorkspace();
   const broken = await post("/v0/send_code_diff", {

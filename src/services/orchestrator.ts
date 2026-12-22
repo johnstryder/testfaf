@@ -131,8 +131,9 @@ const LOADED_BY_EVERY_CLOSURE = new Set(["package.json", "tsconfig.json", "bunfi
 
 /** bun prints a file that did not load as "<file>:" followed by its error. */
 const loadErrorOf = (file: string, stderr: string): string | undefined => {
-  const at = stderr.indexOf(`${file}:`);
-  return (at >= 0 ? stderr.slice(at) : stderr).match(/^error: (.+)$/m)?.[1];
+  const text = Bun.stripANSI(stderr);
+  const at = text.indexOf(`${file}:`);
+  return (at >= 0 ? text.slice(at) : text).match(/^error: (.+)$/m)?.[1];
 };
 
 export class TestOrchestrator extends Context.Service<
