@@ -41,6 +41,29 @@ export interface Verdict {
 
 const firstLine = (text: string | undefined) => (text ?? "").split("\n")[0]!.trim();
 
+/** bun 1.5 and later report a file that did not load as one failed test case with this name. */
+export const UNHANDLED_ERROR = "(unhandled error)";
+
+/**
+ * Why bun could not load a test file, from its stderr, or undefined when it does not say.
+ * Under the file's own "<file>:" header, bun prints "# Unhandled error between tests", a rule,
+ * sometimes the source lines and a caret, then "error: …" or "<ErrorName>: …".
+ */
+export const loadErrorOf = (file: string, stderr: string): string | undefined => {
+  const lines = Bun.stripANSI(stderr).split("\n");
+  const isHeader = (line: string) => /^\S.*\.[cm]?[jt]sx?:$/.test(line);
+  const start = lines.indexOf(`${file}:`);
+  // bun stopped before it reached any file, as when a preload is missing.
+  if (!lines.some(isHeader)) return lines.find((l) => l.startsWith("error: "))?.slice("error: ".length);
+  if (start < 0) return undefined;
+  const next = lines.findIndex((l, i) => i > start && isHeader(l));
+  const section = lines.slice(start + 1, next < 0 ? undefined : next);
+  const title = section.indexOf("# Unhandled error between tests");
+  if (title < 0) return undefined;
+  const error = section.slice(title + 2).find((l) => !/^\s*(\d+ \|.*|\^)?$/.test(l));
+  return error?.replace(/^error: /, "").trim() || undefined;
+};
+
 /** The test cannot have run its assertions: the code it calls is not there yet. */
 const MISSING_SYMBOL =
   /Cannot find module|Cannot find package|not found in module|is not exported|does not provide an export|is not a function|is not defined|is not a constructor|ModuleNotFoundError|ImportError/i;

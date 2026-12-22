@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { classifyTest, splitDelta } from "../src/services/fail-before.ts";
+import { classifyTest, loadErrorOf, splitDelta } from "../src/services/fail-before.ts";
 import { extractJunit, parseJunit } from "../src/services/test-report.ts";
 import { makeWebHandler } from "../src/server.ts";
 
@@ -163,6 +163,28 @@ describe("test verdicts", () => {
   });
 });
 
+describe("why a file did not load, from bun's stderr", () => {
+  const RULE = "-------------------------------";
+  const failed = (file: string, ...error: Array<string>) =>
+    ["", `${file}:`, "", "# Unhandled error between tests", RULE, ...error, RULE, ""].join("\n");
+
+  test("reads any error name and skips the source lines and logs", () => {
+    const stderr = failed("a.test.ts", " 9 | x();", "10 | throw new NotReady(`error: no`);", "           ^", "NotReady: boom", "more");
+    expect(loadErrorOf("a.test.ts", stderr)).toBe("NotReady: boom");
+    expect(loadErrorOf("b.test.ts", `\nb.test.ts:\nerror: only a log\n${stderr}`)).toBeUndefined();
+  });
+
+  test("does not take another file's error", () => {
+    const stderr = failed("a.test.ts", "error: Cannot find module './x'");
+    expect(loadErrorOf("b.test.ts", stderr)).toBeUndefined();
+    expect(loadErrorOf("a.test.ts", stderr)).toBe("Cannot find module './x'");
+  });
+
+  test("falls back to bun's own error when it stopped before any file", () => {
+    expect(loadErrorOf("a.test.ts", 'error: preload not found "./setup.ts"\n')).toBe('preload not found "./setup.ts"');
+  });
+});
+
 // The upload holds a bug: refunds of more than the order total are allowed.
 const BUGGY = `export const refund = (total: number, amount: number) => amount;\nexport const label = () => "Refund";\n`;
 const FIXED = `export const refund = (total: number, amount: number) => Math.min(total, amount);\nexport const label = () => "Refund";\nexport const limit = (total: number) => total;\n`;
@@ -255,24 +277,39 @@ describe("fail-before on run_test", () => {
     expect(second.failBefore).toEqual(first.failBefore);
   });
 
-  test("says why a test file did not load on before when the runner colors its output", async () => {
-    const { workspaceId } = await uploadGreen();
-    await post("/v0/modify_test", {
-      workspaceId,
-      files: { "src/limit.ts": FIXED, "test/limit.test.ts": NEW_SYMBOL_TEST.replace("src/refund", "src/limit") },
+  for (const color of ["0", "1"]) {
+    test(`says why each test file did not load on before (FORCE_COLOR=${color})`, async () => {
+      const { workspaceId } = await uploadGreen();
+      const importing = (from: string, body: string) =>
+        `import { expect, test } from "bun:test";\nimport * as all from "${from}";\n${body};\ntest("t", () => expect(1).toBe(1));\n`;
+      await post("/v0/modify_test", {
+        workspaceId,
+        files: {
+          "src/refund.ts": FIXED,
+          "src/limit.ts": FIXED,
+          "test/export.test.ts": NEW_SYMBOL_TEST,
+          "test/module.test.ts": importing("../src/limit", "all.limit(5)"),
+          "test/call.test.ts": importing("../src/refund", "(all as any).limit(5)"),
+        },
+      });
+      const saved = process.env.FORCE_COLOR;
+      process.env.FORCE_COLOR = color;
+      try {
+        // One shard, so each file must get its own error and not its neighbour's.
+        const r = await post("/v0/run_test", { workspaceId, shards: 1 });
+        expect(r.ok).toBe(true);
+        const reasons = Object.fromEntries(r.failBefore.tests.map((t: any) => [t.id.split("::")[0], t.reason]));
+        expect(reasons).toEqual({
+          "test/export.test.ts": expect.stringMatching(/^Did not load on before: SyntaxError: Export named 'limit' not found/),
+          "test/module.test.ts": expect.stringMatching(/^Did not load on before: Cannot find module '..\/src\/limit'/),
+          "test/call.test.ts": expect.stringMatching(/^Did not load on before: TypeError: all\.limit is not a function/),
+        });
+      } finally {
+        if (saved === undefined) delete process.env.FORCE_COLOR;
+        else process.env.FORCE_COLOR = saved;
+      }
     });
-    const color = process.env.FORCE_COLOR;
-    process.env.FORCE_COLOR = "1";
-    try {
-      const r = await post("/v0/run_test", { workspaceId });
-      expect(r.failBefore.tests.map((t: any) => t.reason)).toEqual([
-        expect.stringMatching(/^Did not load on before: Cannot find module [^\x1b]*src\/limit[^\x1b]*$/),
-      ]);
-    } finally {
-      if (color === undefined) delete process.env.FORCE_COLOR;
-      else process.env.FORCE_COLOR = color;
-    }
-  });
+  }
 
   test("a change to tests only is not judged", async () => {
     const { workspaceId, root } = await uploadGreen();

@@ -65,7 +65,7 @@ export const extractJunit = (stdout: string): { xml: string | null; rest: string
 
 /**
  * Every test case in a JUnit report, in order. A test's id is `file::describe > … > name`.
- * A file that failed to load has no test cases at all. Null when it is not a JUnit report.
+ * A file that failed to load has no test cases, or from bun 1.5 one named "(unhandled error)". Null when it is not a JUnit report.
  */
 export const parseJunit = (
   xml: string,

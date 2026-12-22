@@ -48,7 +48,7 @@ import { ResultCache } from "./cache.ts";
 import { matchedNoTests, parseFileTimings, RunnerDetector } from "./detector.ts";
 import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
-import { classifyTest, splitDelta } from "./fail-before.ts";
+import { classifyTest, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
 import { collectShardClosure, DependencyGraph, GRAPH_RUNNERS } from "./graph.ts";
 import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
 import {
@@ -128,13 +128,6 @@ interface BeforeSide {
 
 /** Root config files `collectShardClosure` puts in every closure; they link no test to the change. */
 const LOADED_BY_EVERY_CLOSURE = new Set(["package.json", "tsconfig.json", "bunfig.toml", "pyproject.toml"]);
-
-/** bun prints a file that did not load as "<file>:" followed by its error. */
-const loadErrorOf = (file: string, stderr: string): string | undefined => {
-  const text = Bun.stripANSI(stderr);
-  const at = text.indexOf(`${file}:`);
-  return (at >= 0 ? text.slice(at) : text).match(/^error: (.+)$/m)?.[1];
-};
 
 export class TestOrchestrator extends Context.Service<
   TestOrchestrator,
@@ -638,7 +631,7 @@ export const TestOrchestratorLive = Layer.effect(
           isolation,
           timeoutMs,
         );
-        const tests = shards.flatMap((s) => s.tests ?? []);
+        const tests = shards.flatMap((s) => s.tests ?? []).filter((t) => t.name !== UNHANDLED_ERROR);
         const loadErrors: Record<string, string> = {};
         for (const shard of shards) {
           for (const file of shard.files) {
