@@ -24,7 +24,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`snapshotHash`** | main / #13 | Hash of everything a test can see in a revision: every file, whether it is executable, and where in-project links point (`computeSnapshotHash`, `fingerprint.ts`). |
 | **`linkedFingerprint`** / `linked` | #13 | Hash of what a revision only *links* to, such as `node_modules`, using sizes and times, not contents. Read before every run because installed packages can change after upload. `null` means something was unreadable, and then no cached result may answer (`fingerprint.ts`). Tool caches such as `.vite`, `.pytest_cache` and `Testing` are ignored. |
 | **`detected`** | main | What the detector found on upload: the runner, the test files (`detected.testFiles`) and, in polyglot repos, `suites[]`. Since #15, `all` and `affected` run **every** detected suite, not just the primary. |
-| **runner** (`RunnerKind`) | main | `bun`, `vitest`, `playwright`, `cypress`, `jest`, `node-test`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `minitest`, `phpunit`, `dart-test`, `flutter-test`, `gleam`, `odin-test`, `deno`, `roc-test`, `lean`, `rattle`. Since #5, a runner you choose is kept by later edits. |
+| **runner** (`RunnerKind`) | main | `bun`, `vitest`, `playwright`, `cypress`, `jest`, `node-test`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `minitest`, `phpunit`, `dart-test`, `flutter-test`, `gleam`, `odin-test`, `deno`, `roc-test`, `moonbit`, `lean`, `rattle`. Since #5, a runner you choose is kept by later edits. |
 
 ## 2. Tools and entry points
 

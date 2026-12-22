@@ -73,6 +73,7 @@ const MCP_TOOLS = [
             "roc-test",
             "dart-test",
             "flutter-test",
+            "moonbit",
           ],
         },
       },

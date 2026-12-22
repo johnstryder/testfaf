@@ -59,6 +59,7 @@ body:
         - roc-test
         - dart-test
         - flutter-test
+        - moonbit
         - other / not runner-specific
     validations:
       required: true

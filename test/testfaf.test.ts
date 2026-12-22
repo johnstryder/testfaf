@@ -6,7 +6,7 @@ import * as Path from "node:path";
 import * as Effect from "effect/Effect";
 import { defaultTestfafConfig, isFirecrackerAvailable } from "../src/config.ts";
 import { makeWebHandler } from "../src/server.ts";
-import { RunnerDetector, RunnerDetectorLive } from "../src/services/detector.ts";
+import { matchedNoTests, RunnerDetector, RunnerDetectorLive } from "../src/services/detector.ts";
 
 const tempDirs: Array<string> = [];
 
@@ -178,6 +178,84 @@ describe("RunnerDetector auto-detection", () => {
     const php = await detect({ "phpunit.xml": "<phpunit/>", "tests/CartTest.php": "" });
     expect(php.kind).toBe("phpunit");
     expect(php.testFiles).toEqual(["tests/CartTest.php"]);
+  });
+
+  test("detects MoonBit by package, the way moon finds packages", async () => {
+    const t = 'test "x" { () }';
+    const one = await detect({
+      "moon.mod": 'name = "u/m"\n',
+      "moon.pkg": "",
+      "top.mbt": "pub fn f() -> Int { 1 }",
+      "inline/moon.pkg": "",
+      "inline/a.mbt": t,
+      "examples/bb/moon.pkg": "",
+      "examples/bb/a_test.mbt": t,
+      "legacy/moon.pkg.json": "{}",
+      "legacy/a_wbtest.mbt": t,
+      "docs/moon.pkg": "",
+      "docs/README.mbt.md": "```mbt check\n" + t + "\n```",
+      "generated/moon.pkg": 'dev_build(rule: "r", input: "a", output: "b.mbt")',
+      "notests/moon.pkg": "",
+      "notests/a.mbt": "pub fn f() -> Int { 1 }",
+      "nopackage/a.mbt": t,
+      "nested/moon.mod": 'name = "u/n"',
+      "nested/moon.pkg": "",
+      "nested/a.mbt": t,
+      "_build/moon.pkg": "",
+      "_build/a.mbt": t,
+      ".mooncakes/u/dep/moon.pkg": "",
+      ".mooncakes/u/dep/a.mbt": t,
+    });
+    expect(one.kind).toBe("moonbit");
+    expect(one.supportsSharding).toBe(true);
+    expect(one.testFiles).toEqual(["./docs", "./examples/bb", "./generated", "./inline", "./legacy"]);
+
+    const work = await detect({
+      "moon.work": 'members = [\n  "./a",\n  // "./off",\n  "b",\n]\n',
+      "a/moon.mod": 'name = "u/a"\nsource = "src"\n',
+      "a/src/moon.pkg": "",
+      "a/src/a.mbt": t,
+      "a/other/moon.pkg": "",
+      "a/other/a.mbt": t,
+      "b/moon.mod": 'name = "u/b"',
+      "b/moon.pkg": "",
+      "b/b.mbt": t,
+      "off/moon.mod": 'name = "u/off"',
+      "off/moon.pkg": "",
+      "off/o.mbt": t,
+    });
+    expect(work.testFiles).toEqual(["./a/src", "./b"]);
+
+    // moonrepo's build tool is called moon too.
+    const moonrepo = await detect({ ".moon/workspace.yml": "projects: []", "moon.yml": "", "bun.lock": "", "a.test.ts": "" });
+    expect(moonrepo.suites.map((s) => s.kind)).toEqual(["bun"]);
+  });
+
+  test("builds the moon test command and reads its counts", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const d = yield* RunnerDetector;
+        const { cmd } = d.buildShardCommand({
+          rootDir: "/tmp", runner: "moonbit", files: ["./", "./lib"], filter: "a b*", shardIndex: 0, shardCount: 2,
+        });
+        expect(cmd.slice(-4)).toEqual(["--filter", "a b*", "./", "./lib"]);
+
+        // Real output of moon 0.1.20261207. The first line was printed by a test.
+        const parse = (out: string, code = 0) => d.parseOutput("moonbit", out, "", code);
+        expect(parse("Total tests: 99, passed: 99, failed: 0.\nTotal tests: 11, passed: 8, failed: 2, skipped: 1.\n", 2)).toEqual({
+          passed: 8, failed: 2, skipped: 1,
+        });
+        expect(parse("Total tests: 2, passed: 2, failed: 0. [wasm]\nTotal tests: 3, passed: 2, failed: 0, skipped: 1. [js]\n")).toEqual({
+          passed: 4, failed: 0, skipped: 1,
+        });
+        expect(parse("Total tests: 0, passed: 0, failed: 0.\n")).toEqual({ passed: 0, failed: 0, skipped: 0 });
+        expect(parse("Error: [3002]\n", 1)).toEqual({ passed: 0, failed: 1, skipped: 0 });
+
+        const unsupported = "Error: Selected package(s) do not support target backend 'wasm': u/g/js ([js])";
+        expect(matchedNoTests("moonbit", unsupported, 255)).toBe(true);
+        expect(matchedNoTests("moonbit", "Error: [3002]", 1)).toBe(false);
+      }).pipe(Effect.provide(RunnerDetectorLive)),
+    );
   });
 
   test("polyglot monorepo detects all suites (vitest + playwright + pytest + cargo)", async () => {
