@@ -23,6 +23,7 @@ export const RunnerKind = Schema.Literals([
   "deno",
   "odin-test",
   "gleam",
+  "roc-test",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
 

@@ -16,6 +16,7 @@ import {
   parseMinitest,
 } from "./minitest.ts";
 import { gleamCommand, gleamCounts, gleamFoundNoTests } from "./gleam.ts";
+import { parseRocOutput, rocCommand, rocTestFiles } from "./roc.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
@@ -411,6 +412,9 @@ const discoverTestsForRunner = (
       return [];
     case "gleam":
       return allFiles.filter(isGleamTestFile);
+    case "roc-test":
+      // Only a file's text shows whether it has tests: see rocTestFiles.
+      return [];
   }
 };
 
@@ -422,6 +426,8 @@ const localBin = (rootDir: string, bin: string): string => {
 const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>): boolean =>
   kind !== "cargo-test" &&
   kind !== "zig-test" &&
+  // Two files can import the same module, and each would run its tests.
+  kind !== "roc-test" &&
   // One build, and ctest runs the tests side by side itself.
   kind !== "ctest" &&
   kind !== "gtest" &&
@@ -475,6 +481,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "odin test <shard-pkg>";
     case "gleam":
       return "gleam test";
+    case "roc-test":
+      return "roc test --verbose <each-file>";
   }
 };
 
@@ -827,6 +835,12 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     push(makeSuite("gleam", hasTests ? 0.97 : 0.9, "Found gleam.toml", allFiles));
   }
 
+  // Roc
+  const rocTests = rocTestFiles(rootDir, allFiles);
+  if (rocTests.length > 0) {
+    push(makeSuite("roc-test", 0.93, "Found expects in .roc files", allFiles, rocTests));
+  }
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -1063,6 +1077,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd: odinCommand({ rootDir, packages: files, filter, threads: jobs / shardCount }), env };
     case "gleam":
       return { cmd: gleamCommand(filter !== undefined || !allFiles), env };
+    case "roc-test":
+      return { cmd: rocCommand(files, filter), env };
   }
 };
 
@@ -1226,6 +1242,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     if (!counts) return { passed: exitCode === 0 ? 1 : 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
     return { ...counts, failed: counts.failed || (exitCode === 0 ? 0 : 1) };
   }
+
+  if (runner === "roc-test") return parseRocOutput(combined, exitCode);
 
   const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
   const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];
