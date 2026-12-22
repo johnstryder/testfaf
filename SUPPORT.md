@@ -16,6 +16,7 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | **Tier 2** *(Native)* | **C / C++** | `ctest` (CMake), `gtest` (GoogleTest) | `-R` regex / `--gtest_filter=` sharding | **Adapter live**; C/C++ VM next |
 | **Tier 3** *(Ecosystems)* | **Zig / .NET / Ruby / PHP** | `zig-test`, `dotnet-test`, `rspec`, `minitest`, `phpunit` | Filter / file-level sharding (`minitest` in a Rails app: one shard, Rails parallelizes inside it) | **Adapters live**; VMs next |
 | **Tier 3** *(Ecosystems)* | **Odin** | `odin-test` | Package-level (one folder per `odin test`); `affected` runs all tests. Collections and `-define:`s come from `ols.json` | **Adapter live**; VM next |
+| **Tier 3** *(Ecosystems)* | **Gleam** | `gleam` (gleeunit, unitest, startest; Erlang and JavaScript targets) | None: `gleam test` runs the project's own test program, so every run is the whole suite in one shard; `filter` and `files` cannot narrow it | **Adapter live**; no VM |
 
 ## 2. Polyglot Monorepo Detection (Live)
 

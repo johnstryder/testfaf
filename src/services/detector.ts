@@ -15,6 +15,7 @@ import {
   minitestSupportsSharding,
   parseMinitest,
 } from "./minitest.ts";
+import { gleamCommand, gleamCounts, gleamFoundNoTests } from "./gleam.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
@@ -33,7 +34,8 @@ export interface ParsedTestCounts {
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
   (runner === "pytest" && exitCode === 5) ||
-  (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output)));
+  (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
+  (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output)));
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -349,6 +351,9 @@ const isRspecTestFile = (rel: string): boolean => /_spec\.rb$/.test(rel);
 
 const isPhpUnitTestFile = (rel: string): boolean => /Test\.php$/.test(rel);
 
+/** gleeunit runs the `_test` functions of every Gleam and Erlang module under `test/`. */
+const isGleamTestFile = (rel: string): boolean => /^test\/.*\.(?:gleam|erl)$/.test(rel);
+
 const discoverTestsForRunner = (
   allFiles: ReadonlyArray<string>,
   kind: RunnerKind,
@@ -404,6 +409,8 @@ const discoverTestsForRunner = (
     case "odin-test":
       // Only the sources tell: the detector reads them (`odinTestPackages`), and found none.
       return [];
+    case "gleam":
+      return allFiles.filter(isGleamTestFile);
   }
 };
 
@@ -418,7 +425,9 @@ const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>):
   // One build, and ctest runs the tests side by side itself.
   kind !== "ctest" &&
   kind !== "gtest" &&
-  (kind !== "minitest" || minitestSupportsSharding(allFiles));
+  (kind !== "minitest" || minitestSupportsSharding(allFiles)) &&
+  // The project's own test program runs everything.
+  kind !== "gleam";
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -464,6 +473,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "deno test <shard-files>";
     case "odin-test":
       return "odin test <shard-pkg>";
+    case "gleam":
+      return "gleam test";
   }
 };
 
@@ -810,6 +821,12 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     push(makeSuite("odin-test", 0.93, "Found @(test) procedures in .odin files", allFiles, odinPkgs));
   }
 
+  // 17. Gleam. Projects for the JavaScript target often have a bun.lock too, for their npm packages.
+  if (fileSet.has("gleam.toml")) {
+    const hasTests = allFiles.some(isGleamTestFile);
+    push(makeSuite("gleam", hasTests ? 0.97 : 0.9, "Found gleam.toml", allFiles));
+  }
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -1044,6 +1061,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd: denoCommand(rootDir, files, filter), env: { ...env, DENO_NO_UPDATE_CHECK: "1" } };
     case "odin-test":
       return { cmd: odinCommand({ rootDir, packages: files, filter, threads: jobs / shardCount }), env };
+    case "gleam":
+      return { cmd: gleamCommand(filter !== undefined || !allFiles), env };
   }
 };
 
@@ -1201,6 +1220,12 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "odin-test") return odinCounts(combined, exitCode);
+  if (runner === "gleam") {
+    const counts = gleamCounts(combined);
+    // A test program without a summary is one test. A crash after the summary is still a failure.
+    if (!counts) return { passed: exitCode === 0 ? 1 : 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
+    return { ...counts, failed: counts.failed || (exitCode === 0 ? 0 : 1) };
+  }
 
   const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
   const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];

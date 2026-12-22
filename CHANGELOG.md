@@ -36,6 +36,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - `cypress` runner: end-to-end and component tests from `cypress.config.*`, sharded by spec file, without Cypress Cloud.
 - `deno` runner: Deno's built-in `deno test`, sharded by test file, with the flags and permissions of the project's own `test` task or `test.permissions`.
 - `odin-test` runner for Odin (`odin test`). A package with an `@(test)` procedure is what gets sharded, and `filter` takes exact test names, as `ODIN_TEST_NAMES` does.
+- `gleam` runner: detects `gleam.toml` and runs `gleam test` on the target it names, as one shard, in a build folder of its own. Counts are read from gleeunit, unitest and startest.
 - Registry metadata: `server.json` (MCP Registry), `glama.json`, `llms-install.md`, and a Claude Code plugin (`.claude-plugin/`) with a `testfaf` skill.
 
 ### Changed

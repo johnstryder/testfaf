@@ -69,6 +69,7 @@ const MCP_TOOLS = [
             "phpunit",
             "deno",
             "odin-test",
+            "gleam",
           ],
         },
       },

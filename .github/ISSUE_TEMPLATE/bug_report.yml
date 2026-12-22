@@ -55,6 +55,7 @@ body:
         - phpunit
         - deno
         - odin-test
+        - gleam
         - other / not runner-specific
     validations:
       required: true
