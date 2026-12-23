@@ -120,6 +120,8 @@ export const ModifyTestRequest = Schema.Struct({
   patch: Schema.optionalKey(Schema.String),
   /** Optional runner override for this revision. */
   runner: Schema.optionalKey(RunnerKind),
+  /** Optional stated reason for changing tests; stored on the revision and shown with findings. */
+  intent: Schema.optionalKey(Schema.String),
 });
 export type ModifyTestRequest = typeof ModifyTestRequest.Type;
 
@@ -151,16 +153,21 @@ export const IntegrityNote = Schema.Struct({
   after: Schema.optionalKey(Schema.Number),
   /** For `red_to_green_test_only`: the failing run before the test-only edits. */
   redRunId: Schema.optionalKey(Schema.String),
+  /** The agent's stated reason (`intent`) for the test edit(s) behind this note, if given. */
+  intent: Schema.optionalKey(Schema.String),
   message: Schema.String,
 });
 export type IntegrityNote = typeof IntegrityNote.Type;
 
 /**
- * Advisory test-weakening findings: they never change `ok`. Present only when there is at least
- * one note. `baseRevisionId` is what the test files were compared with.
+ * Test-weakening findings. Advisory by default (never changes `ok` unless `strict: true` rejects
+ * an unjustified `red_to_green_test_only` trajectory). Present only when there is at least one
+ * note. `baseRevisionId` is what the test files were compared with.
  */
 export const Integrity = Schema.Struct({
   baseRevisionId: Schema.String,
+  /** The revision's stated `intent`, if given. */
+  intent: Schema.optionalKey(Schema.String),
   notes: Schema.Array(IntegrityNote),
 });
 export type Integrity = typeof Integrity.Type;
@@ -205,6 +212,11 @@ export const RunTestRequest = Schema.Struct({
    * never reused, since the outside app may have changed.
    */
   externalRef: Schema.optionalKey(Schema.String),
+  /**
+   * Opt-in gate: makes `ok` false only when an unjustified test-only edit turned a failing run
+   * green (`red_to_green_test_only` without `intent`).
+   */
+  strict: Schema.optionalKey(Schema.Boolean),
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
 
@@ -481,6 +493,10 @@ export const SendCodeDiffRequest = Schema.Struct({
   timeoutMs: Schema.optionalKey(Schema.Number),
   /** See `RunTestRequest.externalRef`. */
   externalRef: Schema.optionalKey(Schema.String),
+  /** Optional stated reason for changing tests; stored on the revision and shown with findings. */
+  intent: Schema.optionalKey(Schema.String),
+  /** See `RunTestRequest.strict`. */
+  strict: Schema.optionalKey(Schema.Boolean),
 });
 export type SendCodeDiffRequest = typeof SendCodeDiffRequest.Type;
 

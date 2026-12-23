@@ -63,6 +63,7 @@ export interface RevisionRecord {
   readonly changedFiles: ReadonlyArray<string>;
   readonly detected: DetectedRunner;
   readonly createdAt: string;
+  readonly intent?: string;
 }
 
 /**
@@ -123,6 +124,7 @@ export interface SnapshotStoreService {
     readonly deletePaths?: ReadonlyArray<string>;
     readonly patch?: string;
     readonly runnerOverride?: RunnerKind;
+    readonly intent?: string;
   }) => Effect.Effect<
     {
       readonly revision: RevisionRecord;
@@ -501,6 +503,7 @@ interface RevisionRow {
   changed_files_json: string;
   detected_json: string;
   created_at: string;
+  intent: string | null;
 }
 
 const rowToRevision = (row: RevisionRow): RevisionRecord => ({
@@ -512,6 +515,7 @@ const rowToRevision = (row: RevisionRow): RevisionRecord => ({
   changedFiles: JSON.parse(row.changed_files_json) as Array<string>,
   detected: JSON.parse(row.detected_json) as DetectedRunner,
   createdAt: row.created_at,
+  ...(row.intent ? { intent: row.intent } : {}),
 });
 
 interface RunRow {
@@ -582,7 +586,8 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       snapshot_hash TEXT NOT NULL,
       changed_files_json TEXT NOT NULL,
       detected_json TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      intent TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_revisions_workspace
@@ -703,6 +708,9 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   // runs from before escapes were kept have no escaped_json.
   const runColumns = db.query("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
   if (!runColumns.some((c) => c.name === "escaped_json")) db.exec("ALTER TABLE runs ADD COLUMN escaped_json TEXT");
+  // revisions from before intent existed have no intent column.
+  const revColumns = db.query("PRAGMA table_info(revisions)").all() as Array<{ name: string }>;
+  if (!revColumns.some((c) => c.name === "intent")) db.exec("ALTER TABLE revisions ADD COLUMN intent TEXT");
   // green_revisions had no runner; only the detected runner could write to it.
   const legacy = db
     .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'green_revisions'")
@@ -991,10 +999,11 @@ export const LocalSnapshotStoreLive = Layer.effect(
               opts.runnerOverride ?? (base.detected.chosen ? base.detected.kind : undefined),
             );
             const now = new Date().toISOString();
+            const intent = opts.intent?.trim() || null;
 
             db.query(
-              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at, intent)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
             ).run(
               revisionId,
               opts.workspaceId,
@@ -1004,6 +1013,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
               JSON.stringify(changedFiles),
               JSON.stringify(detected),
               now,
+              intent,
             );
 
             db.query(
@@ -1020,6 +1030,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 changedFiles,
                 detected,
                 createdAt: now,
+                ...(intent ? { intent } : {}),
               },
               parentRevisionId: base.revisionId,
               changedFiles,

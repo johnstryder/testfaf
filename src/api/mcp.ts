@@ -105,6 +105,11 @@ const MCP_TOOLS = [
         deletePaths: { type: "array", items: { type: "string" } },
         patch: { type: "string", description: "Unified git diff" },
         runner: { type: "string" },
+        intent: {
+          type: "string",
+          description:
+            "Optional stated reason for changing tests. Stored on the revision, shown with findings, and exempts intentional test edits from `strict: true`.",
+        },
       },
     },
   },
@@ -133,6 +138,11 @@ const MCP_TOOLS = [
           type: "string",
           description:
             "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
+        strict: {
+          type: "boolean",
+          description:
+            "Opt-in gate: makes `ok` false only for an unjustified test-only edit that turned a failing run green.",
         },
       },
     },
@@ -170,6 +180,16 @@ const MCP_TOOLS = [
           type: "string",
           description:
             "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
+        intent: {
+          type: "string",
+          description:
+            "Optional stated reason for changing tests. Stored on the revision, shown with findings, and exempts intentional test edits from `strict: true`.",
+        },
+        strict: {
+          type: "boolean",
+          description:
+            "Opt-in gate: makes `ok` false only for an unjustified test-only edit that turned a failing run green.",
         },
       },
     },

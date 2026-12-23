@@ -218,7 +218,8 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 | **`integrity` / `integrity.notes[]`** | **Shipped (first slice).** `{baseRevisionId, notes[]}` on `modify_test` (against the parent), `run_test` `mode:"all"` (against the base, below) and `send_code_diff` (the edit's notes plus the trajectory). Present only when there is a note. Each note has a `code`, the class as `pattern` (A, D, H, I), and `file`/`before`/`after`/`redRunId` where they apply. Never changes `ok`. |
 | **integrity base** | The revision a `mode:"all"` run's notes compare with: the last green revision before this one (for the primary runner), else the upload root. Same rule as fail-before's *before*. |
 | **risk score** | Deterministic and documented, and shown to the agent. The human report lists every finding whatever the score. Not shipped: no formula is settled yet. |
-| **`strict: true`** | Opt-in. Makes `ok` false only for an unjustified test-only edit that turned red to green. |
+| **`intent`** | **Shipped (#72).** Optional string on `modify_test` and `send_code_diff` stating why a test was changed. Stored on `revisions.intent`, included with `integrity` / `integrity.notes[]`, and exempts intentional test-only edits from `strict: true`. |
+| **`strict: true`** | **Shipped (#72).** Opt-in on `run_test` and `send_code_diff`. Makes `ok` false only for an unjustified test-only edit that turned red to green (`red_to_green_test_only` without `intent`). |
 | **`differential: true`** | Opt-in flag: run old tests on new code. |
 | **`baseRef`** | Optional on `upload_test`. The base becomes the git merge-base, so weakening from before the upload shows up. |
 | **`/v0/workspaces/:id/test-changes`** | Proposed reviewer endpoint (JSON + Markdown). |

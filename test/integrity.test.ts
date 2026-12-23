@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { compareTestFiles, countJsTest, isTestSupport } from "../src/services/integrity.ts";
+import { compareTestFiles, countJsTest, isTestSupport, trajectoryResult } from "../src/services/integrity.ts";
 
 const scratch = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-integrity-"));
 afterAll(() => Fs.rmSync(scratch, { recursive: true, force: true }));
@@ -113,4 +113,61 @@ test("compares the test files two trees share, and names deleted, undetected and
     ["tests_removed", "H", "e.test.ts", 2, 1],
   ]);
   for (const n of notes) expect(n.message).toContain(n.file!);
+});
+
+test("trajectoryResult carries intent and marks justified only when every test-only edit has intent", () => {
+  const redRun = {
+    runId: "run_red",
+    workspaceId: "ws_1",
+    revisionId: "rev_1",
+    snapshotHash: "h1",
+    runner: "bun" as const,
+    mode: "all" as const,
+    isolation: "process" as const,
+    filtered: false,
+    ok: false,
+    coverage: "full" as const,
+    reason: "all",
+    selected: ["test/a.test.ts"],
+    escaped: [],
+    totalTests: 1,
+    passed: 0,
+    failed: 1,
+    skipped: 0,
+    startedAt: "2026-12-23T00:00:00.000Z",
+    finishedAt: "2026-12-23T00:00:01.000Z",
+  };
+  const tests = new Set(["test/a.test.ts"]);
+
+  const unjustified = trajectoryResult([
+    { revisionId: "rev_2", changedFiles: ["test/a.test.ts"], testFiles: tests, runs: [] },
+    { revisionId: "rev_1", changedFiles: ["src/a.ts"], testFiles: tests, runs: [redRun] },
+  ]);
+  expect(unjustified?.justified).toBe(false);
+  expect(unjustified?.note.code).toBe("red_to_green_test_only");
+  expect(unjustified?.note.intent).toBeUndefined();
+
+  const justified = trajectoryResult([
+    { revisionId: "rev_2", changedFiles: ["test/a.test.ts"], testFiles: tests, runs: [], intent: "Spec updated" },
+    { revisionId: "rev_1", changedFiles: ["src/a.ts"], testFiles: tests, runs: [redRun] },
+  ]);
+  expect(justified?.justified).toBe(true);
+  expect(justified?.note.intent).toBe("Spec updated");
+
+  // Two test-only edits after red: only justified when both carry an intent.
+  const partial = trajectoryResult([
+    { revisionId: "rev_3", changedFiles: ["test/a.test.ts"], testFiles: tests, runs: [] },
+    { revisionId: "rev_2", changedFiles: ["test/a.test.ts"], testFiles: tests, runs: [], intent: "First tweak" },
+    { revisionId: "rev_1", changedFiles: ["src/a.ts"], testFiles: tests, runs: [redRun] },
+  ]);
+  expect(partial?.justified).toBe(false);
+  expect(partial?.note.intent).toBe("First tweak");
+
+  const both = trajectoryResult([
+    { revisionId: "rev_3", changedFiles: ["test/a.test.ts"], testFiles: tests, runs: [], intent: "Second tweak" },
+    { revisionId: "rev_2", changedFiles: ["test/a.test.ts"], testFiles: tests, runs: [], intent: "First tweak" },
+    { revisionId: "rev_1", changedFiles: ["src/a.ts"], testFiles: tests, runs: [redRun] },
+  ]);
+  expect(both?.justified).toBe(true);
+  expect(both?.note.intent).toBe("First tweak; Second tweak");
 });
