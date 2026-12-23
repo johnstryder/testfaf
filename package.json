@@ -53,6 +53,7 @@
     "bench:real": "bun run bench/run-real-repo-benchmarks.ts",
     "bench:h2h": "bun run bench/head-to-head/run.ts",
     "bench:mutate": "bun run bench/mutate-diff-fanout.ts",
+    "bench:weakening": "bun run bench/measure-test-weakening.ts",
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
     "test:oracles": "vitest run"
