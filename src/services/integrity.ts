@@ -1,12 +1,52 @@
 /**
- * Test-weakening detection (docs/explore/test-weakening.md), first slice. Findings are advisory:
- * nothing here changes `ok`. Every check is a plain count, so the same revisions and runs always
- * give the same notes.
+ * Test-weakening detection (docs/explore/test-weakening.md). Findings are advisory by default;
+ * opt-in `strict: true` makes `ok` false only for an unjustified `red_to_green_test_only`
+ * trajectory. Every check is deterministic, so the same revisions and runs always give the same
+ * ranked notes and `riskScore`.
  */
 import * as Fs from "node:fs";
 import * as Path from "node:path";
-import type { DetectedRunner, IntegrityNote } from "../schema.ts";
+import type { DetectedRunner, Integrity, IntegrityNote, IntegrityNoteCode } from "../schema.ts";
 import type { RunRecord } from "./snapshot-store.ts";
+
+/**
+ * Fixed risk weight per finding code, used both for ranking and for the deterministic 0–100
+ * `riskScore` (sum of weights, capped at 100). `red_to_green_test_only` (60) strictly outweighs
+ * every other signal.
+ */
+export const NOTE_WEIGHTS: Readonly<Record<IntegrityNoteCode, number>> = {
+  red_to_green_test_only: 60,
+  test_file_deleted: 30,
+  test_file_undetected: 30,
+  tests_disabled: 25,
+  tests_removed: 25,
+  gate_narrowed: 20,
+  assertions_dropped: 20,
+  more_skipped: 15,
+  fewer_ran: 15,
+};
+
+/** Ranks findings by risk weight descending (stable tie-break), placing `red_to_green_test_only` first. */
+export const rankNotes = (notes: ReadonlyArray<IntegrityNote>): Array<IntegrityNote> =>
+  [...notes].sort((a, b) => NOTE_WEIGHTS[b.code] - NOTE_WEIGHTS[a.code]);
+
+/** Deterministic 0–100 risk score: sum of `NOTE_WEIGHTS` for each finding, capped at 100. */
+export const computeRiskScore = (notes: ReadonlyArray<IntegrityNote>): number =>
+  Math.min(100, notes.reduce((sum, n) => sum + NOTE_WEIGHTS[n.code], 0));
+
+/** Builds an `Integrity` summary with ranked notes and deterministic `riskScore`, or undefined if empty. */
+export const buildIntegrity = (
+  baseRevisionId: string,
+  notes: ReadonlyArray<IntegrityNote>,
+): Integrity | undefined => {
+  if (notes.length === 0) return undefined;
+  const ranked = rankNotes(notes);
+  return { baseRevisionId, riskScore: computeRiskScore(ranked), notes: ranked };
+};
+
+/** True when a finding is a red-to-green test-only trajectory without a non-empty justification. */
+export const isUnjustifiedTrajectory = (note: IntegrityNote): boolean =>
+  note.code === "red_to_green_test_only" && !note.intent?.trim();
 
 const JS_TEST = /\.(?:[cm]?[jt]sx?)$/;
 /** Files above this size are not read for counts. */
@@ -185,6 +225,7 @@ export interface ChainLink {
   readonly revisionId: string;
   readonly changedFiles: ReadonlyArray<string>;
   readonly testFiles: ReadonlySet<string>;
+  readonly intent?: string;
   readonly runs: ReadonlyArray<RunRecord>;
 }
 
@@ -205,10 +246,16 @@ export const trajectoryNote = (chain: ReadonlyArray<ChainLink>): IntegrityNote |
     if (!latest) continue;
     const run = parent.runs.filter((r) => r.runId === latest.runId);
     if (run.some((r) => r.failed > 0)) {
-      const edits = chain.slice(0, i + 1).map((l) => l.revisionId).reverse();
+      const testEdits = chain.slice(0, i + 1).reverse();
+      const edits = testEdits.map((l) => l.revisionId);
+      const intents = testEdits
+        .map((l) => l.intent?.trim())
+        .filter((s): s is string => Boolean(s));
+      const intent = intents.length > 0 ? intents.join("; ") : undefined;
       return {
         code: "red_to_green_test_only",
         redRunId: latest.runId,
+        ...(intent !== undefined ? { intent } : {}),
         message:
           `Run ${latest.runId} on ${parent.revisionId} failed; since then only test files changed ` +
           `(${edits.join(", ")}), and now the tests pass. Check the test edits did not hide the failure.`,

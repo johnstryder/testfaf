@@ -2,7 +2,18 @@ import { afterAll, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { compareTestFiles, countJsTest, isTestSupport } from "../src/services/integrity.ts";
+import {
+  NOTE_WEIGHTS,
+  buildIntegrity,
+  compareTestFiles,
+  computeRiskScore,
+  countJsTest,
+  isTestSupport,
+  rankNotes,
+  trajectoryNote,
+} from "../src/services/integrity.ts";
+import type { IntegrityNote, IntegrityNoteCode } from "../src/schema.ts";
+import type { RunRecord } from "../src/services/snapshot-store.ts";
 
 const scratch = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-integrity-"));
 afterAll(() => Fs.rmSync(scratch, { recursive: true, force: true }));
@@ -113,4 +124,110 @@ test("compares the test files two trees share, and names deleted, undetected and
     ["tests_removed", "H", "e.test.ts", 2, 1],
   ]);
   for (const n of notes) expect(n.message).toContain(n.file!);
+});
+
+test("red_to_green_test_only outranks every other finding and feeds a deterministic risk score", () => {
+  const allCodes: Array<IntegrityNoteCode> = [
+    "fewer_ran",
+    "more_skipped",
+    "assertions_dropped",
+    "gate_narrowed",
+    "tests_removed",
+    "tests_disabled",
+    "test_file_undetected",
+    "test_file_deleted",
+    "red_to_green_test_only",
+  ];
+  for (const code of allCodes) {
+    if (code !== "red_to_green_test_only") {
+      expect(NOTE_WEIGHTS.red_to_green_test_only).toBeGreaterThan(NOTE_WEIGHTS[code]);
+    }
+  }
+  const input: Array<IntegrityNote> = allCodes.map((code) => ({ code, message: code }));
+  const ranked = rankNotes(input);
+  expect(ranked[0]!.code).toBe("red_to_green_test_only");
+  for (let i = 1; i < ranked.length; i++) {
+    expect(NOTE_WEIGHTS[ranked[i - 1]!.code]).toBeGreaterThanOrEqual(NOTE_WEIGHTS[ranked[i]!.code]);
+  }
+  // Deterministic: same input gives the same score, capped at 100.
+  expect(computeRiskScore([])).toBe(0);
+  expect(computeRiskScore([{ code: "red_to_green_test_only", message: "x" }])).toBe(
+    NOTE_WEIGHTS.red_to_green_test_only,
+  );
+  expect(computeRiskScore(input)).toBe(100);
+  const built = buildIntegrity("rev_base", [
+    { code: "assertions_dropped", pattern: "A", file: "a.test.ts", message: "dropped" },
+    { code: "red_to_green_test_only", redRunId: "run_1", message: "traj" },
+  ]);
+  expect(built?.notes.map((n) => n.code)).toEqual(["red_to_green_test_only", "assertions_dropped"]);
+  expect(built?.riskScore).toBe(NOTE_WEIGHTS.red_to_green_test_only + NOTE_WEIGHTS.assertions_dropped);
+  expect(buildIntegrity("rev_base", [])).toBeUndefined();
+});
+
+test("trajectoryNote flags test-config-only edits and carries non-empty intent", () => {
+  const fakeRun = (overrides: Partial<RunRecord>): RunRecord => ({
+    runId: "run_red",
+    workspaceId: "ws_1",
+    revisionId: "rev_1",
+    snapshotHash: "h",
+    runner: "bun",
+    mode: "all",
+    isolation: "process",
+    filtered: false,
+    ok: false,
+    coverage: "full",
+    reason: "all",
+    selected: ["a.test.ts"],
+    escaped: [],
+    totalTests: 1,
+    passed: 0,
+    failed: 1,
+    skipped: 0,
+    startedAt: "2026-01-01T00:00:00Z",
+    finishedAt: "2026-01-01T00:00:01Z",
+    ...overrides,
+  });
+
+  const baseLink = {
+    revisionId: "rev_1",
+    changedFiles: ["src/add.ts"],
+    testFiles: new Set(["a.test.ts"]),
+    runs: [fakeRun({})],
+  };
+
+  // Config-only edit (vitest.config.ts) with no intent.
+  const unjustified = trajectoryNote([
+    { revisionId: "rev_2", changedFiles: ["vitest.config.ts"], testFiles: new Set(["a.test.ts"]), runs: [] },
+    baseLink,
+  ]);
+  expect(unjustified?.code).toBe("red_to_green_test_only");
+  expect(unjustified?.redRunId).toBe("run_red");
+  expect(unjustified?.intent).toBeUndefined();
+
+  // Whitespace-only intent is treated as unjustified.
+  const blankIntent = trajectoryNote([
+    {
+      revisionId: "rev_2",
+      changedFiles: ["a.test.ts"],
+      testFiles: new Set(["a.test.ts"]),
+      intent: "   ",
+      runs: [],
+    },
+    baseLink,
+  ]);
+  expect(blankIntent?.intent).toBeUndefined();
+
+  // Non-empty intent is carried on the note.
+  const justified = trajectoryNote([
+    {
+      revisionId: "rev_2",
+      changedFiles: ["a.test.ts"],
+      testFiles: new Set(["a.test.ts"]),
+      intent: "  spec changed: add now subtracts  ",
+      runs: [],
+    },
+    baseLink,
+  ]);
+  expect(justified?.code).toBe("red_to_green_test_only");
+  expect(justified?.intent).toBe("spec changed: add now subtracts");
 });
