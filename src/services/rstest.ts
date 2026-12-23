@@ -12,6 +12,231 @@ export const RSTEST_CONFIG = /^rstest\.config\.[cm]?[jt]s$/;
 export const isRstestTestFile = (rel: string): boolean => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(rel);
 
 /**
+ * Stands for "whatever rstest finds" in a suite's test files, when testfaf cannot tell which files
+ * those are. A run that holds it names no files, so rstest leaves nothing out.
+ */
+export const WHOLE_PROJECT = ".";
+
+export interface RstestFiles {
+  readonly files: Array<string>;
+  /** False when the config does not show which files are tests; `files` then holds `WHOLE_PROJECT`. */
+  readonly exact: boolean;
+  /** The project's own `include` chose the files, not rstest's default. */
+  readonly chosen?: boolean;
+}
+
+/** One token of a config: a string, a comment, a regular expression, or a character that nests or splits. */
+const TOKEN =
+  /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\/\*[\s\S]*?\*\/|\/\/[^\n]*|(?<=[(,=:[!&|?{};>]\s*)\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\/|[{}()[\],]/g;
+
+/** The comma-separated parts of the `{` or `[` opening at `start`, without comments; null when it never closes. */
+const partsOf = (code: string, start: number): Array<string> | null => {
+  const parts: Array<string> = [];
+  const tokens = new RegExp(TOKEN);
+  let depth = 0;
+  let part = "";
+  let from = start + 1;
+  tokens.lastIndex = start;
+  for (let m = tokens.exec(code); m; m = tokens.exec(code)) {
+    const [token] = m;
+    if (/^\/[*/]/.test(token)) {
+      part += code.slice(from, m.index);
+      from = tokens.lastIndex;
+    } else if (/^[{([]$/.test(token)) {
+      depth++;
+    } else if (/^[})\]]$/.test(token) ? --depth === 0 : token === "," && depth === 1) {
+      parts.push((part + code.slice(from, m.index)).trim());
+      part = "";
+      from = tokens.lastIndex;
+      if (depth === 0) return parts.filter((p) => p !== "");
+    }
+  }
+  return null;
+};
+
+/** The options a config file writes out, as text; null when some may come from elsewhere. */
+const optionsOf = (code: string): ReadonlyMap<string, string> | null => {
+  if (code.trim() === "") return new Map();
+  const open = /^[ \t]*(?:export\s+default|module\.exports\s*=)\s*(?:defineConfig\s*\(\s*)?\{/m.exec(code);
+  const parts = open && partsOf(code, open.index + open[0].length - 1);
+  if (!parts) return null;
+  const options = new Map<string, string>();
+  for (const part of parts) {
+    const [, name, value] = /^["']?([\w$]+)["']?\s*(?::\s*([\s\S]+)|\([\s\S]*|$)/.exec(part) ?? [];
+    if (name === undefined) return null; // `...shared` or `[computed]`
+    options.set(name, value ?? "");
+  }
+  return options;
+};
+
+/** The strings of an array written out in full, or null. */
+const stringsOf = (value: string): Array<string> | null => {
+  const parts = value.startsWith("[") ? partsOf(value, 0) : null;
+  return parts?.every((p) => /^(?:"[^"\\]*"|'[^'\\]*'|`[^`\\$]*`)$/.test(p)) ? parts.map((p) => p.slice(1, -1)) : null;
+};
+
+/** `pattern` in the syntax of Bun's globs, which have `{a,b}` but no `@(a|b)` or `?(a)`; null when it has no equivalent. */
+const toBunPattern = (pattern: string): string | null => {
+  const glob = pattern
+    .replace(/^(?:<rootDir>\/|\.\/)+/, "")
+    .replace(/([?@])\(([^()]*)\)/g, (_, kind: string, body: string) => `{${body.replaceAll("|", ",")}${kind === "?" ? "," : ""}}`);
+  // Rstest also takes `[id]` as a folder of that very name, so only the usual `[jt]s` is read here.
+  return /^(?:[!/]|\.\.\/)|[()<>\\]|\[(?!(?:jt|tj|cm|mc)\])/.test(glob) ? null : glob;
+};
+
+/** The globs `value` lists; null when it cannot be read. */
+const globsOf = (value: string): Array<string> | null => {
+  const globs = stringsOf(value)?.map(toBunPattern);
+  return globs?.every((g) => g !== null) ? globs : null;
+};
+
+const matches = (globs: ReadonlyArray<string>, file: string): boolean => globs.some((g) => new Bun.Glob(g).match(file));
+
+/** Rstest skips a folder its `exclude` names, and so everything in it. */
+const isExcluded = (globs: ReadonlyArray<string>, file: string): boolean =>
+  globs.length > 0 && file.split("/").some((_, i, parts) => matches(globs, parts.slice(0, i + 1).join("/")));
+
+interface ScriptFlags {
+  /** The flags that decide which files are tests, as rstest takes them. */
+  readonly args: ReadonlyArray<string>;
+  /** The config `-c` names. */
+  readonly config?: string;
+  /** Whether a flag other than `-c` is among them. */
+  readonly narrows: boolean;
+  /** Why the script may run tests that `args` does not, and what to do; null when it doesn't. Such a run is never green. */
+  readonly missed: string | null;
+}
+
+const FILE_FLAG = /^(--include|--exclude|--project|--root|-r|--config|-c|--config-loader)(?:=([\s\S]*))?$/;
+const WORD = /&&|\|\||[;&|\n]|(?:[^\s"'\\;&|]|\\.|"(?:\\.|[^"\\])*"|'[^']*')+/g;
+const unquote = (word: string): string =>
+  word.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'|\\(.)/g, (_, double, single, escaped) => double?.replace(/\\(["\\$`])/g, "$1") ?? single ?? escaped);
+
+/** The commands `scripts[name]` runs, as words still in their quotes, following `npm run other`. */
+const commandsOf = (scripts: Readonly<Record<string, string>>, name: string, seen: ReadonlyArray<string> = []): Array<Array<string>> => {
+  const commands: Array<Array<string>> = [[]];
+  for (const [word] of (scripts[name] ?? "").matchAll(WORD)) {
+    if (/^(?:&&|\|\||[;&|\n])$/.test(word)) commands.push([]);
+    else commands.at(-1)!.push(word);
+  }
+  return commands.flatMap((words) => {
+    const at = words.findIndex((w) => /^(?:npm|pnpm|yarn|bun)$/.test(w));
+    const other = at < 0 ? undefined : words[words[at + 1] === "run" ? at + 2 : at + 1];
+    if (other === undefined || typeof scripts[other] !== "string" || other === name || seen.includes(other)) return [words];
+    const extra = words.slice(words.indexOf(other) + 1).filter((w) => w !== "--");
+    const inner = commandsOf(scripts, other, [...seen, name]);
+    return inner.map((c, i) => (i === inner.length - 1 ? [...c, ...extra] : c));
+  });
+};
+
+/** What the project's `test` script tells rstest about its test files. */
+export const rstestScriptFlags = (rootDir: string): ScriptFlags => {
+  let scripts: Record<string, string> = {};
+  try {
+    scripts = (JSON.parse(Fs.readFileSync(Path.join(rootDir, "package.json"), "utf-8")) as { scripts?: Record<string, string> }).scripts ?? {};
+  } catch {
+    // No package.json to read, so no flags.
+  }
+  const runs: Array<Omit<ScriptFlags, "missed"> & { readonly computed: boolean }> = [];
+  for (const words of commandsOf(scripts, "test")) {
+    const at = words.findIndex((w) => /(?:^|\/)rstest$/.test(unquote(w)));
+    if (at < 0) continue;
+    const args: Array<string> = [];
+    let config: string | undefined;
+    let narrows = false;
+    let computed = false;
+    for (let i = at + 1; i < words.length; i++) {
+      const [, flag, joined] = FILE_FLAG.exec(unquote(words[i]!)) ?? [];
+      if (flag === undefined) continue;
+      const raw = joined === undefined ? words[++i] : words[i];
+      if (raw === undefined) break;
+      // The shell fills these in, and testfaf does not run the script.
+      if (/[$`]/.test(raw.replace(/'[^']*'/g, ""))) computed = true;
+      const value = joined ?? unquote(raw);
+      args.push(flag, value);
+      if (flag === "-c" || flag === "--config") config = Path.posix.normalize(value);
+      else if (flag !== "--config-loader") narrows = true;
+    }
+    runs.push({ args, narrows, computed, ...(config !== undefined ? { config } : {}) });
+  }
+  const [first] = runs;
+  if (!first) return { args: [], narrows: false, missed: null };
+  const { computed, ...flags } = first;
+  if (computed) {
+    return { args: [], narrows: false, missed: "the `test` script gives rstest a flag with a shell variable, which testfaf cannot fill in. Write its value out." };
+  }
+  const differs = runs.some((r) => JSON.stringify(r.args) !== JSON.stringify(first.args));
+  return { ...flags, missed: differs ? "the `test` script runs rstest more than once with different flags, and testfaf runs only the first. Use one command, for example with `projects` in the config." : null };
+};
+
+const DEFAULT_EXCLUDE = ["**/node_modules/**", "**/dist/**", "**/.{idea,git,cache,output,temp}/**"];
+const ANY_CONFIG = /(?:^|\/)rstest[^/]*\.config\.[cm]?[jt]s$|(?:^|\/)rstest\.[^/]*config[^/]*\.[cm]?[jt]s$/;
+/** Options that decide which files are tests. */
+const FILE_OPTIONS = ["include", "includeSource", "exclude", "root", "extends", "projects"];
+
+/**
+ * The files `rstest run` would run in `rootDir`: those its config includes, and sources with
+ * in-source tests. The config is read as text, never executed, so one that computes its patterns
+ * (or takes them from another file) is left to rstest itself: see `WHOLE_PROJECT`. So are flags in
+ * the `test` script that choose files, other than the config's name.
+ */
+export const rstestTestFiles = (rootDir: string, allFiles: ReadonlyArray<string>): RstestFiles => {
+  const read = (rel: string): string => {
+    try {
+      return Fs.readFileSync(Path.join(rootDir, rel), "utf-8");
+    } catch {
+      return "";
+    }
+  };
+  const byName = allFiles.filter(isRstestTestFile);
+  // The files with a test's name stay listed, so no other runner takes them for its own.
+  const whole = { files: [WHOLE_PROJECT, ...byName], exact: false };
+
+  const flags = rstestScriptFlags(rootDir);
+  // `--include`, `--root` and the like are passed on, and rstest works out what they come to.
+  if (flags.narrows || (flags.config !== undefined && !allFiles.includes(flags.config))) return whole;
+  const config = flags.config ?? allFiles.find((f) => RSTEST_CONFIG.test(f));
+  if (config === undefined) return { files: byName, exact: true };
+  const options = optionsOf(read(config));
+  if (!options || options.has("root") || options.has("extends")) return whole;
+
+  const projects = options.get("projects");
+  if (projects !== undefined) {
+    // Each project has patterns of its own. Without any, the default ones hold everywhere.
+    const named = stringsOf(projects);
+    const plain =
+      named?.every((p) => !/\.[cm]?[jt]s$/.test(p) || ANY_CONFIG.test(p)) &&
+      FILE_OPTIONS.every((o) => o === "projects" || !options.has(o)) &&
+      allFiles
+        .filter((f) => f !== config && ANY_CONFIG.test(f))
+        .every((f) => {
+          const own = optionsOf(read(f));
+          return own !== null && FILE_OPTIONS.every((o) => !own.has(o));
+        });
+    return plain ? { files: byName, exact: true } : whole;
+  }
+
+  const globs = (name: string) => (options.has(name) ? globsOf(options.get(name)!) : []);
+  const include = globs("include");
+  const includeSource = globs("includeSource");
+  const exclude = globs("exclude")?.map((g) => g.replace(/\/$/, ""));
+  if (!include || !includeSource || !exclude) return whole;
+
+  // testfaf does not look into some folders (`examples/`, `fixtures/`), but this config may.
+  const unseen = [...include, ...includeSource].some((glob) => {
+    const folder = /^(?:[^*?[{/]+\/)+/.exec(glob)?.[0];
+    return folder !== undefined && !allFiles.some((f) => f.startsWith(folder)) && Fs.existsSync(Path.join(rootDir, folder));
+  });
+  if (unseen) return whole;
+
+  const isTest = (f: string) =>
+    (options.has("include") ? matches(include, f) : isRstestTestFile(f)) ||
+    (matches(includeSource, f) && read(f).includes("import.meta.rstest"));
+  const excluded = [...DEFAULT_EXCLUDE, ...exclude];
+  return { files: allFiles.filter((f) => isTest(f) && !isExcluded(excluded, f)), exact: true, chosen: options.has("include") };
+};
+
+/**
  * Whether the project's rstest can be told to run exactly one file. Before 0.12 a path also
  * matches every longer path that contains it (`src/a.test.ts` runs `lib/src/a.test.ts` too), so
  * two shards could run the same tests. A version that cannot be read counts as current.
@@ -29,8 +254,9 @@ export const rstestMatchesExactly = (rootDir: string): boolean => {
 /** Arguments after the `rstest` program itself. */
 export const rstestArgs = (rootDir: string, files: ReadonlyArray<string>, filter?: string): Array<string> => [
   "run",
+  ...rstestScriptFlags(rootDir).args,
   // Quotes that reach rstest make it match the whole path.
-  ...(rstestMatchesExactly(rootDir) ? files.map((f) => `"${f}"`) : files),
+  ...(files.includes(WHOLE_PROJECT) ? [] : rstestMatchesExactly(rootDir) ? files.map((f) => `"${f}"`) : files),
   "--pool.maxWorkers=1",
   // Named, since rstest prints a Markdown report instead when it thinks an agent is reading. The
   // JUnit report goes to stdout (no flag sets a path), and comes last because it is named last.

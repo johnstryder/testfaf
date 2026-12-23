@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { RunnerKind } from "../schema.ts";
 import { walkFiles } from "./detector.ts";
+import { WHOLE_PROJECT } from "./rstest.ts";
 import { storybookConfigDirs } from "./storybook.ts";
 
 export interface DependencyGraphService {
@@ -305,6 +306,8 @@ const dependentsIn = (graph: ImportGraph, roots: Iterable<string>): Set<string> 
 const jsBoundaryTests = (graph: ImportGraph, allTests: ReadonlyArray<string>): Array<string> => {
   if (graph.network.size === 0 && graph.marked.size === 0) return [];
   const testSet = new Set(allTests);
+  // Any of them may be a test that only rstest knows of.
+  if (testSet.has(WHOLE_PROJECT)) return [WHOLE_PROJECT];
   const appCode = new Set<string>();
   for (const f of graph.allFiles) {
     if (CODE_FILE.test(f) && !testSet.has(f) && !graph.importers.has(f)) appCode.add(f);
@@ -487,6 +490,7 @@ export const collectShardClosure = (
   rootDir: string,
   seedFiles: ReadonlyArray<string>,
 ): Array<string> => {
+  if (seedFiles.includes(WHOLE_PROJECT)) return walkFiles(rootDir);
   const visited = new Set<string>();
   const queue: Array<string> = [];
 

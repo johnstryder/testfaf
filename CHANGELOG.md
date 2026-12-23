@@ -60,6 +60,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 
 ### Fixed
 
+- `rstest`: tests that a custom `include` names, and in-source tests (`includeSource`), were silently left out, so a run could be green while they failed. Both now run, and `exclude` is followed. So are the `test` script's `-c`, `--include`, `--exclude`, `--root` and `--project`. A config that computes its patterns is left to rstest itself, in one shard. A `test` script that runs rstest more than once with different flags, or gives it a flag with a shell variable, is never green, as testfaf cannot run all of it. Earlier `rstest` passes, and revisions they marked green, are not reused.
 - **PHPUnit before 10.4, and Pest 2 before 2.21,** ran only the first file of each shard and still passed, so failures in the other files went unseen. Every file now runs once. `phpunit` and `pest` passes cached before this fix, and revisions they marked green, are not reused. `phpunit` counts now include errors, skipped and incomplete tests.
 - On PHPUnit 12 and later, a name filter that matches nothing in one shard no longer fails the run.
 - vitest runs each test file in one shard only. It matches the files on its command line as substrings, so the shard given `a.test.ts` also ran `src/a.test.ts`, which inflated counts and could put a failure on the wrong shard. Naming a file in `files` mode now runs just that file too.
