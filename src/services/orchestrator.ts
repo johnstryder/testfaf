@@ -50,7 +50,7 @@ import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { classifyTest, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
 import { collectShardClosure, DependencyGraph, GRAPH_RUNNERS } from "./graph.ts";
-import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
+import { compareTestFiles, countNotes, isTestSupport, testFilesOf, trajectoryNote } from "./integrity.ts";
 import {
   applyMutant,
   candidateMutants,
@@ -1345,7 +1345,15 @@ export const TestOrchestratorLive = Layer.effect(
             const note = yield* trajectory(rev);
             if (note) notes.unshift(note);
           }
-          const integrity = integrityOf(applied.parentRevisionId, notes);
+          const parent = yield* store.getRevision(req.workspaceId, applied.parentRevisionId);
+          const tests = new Set([...testFilesOf(parent.detected), ...testFilesOf(applied.detected)]);
+          const touchedTestFiles =
+            applied.changedFiles.some((f) => isTestSupport(f, tests)) ||
+            applied.deletedFiles.some((f) => isTestSupport(f, tests));
+          const integrity: Integrity | undefined =
+            notes.length > 0 || touchedTestFiles
+              ? { baseRevisionId: applied.parentRevisionId, notes }
+              : undefined;
 
           return {
             workspaceId: req.workspaceId,
