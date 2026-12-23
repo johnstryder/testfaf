@@ -64,10 +64,42 @@ const EXT_CANDIDATES = [
   ".jsx",
   ".mts",
   ".mjs",
+  ".cts",
+  ".cjs",
   "/index.ts",
   "/index.tsx",
   "/index.js",
+  "/index.mts",
+  "/index.mjs",
 ];
+
+const DECLARATION_FILE = /\.d\.[cm]?ts$/;
+
+const resolveInSet = (
+  rawPath: string,
+  allFileSet: ReadonlySet<string>,
+  opts?: { readonly skipDeclarations?: boolean },
+): string | null => {
+  const norm = Path.posix.normalize(rawPath.replace(/\\/g, "/")).replace(/^\.\//, "").replace(/\/+$/, "");
+  if (norm === "" || norm === ".") {
+    for (const cand of ["index.ts", "index.tsx", "index.js", "index.mts", "index.mjs"]) {
+      if (allFileSet.has(cand)) return cand;
+    }
+    return null;
+  }
+  if (norm.startsWith("..")) return null;
+  const stripped = norm.replace(/\.(?:js|jsx|mjs|cjs)$/, "");
+  const bases = stripped === norm ? [norm] : [norm, stripped];
+  for (const base of bases) {
+    for (const ext of EXT_CANDIDATES) {
+      const cand = `${base}${ext}`;
+      if (!allFileSet.has(cand)) continue;
+      if (opts?.skipDeclarations && DECLARATION_FILE.test(cand)) continue;
+      return cand;
+    }
+  }
+  return null;
+};
 
 const extractImports = (relFile: string, content: string): Array<string> => {
   const specs: Array<string> = [];
@@ -94,21 +126,7 @@ const resolveSpec = (
   fromRel: string,
   spec: string,
   allFileSet: ReadonlySet<string>,
-): string | null => {
-  const fromDir = Path.posix.dirname(fromRel);
-  const stripped = spec.replace(/\.(?:js|jsx|mjs|cjs)$/, "");
-  const bases = [
-    Path.posix.normalize(Path.posix.join(fromDir, spec)),
-    Path.posix.normalize(Path.posix.join(fromDir, stripped)),
-  ];
-  for (const base of bases) {
-    for (const ext of EXT_CANDIDATES) {
-      const cand = `${base}${ext}`;
-      if (allFileSet.has(cand)) return cand;
-    }
-  }
-  return null;
-};
+): string | null => resolveInSet(Path.posix.join(Path.posix.dirname(fromRel), spec), allFileSet);
 
 const CODE_FILE = /\.(?:ts|tsx|js|jsx|mts|mjs|cts|cjs)$/;
 
@@ -213,14 +231,48 @@ const readJson = (path: string): Record<string, unknown> => {
   }
 };
 
-/** Packages that certainly come from the registry, not from this repo. */
-const installedPackages = (rootDir: string, files: ReadonlyArray<string>): ReadonlySet<string> => {
+const readJsonc = (path: string): Record<string, unknown> => {
+  try {
+    const parsed = Bun.JSONC.parse(Fs.readFileSync(path, "utf-8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+};
+
+interface WorkspacePackage {
+  readonly name: string;
+  readonly dir: string;
+  readonly pkg: Record<string, unknown>;
+}
+
+/**
+ * Scans every `package.json` in the repo to separate registry dependencies (`external`)
+ * from local workspace packages (`workspacePackages`).
+ */
+const scanPackages = (
+  rootDir: string,
+  files: ReadonlyArray<string>,
+): {
+  readonly external: ReadonlySet<string>;
+  readonly workspacePackages: ReadonlyMap<string, WorkspacePackage>;
+} => {
   const external = new Set<string>();
   const local = new Set<string>();
+  const workspacePackages = new Map<string, WorkspacePackage>();
   for (const file of files) {
     if (Path.posix.basename(file) !== "package.json") continue;
     const pkg = readJson(Path.join(rootDir, file));
-    if (typeof pkg.name === "string") local.add(pkg.name);
+    if (typeof pkg.name === "string") {
+      local.add(pkg.name);
+      const dir = Path.posix.dirname(file);
+      const existing = workspacePackages.get(pkg.name);
+      if (!existing || dir.split("/").length < existing.dir.split("/").length) {
+        workspacePackages.set(pkg.name, { name: pkg.name, dir, pkg });
+      }
+    }
     for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
       for (const [name, version] of Object.entries((pkg[field] as Record<string, unknown>) ?? {})) {
         if (/^(?:workspace|file|link|portal):/.test(String(version))) local.add(name);
@@ -229,11 +281,492 @@ const installedPackages = (rootDir: string, files: ReadonlyArray<string>): Reado
     }
   }
   for (const name of local) external.delete(name);
-  return external;
+  return { external, workspacePackages };
 };
 
 const packageName = (spec: string): string =>
   spec.split("/").slice(0, spec.startsWith("@") ? 2 : 1).join("/");
+
+const EXPORT_CONDITIONS = ["source", "development", "bun", "import", "module", "default", "node", "require", "types"];
+
+const collectExportTargets = (value: unknown, out: Array<string> = []): Array<string> => {
+  if (typeof value === "string") {
+    out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectExportTargets(item, out);
+  } else if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const seen = new Set<string>();
+    for (const key of EXPORT_CONDITIONS) {
+      if (key in rec) {
+        seen.add(key);
+        collectExportTargets(rec[key], out);
+      }
+    }
+    for (const [key, val] of Object.entries(rec)) {
+      if (!seen.has(key)) collectExportTargets(val, out);
+    }
+  }
+  return out;
+};
+
+const resolveWorkspacePackage = (
+  spec: string,
+  workspacePackages: ReadonlyMap<string, WorkspacePackage>,
+  allFileSet: ReadonlySet<string>,
+): string | null => {
+  const pkgName = packageName(spec);
+  const ws = workspacePackages.get(pkgName);
+  if (!ws) return null;
+  const subpath = spec === pkgName ? "." : `./${spec.slice(pkgName.length + 1)}`;
+  const joinDir = (rel: string) => (ws.dir === "." ? rel : Path.posix.join(ws.dir, rel));
+
+  if (ws.pkg.exports != null) {
+    let candidates: Array<string> = [];
+    if (typeof ws.pkg.exports === "string" || Array.isArray(ws.pkg.exports)) {
+      if (subpath === ".") candidates = collectExportTargets(ws.pkg.exports);
+    } else if (typeof ws.pkg.exports === "object") {
+      const exportsObj = ws.pkg.exports as Record<string, unknown>;
+      const keys = Object.keys(exportsObj);
+      const isSubpathMap = keys.some((k) => k.startsWith("."));
+      if (!isSubpathMap) {
+        if (subpath === ".") candidates = collectExportTargets(exportsObj);
+      } else if (subpath in exportsObj) {
+        candidates = collectExportTargets(exportsObj[subpath]);
+      } else {
+        const patterns = keys
+          .filter((k) => k.includes("*"))
+          .map((k) => {
+            const star = k.indexOf("*");
+            return { key: k, prefix: k.slice(0, star), suffix: k.slice(star + 1) };
+          })
+          .filter(
+            (p) =>
+              subpath.startsWith(p.prefix) &&
+              subpath.endsWith(p.suffix) &&
+              subpath.length >= p.prefix.length + p.suffix.length,
+          )
+          .sort((a, b) => b.prefix.length - a.prefix.length || b.suffix.length - a.suffix.length);
+        for (const p of patterns) {
+          const mid = subpath.slice(p.prefix.length, subpath.length - p.suffix.length);
+          for (const target of collectExportTargets(exportsObj[p.key])) {
+            candidates.push(target.replaceAll("*", mid));
+          }
+        }
+      }
+    }
+    for (const cand of candidates) {
+      const hit = resolveInSet(joinDir(cand), allFileSet, { skipDeclarations: true });
+      if (hit) return hit;
+    }
+  }
+
+  if (subpath === ".") {
+    for (const field of ["source", "module", "main", "types", "typings"]) {
+      const val = ws.pkg[field];
+      if (typeof val !== "string") continue;
+      const hit = resolveInSet(joinDir(val), allFileSet, { skipDeclarations: true });
+      if (hit) return hit;
+    }
+  } else if (ws.pkg.exports == null) {
+    const hit = resolveInSet(joinDir(subpath), allFileSet, { skipDeclarations: true });
+    if (hit) return hit;
+  }
+  return null;
+};
+
+interface TsPathEntry {
+  readonly prefix: string;
+  readonly suffix: string | null;
+  readonly targets: ReadonlyArray<string>;
+  readonly baseDir: string;
+}
+
+interface TsConfigData {
+  readonly baseUrl: string | undefined;
+  readonly entries: ReadonlyArray<TsPathEntry>;
+}
+
+const loadTsConfigFile = (
+  rootDir: string,
+  relPath: string,
+  cache: Map<string, TsConfigData>,
+  visiting: Set<string>,
+): TsConfigData => {
+  const norm = Path.posix.normalize(relPath);
+  const cached = cache.get(norm);
+  if (cached) return cached;
+  if (visiting.has(norm)) return { baseUrl: undefined, entries: [] };
+  visiting.add(norm);
+
+  const abs = Path.join(rootDir, norm);
+  const raw = readJsonc(abs);
+  const configDir = Path.posix.dirname(norm);
+
+  let inheritedBaseUrl: string | undefined;
+  const entryMap = new Map<string, TsPathEntry>();
+
+  const extendsVal = raw.extends;
+  const parents = typeof extendsVal === "string" ? [extendsVal] : Array.isArray(extendsVal) ? extendsVal : [];
+  for (const parentSpec of parents) {
+    if (typeof parentSpec !== "string" || !parentSpec.startsWith(".")) continue;
+    const base = configDir === "." ? parentSpec : Path.posix.join(configDir, parentSpec);
+    const parentRel = [base, `${base}.json`].find((c) => Fs.existsSync(Path.join(rootDir, c)));
+    if (!parentRel) continue;
+    const parent = loadTsConfigFile(rootDir, parentRel, cache, visiting);
+    if (parent.baseUrl !== undefined) inheritedBaseUrl = parent.baseUrl;
+    for (const e of parent.entries) {
+      entryMap.set(e.suffix === null ? e.prefix : `${e.prefix}*${e.suffix}`, e);
+    }
+  }
+
+  const co = (raw.compilerOptions as Record<string, unknown> | undefined) ?? {};
+  const baseUrl =
+    typeof co.baseUrl === "string"
+      ? Path.posix.normalize(configDir === "." ? co.baseUrl : Path.posix.join(configDir, co.baseUrl))
+      : inheritedBaseUrl;
+
+  if (co.paths && typeof co.paths === "object" && !Array.isArray(co.paths)) {
+    const pathsBaseDir = baseUrl ?? configDir;
+    for (const [pattern, rawTargets] of Object.entries(co.paths as Record<string, unknown>)) {
+      if (!Array.isArray(rawTargets)) continue;
+      const targets = rawTargets.filter((t): t is string => typeof t === "string");
+      if (targets.length === 0) continue;
+      const star = pattern.indexOf("*");
+      entryMap.set(pattern, {
+        prefix: star === -1 ? pattern : pattern.slice(0, star),
+        suffix: star === -1 ? null : pattern.slice(star + 1),
+        targets,
+        baseDir: pathsBaseDir,
+      });
+    }
+  }
+
+  const entries = [...entryMap.values()].sort((a, b) => {
+    if ((a.suffix === null) !== (b.suffix === null)) return a.suffix === null ? -1 : 1;
+    return b.prefix.length - a.prefix.length;
+  });
+  const data: TsConfigData = { baseUrl, entries };
+  cache.set(norm, data);
+  return data;
+};
+
+const loadTsConfigs = (
+  rootDir: string,
+  files: ReadonlyArray<string>,
+): ReadonlyMap<string, TsConfigData> => {
+  const byDir = new Map<string, TsConfigData>();
+  const cache = new Map<string, TsConfigData>();
+  for (const file of files) {
+    if (Path.posix.basename(file) !== "tsconfig.json") continue;
+    const data = loadTsConfigFile(rootDir, file, cache, new Set());
+    if (data.entries.length > 0 || data.baseUrl !== undefined) {
+      byDir.set(Path.posix.dirname(file), data);
+    }
+  }
+  return byDir;
+};
+
+const resolveWithTsConfigData = (
+  data: TsConfigData,
+  spec: string,
+  allFileSet: ReadonlySet<string>,
+  external: ReadonlySet<string>,
+): string | null => {
+  for (const entry of data.entries) {
+    if (entry.suffix === null) {
+      if (spec !== entry.prefix) continue;
+      for (const target of entry.targets) {
+        const cand = entry.baseDir === "." ? target : Path.posix.join(entry.baseDir, target);
+        const hit = resolveInSet(cand, allFileSet);
+        if (hit) return hit;
+      }
+    } else {
+      if (
+        !spec.startsWith(entry.prefix) ||
+        !spec.endsWith(entry.suffix) ||
+        spec.length < entry.prefix.length + entry.suffix.length
+      ) {
+        continue;
+      }
+      const mid = spec.slice(entry.prefix.length, spec.length - entry.suffix.length);
+      for (const target of entry.targets) {
+        const substituted = target.replace("*", mid);
+        const cand = entry.baseDir === "." ? substituted : Path.posix.join(entry.baseDir, substituted);
+        const hit = resolveInSet(cand, allFileSet);
+        if (hit) return hit;
+      }
+    }
+  }
+  if (data.baseUrl !== undefined && !external.has(packageName(spec))) {
+    const cand = data.baseUrl === "." ? spec : Path.posix.join(data.baseUrl, spec);
+    const hit = resolveInSet(cand, allFileSet);
+    if (hit) return hit;
+  }
+  return null;
+};
+
+const resolveTsConfig = (
+  fromRel: string,
+  spec: string,
+  tsConfigs: ReadonlyMap<string, TsConfigData>,
+  allFileSet: ReadonlySet<string>,
+  external: ReadonlySet<string>,
+): string | null => {
+  if (tsConfigs.size === 0) return null;
+  let dir = Path.posix.dirname(fromRel);
+  const tried = new Set<string>();
+  while (true) {
+    const data = tsConfigs.get(dir);
+    if (data && !tried.has(dir)) {
+      tried.add(dir);
+      const hit = resolveWithTsConfigData(data, spec, allFileSet, external);
+      if (hit) return hit;
+    }
+    if (dir === ".") break;
+    dir = Path.posix.dirname(dir);
+  }
+  return null;
+};
+
+type AliasRule =
+  | { readonly kind: "string"; readonly find: string; readonly replacement: string; readonly configDir: string }
+  | { readonly kind: "regex"; readonly find: RegExp; readonly replacement: string; readonly configDir: string };
+
+const VITE_CONFIG_FILE = /(?:^|\/)(?:(?:vite|vitest)\.config|vitest\.(?:workspace|projects))\.[cm]?[jt]s$/;
+
+/** Extracts the body inside a balanced `{...}` or `[...]` starting at `openIndex`. */
+const extractBalanced = (text: string, openIndex: number): string | null => {
+  const open = text[openIndex];
+  const close = open === "{" ? "}" : open === "[" ? "]" : null;
+  if (!close) return null;
+  let depth = 0;
+  let prevSig = "";
+  for (let i = openIndex; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      if (nl === -1) return null;
+      i = nl;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end === -1) return null;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      for (i++; i < text.length; i++) {
+        if (text[i] === "\\") i++;
+        else if (text[i] === ch) break;
+      }
+      prevSig = ch;
+      continue;
+    }
+    if (ch === "/" && (prevSig === "" || ":,[(=!&|?{;".includes(prevSig))) {
+      for (i++; i < text.length; i++) {
+        if (text[i] === "\\") i++;
+        else if (text[i] === "/") break;
+      }
+      prevSig = "/";
+      continue;
+    }
+    if (ch === open) depth++;
+    else if (ch === close) {
+      depth--;
+      if (depth === 0) return text.slice(openIndex + 1, i);
+    }
+    if (!/\s/.test(ch)) prevSig = ch;
+  }
+  return null;
+};
+
+const splitTopLevel = (body: string): Array<string> => {
+  const parts: Array<string> = [];
+  let start = 0;
+  let depth = 0;
+  let prevSig = "";
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    if (ch === "/" && body[i + 1] === "/") {
+      const nl = body.indexOf("\n", i + 2);
+      if (nl === -1) break;
+      i = nl;
+      continue;
+    }
+    if (ch === "/" && body[i + 1] === "*") {
+      const end = body.indexOf("*/", i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      for (i++; i < body.length; i++) {
+        if (body[i] === "\\") i++;
+        else if (body[i] === ch) break;
+      }
+      prevSig = ch;
+      continue;
+    }
+    if (ch === "/" && (prevSig === "" || ":,[(=!&|?{;".includes(prevSig))) {
+      for (i++; i < body.length; i++) {
+        if (body[i] === "\\") i++;
+        else if (body[i] === "/") break;
+      }
+      prevSig = "/";
+      continue;
+    }
+    if (ch === "{" || ch === "[" || ch === "(") depth++;
+    else if (ch === "}" || ch === "]" || ch === ")") depth--;
+    else if (ch === "," && depth === 0) {
+      const slice = body.slice(start, i).trim();
+      if (slice) parts.push(slice);
+      start = i + 1;
+    }
+    if (!/\s/.test(ch)) prevSig = ch;
+  }
+  const tail = body.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+};
+
+const stripLeadingComments = (s: string): string =>
+  s.replace(/^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, "").trim();
+
+/** Extracts a relative path from common static Vite alias replacement expressions. */
+const extractStaticPath = (expr: string): string | null => {
+  const trimmed = stripLeadingComments(expr);
+  const strMatch = /^["']([^"']+)["']$/.exec(trimmed);
+  if (strMatch) return strMatch[1]!;
+
+  const urlMatch = /new\s+URL\s*\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)/.exec(trimmed);
+  if (urlMatch) return urlMatch[1]!;
+
+  const resolveMatch = /^(?:[A-Za-z_$][\w$]*\.)?(?:resolve|join)\s*\(([^()]+)\)$/.exec(trimmed);
+  if (resolveMatch) {
+    const args = splitTopLevel(resolveMatch[1]!);
+    const segments: Array<string> = [];
+    for (const arg of args) {
+      const s = /^["']([^"']+)["']$/.exec(arg);
+      if (s) {
+        segments.push(s[1]!);
+      } else if (/^(?:__dirname|import\.meta\.dirname|process\.cwd\(\)|root|rootDir)$/.test(arg)) {
+        continue;
+      } else {
+        return null;
+      }
+    }
+    if (segments.length > 0) return Path.posix.join(...segments);
+  }
+  return null;
+};
+
+const parseViteAliases = (content: string, configDir: string): Array<AliasRule> => {
+  const rules: Array<AliasRule> = [];
+  const aliasRe = /\balias\s*:\s*([\[{])/g;
+  for (const m of content.matchAll(aliasRe)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const body = extractBalanced(content, openIdx);
+    if (!body) continue;
+    if (m[1] === "{") {
+      const objRules: Array<AliasRule> = [];
+      for (const entry of splitTopLevel(body)) {
+        const kv = /^(?:["']([^"']+)["']|([A-Za-z_$][\w$-]*))\s*:\s*([\s\S]+)$/.exec(stripLeadingComments(entry));
+        if (!kv) continue;
+        const find = kv[1] ?? kv[2]!;
+        const replacement = extractStaticPath(kv[3]!);
+        if (replacement !== null) {
+          objRules.push({ kind: "string", find, replacement, configDir });
+        }
+      }
+      objRules.sort((a, b) => (b.kind === "string" ? b.find.length : 0) - (a.kind === "string" ? a.find.length : 0));
+      rules.push(...objRules);
+    } else {
+      for (const rawItem of splitTopLevel(body)) {
+        const item = stripLeadingComments(rawItem);
+        if (!item.startsWith("{")) continue;
+        const inner = extractBalanced(item, 0);
+        if (!inner) continue;
+        let findStr: string | null = null;
+        let findRe: RegExp | null = null;
+        let replacement: string | null = null;
+        for (const prop of splitTopLevel(inner)) {
+          const kv = /^([A-Za-z_$][\w$]*)\s*:\s*([\s\S]+)$/.exec(stripLeadingComments(prop));
+          if (!kv) continue;
+          const [, key, val] = kv;
+          if (key === "find") {
+            const s = /^["']([^"']+)["']$/.exec(val!.trim());
+            const r = /^\/((?:\\.|[^/\\])+)\/([dgimsuvy]*)$/.exec(val!.trim());
+            if (s) findStr = s[1]!;
+            else if (r) {
+              try {
+                findRe = new RegExp(r[1]!, r[2]);
+              } catch {
+                // ignore invalid regex
+              }
+            }
+          } else if (key === "replacement") {
+            replacement = extractStaticPath(val!);
+          }
+        }
+        if (replacement === null) continue;
+        if (findStr !== null) rules.push({ kind: "string", find: findStr, replacement, configDir });
+        else if (findRe !== null) rules.push({ kind: "regex", find: findRe, replacement, configDir });
+      }
+    }
+  }
+  return rules;
+};
+
+const loadViteAliases = (rootDir: string, files: ReadonlyArray<string>): ReadonlyArray<AliasRule> => {
+  const rules: Array<AliasRule> = [];
+  for (const file of files) {
+    if (!VITE_CONFIG_FILE.test(file)) continue;
+    try {
+      const content = Fs.readFileSync(Path.join(rootDir, file), "utf-8");
+      rules.push(...parseViteAliases(content, Path.posix.dirname(file)));
+    } catch {
+      // ignore unreadable config
+    }
+  }
+  // Prefer deeper (more specific) config dirs before root "."
+  rules.sort((a, b) => {
+    const da = a.configDir === "." ? 0 : a.configDir.split("/").length;
+    const db = b.configDir === "." ? 0 : b.configDir.split("/").length;
+    return db - da;
+  });
+  return rules;
+};
+
+const resolveViteAlias = (
+  fromRel: string,
+  spec: string,
+  rules: ReadonlyArray<AliasRule>,
+  allFileSet: ReadonlySet<string>,
+): string | null => {
+  for (const rule of rules) {
+    if (rule.configDir !== "." && !fromRel.startsWith(`${rule.configDir}/`)) continue;
+    let replaced: string;
+    if (rule.kind === "regex") {
+      if (!rule.find.test(spec)) continue;
+      replaced = spec.replace(rule.find, rule.replacement);
+    } else if (spec === rule.find) {
+      replaced = rule.replacement;
+    } else if (rule.find.endsWith("/") && spec.startsWith(rule.find)) {
+      replaced = `${rule.replacement}${spec.slice(rule.find.length)}`;
+    } else if (spec.startsWith(`${rule.find}/`)) {
+      replaced = `${rule.replacement.replace(/\/+$/, "")}${spec.slice(rule.find.length)}`;
+    } else {
+      continue;
+    }
+    const clean = replaced.replace(/^\/+/, "");
+    const cand = rule.configDir === "." ? clean : Path.posix.join(rule.configDir, clean);
+    const hit = resolveInSet(cand, allFileSet);
+    if (hit) return hit;
+  }
+  return null;
+};
 
 interface ImportGraph {
   readonly allFiles: ReadonlyArray<string>;
@@ -257,7 +790,9 @@ const buildGraph = (rootDir: string, allFiles: ReadonlyArray<string> = walkFiles
   const unclear = new Set<string>();
   const network = new Set<string>();
   const marked = new Set<string>();
-  const external = installedPackages(rootDir, allFiles);
+  const { external, workspacePackages } = scanPackages(rootDir, allFiles);
+  const tsConfigs = loadTsConfigs(rootDir, allFiles);
+  const viteAliases = loadViteAliases(rootDir, allFiles);
   for (const rel of allFiles) {
     if (!CODE_FILE.test(rel)) continue;
     const parsed = readCode(Path.join(rootDir, rel));
@@ -265,14 +800,27 @@ const buildGraph = (rootDir: string, allFiles: ReadonlyArray<string> = walkFiles
     if (parsed.network) network.add(rel);
     if (parsed.marked) marked.add(rel);
     for (const spec of parsed.specs) {
+      let target: string | null = null;
       if (!spec.startsWith(".")) {
         const name = packageName(spec);
-        const known =
-          spec.startsWith("node:") || spec === "bun" || spec.startsWith("bun:") || BUILTINS.has(name) || external.has(name);
-        if (!known || UNTRACEABLE_MODULES.test(spec)) unclear.add(rel);
-        continue;
+        const isBuiltin =
+          spec.startsWith("node:") || spec === "bun" || spec.startsWith("bun:") || BUILTINS.has(name);
+        if (isBuiltin) {
+          if (UNTRACEABLE_MODULES.test(spec)) unclear.add(rel);
+          continue;
+        }
+        target =
+          resolveViteAlias(rel, spec, viteAliases, allFileSet) ??
+          resolveTsConfig(rel, spec, tsConfigs, allFileSet, external) ??
+          resolveWorkspacePackage(spec, workspacePackages, allFileSet);
+        if (!target) {
+          const known = external.has(name);
+          if (!known || UNTRACEABLE_MODULES.test(spec)) unclear.add(rel);
+          continue;
+        }
+      } else {
+        target = resolveSpec(rel, spec, allFileSet);
       }
-      const target = resolveSpec(rel, spec, allFileSet);
       // A file the graph cannot read (.vue, .svelte, .mdx, ...) may import anything.
       if (!target || (!CODE_FILE.test(target) && !LEAF_FILE.test(target))) {
         unclear.add(rel);
