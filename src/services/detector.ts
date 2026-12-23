@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { STORYBOOK_REPORTER, storyTestFiles } from "./storybook.ts";
 import { cppCommand } from "./cpp.ts";
-import { isRstestTestFile, parseRstestCounts, RSTEST_CONFIG, rstestArgs, rstestMatchesExactly } from "./rstest.ts";
+import { isRstestTestFile, parseRstestCounts, RSTEST_CONFIG, rstestArgs, rstestMatchesExactly, rstestScriptFlags, rstestTestFiles } from "./rstest.ts";
 import { parsePhpunitCounts, phpunitCommand, phpunitMatchedNothing } from "./phpunit.ts";
 import { parsePestOutput, pestCommand, pestFoundNoTests, pestTestFiles, usesPest } from "./pest.ts";
 import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
@@ -604,8 +604,19 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     suites.push(suite);
   };
 
-  const pushRstest = (confidence: number, reason: string) =>
-    push({ ...makeSuite("rstest", confidence, reason, allFiles), supportsSharding: rstestMatchesExactly(rootDir) });
+  const pushRstest = (confidence: number, reason: string) => {
+    const { files, exact, chosen } = rstestTestFiles(rootDir, allFiles);
+    // Files that look like Playwright's are, unless the project includes them and has no Playwright.
+    const own = chosen && !hasRootPlaywrightConfig && !hasDep(pkg, "@playwright/test");
+    const { missed } = rstestScriptFlags(rootDir);
+    const why =
+      (exact ? reason : `${reason}; its settings do not show which files are tests, so rstest picks them, in one shard`) +
+      (missed === null ? "" : `. About the test script: ${missed}`);
+    push({
+      ...makeSuite("rstest", confidence, why, allFiles, own ? files : files.filter((f) => !isPlaywrightTestFile(f))),
+      supportsSharding: exact && rstestMatchesExactly(rootDir),
+    });
+  };
 
   const hasRootVitestConfig = allFiles.some((f) =>
     /^vitest\.config\.(ts|js|mts|mjs|cts|cjs)$/.test(f),

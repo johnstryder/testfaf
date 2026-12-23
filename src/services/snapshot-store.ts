@@ -16,6 +16,7 @@ import {
 } from "../errors.ts";
 import type {
   DetectedRunner,
+  DetectedSuite,
   IsolationMode,
   RunMode,
   RunnerKind,
@@ -23,6 +24,7 @@ import type {
   WorkspaceSummary,
 } from "../schema.ts";
 import { RunnerDetector } from "./detector.ts";
+import { WHOLE_PROJECT } from "./rstest.ts";
 import { computeSnapshotHash } from "./fingerprint.ts";
 
 /** One suite's part of a `run_test` call, as kept in the `runs` table. */
@@ -718,6 +720,21 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   db.transaction(() => {
     const { user_version } = db.query("PRAGMA user_version").get() as { user_version: number };
     if (user_version < 1) db.exec("DELETE FROM green_runs WHERE runner IN ('phpunit', 'pest'); PRAGMA user_version = 1;");
+    // Before 2, rstest's test files left out those only its config or the `test` script names. The
+    // lists stored then are still run, so rstest now picks the files of those revisions itself.
+    if (user_version < 2) {
+      const update = db.query("UPDATE revisions SET detected_json = ?2 WHERE id = ?1");
+      const rows = db.query(`SELECT id, detected_json FROM revisions WHERE detected_json LIKE '%"rstest"%'`).all();
+      for (const { id, detected_json } of rows as Array<{ id: string; detected_json: string }>) {
+        const whole = <S extends DetectedSuite>(suite: S): S =>
+          suite.kind === "rstest" && !suite.testFiles.includes(WHOLE_PROJECT)
+            ? { ...suite, testFiles: [WHOLE_PROJECT, ...suite.testFiles], supportsSharding: false }
+            : suite;
+        const detected = JSON.parse(detected_json) as DetectedRunner;
+        update.run(id, JSON.stringify({ ...whole(detected), suites: detected.suites.map(whole) }));
+      }
+      db.exec("DELETE FROM green_runs WHERE runner = 'rstest'; PRAGMA user_version = 2;");
+    }
   }).immediate();
   return db;
 };

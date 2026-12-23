@@ -34,8 +34,9 @@ export class ResultCache extends Context.Service<
 /**
  * Raised for a runner whose earlier passes can't be trusted, so none of them is reused.
  * phpunit 1, pest 1: before PHPUnit 10.4 and Pest 2.21, only a shard's first file had run.
+ * rstest 1: the `test` script's flags (`-c`, `--include`, ...) were not passed on.
  */
-const RUNNER_REVISION: Partial<Record<RunnerKind, number>> = { phpunit: 1, pest: 1 };
+const RUNNER_REVISION: Partial<Record<RunnerKind, number>> = { phpunit: 1, pest: 1, rstest: 1 };
 
 export const SqliteResultCacheLive = Layer.effect(
   ResultCache,
