@@ -32,6 +32,7 @@ import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 import { bloodCommand, bloodMatchedNothing, bloodTestFiles, isBloodRoot, parseBlood } from "./blood.ts";
 import { isLeanTestFile, leanCommand, leanSuite, parseLean } from "./lean.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
+import { PLAYWRIGHT_JSON_END, PLAYWRIGHT_JSON_START } from "./test-report.ts";
 
 export interface ShardCommand {
   readonly cmd: ReadonlyArray<string>;
@@ -106,15 +107,47 @@ export const parseFileTimings = (
     }
   } else if (runner === "go-test") {
     // "ok  \texample.com/m/pkg\t0.153s" or "FAIL\texample.com/m/pkg\t0.012s"; "(cached)" took no time.
+    // Also supports `go test -json` package-level pass/fail events (`Elapsed` in seconds).
     const dirs = files.filter((f) => f !== "./").map((f) => [f, f.replace(/^\.\//, "").replace(/\/$/, "")] as const);
-    for (const line of lines) {
-      const m = line.match(/^(?:ok|FAIL)\s+(\S+)\s+([\d.]+)s\b/);
-      if (!m) continue;
-      const pkg = m[1]!;
+    const matchPkg = (pkg: string) => {
       const match = dirs
         .filter(([, d]) => pkg === d || pkg.endsWith(`/${d}`))
         .sort((a, b) => b[1].length - a[1].length)[0];
-      const file = match?.[0] ?? (ours.has("./") && out["./"] === undefined ? "./" : null);
+      return match?.[0] ?? (ours.has("./") && out["./"] === undefined ? "./" : null);
+    };
+    const cachedPkgs = new Set<string>();
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const ev = JSON.parse(trimmed) as {
+            Action?: string;
+            Package?: string;
+            Test?: string;
+            Output?: string;
+            Elapsed?: number;
+          };
+          if (!ev.Test && ev.Package) {
+            if (ev.Action === "output" && typeof ev.Output === "string" && ev.Output.includes("(cached)")) {
+              cachedPkgs.add(ev.Package);
+            } else if (
+              (ev.Action === "pass" || ev.Action === "fail") &&
+              typeof ev.Elapsed === "number" &&
+              ev.Elapsed > 0 &&
+              !cachedPkgs.has(ev.Package)
+            ) {
+              const file = matchPkg(ev.Package);
+              if (file !== null) add(file, ev.Elapsed * 1000);
+            }
+          }
+        } catch {
+          // Ignore malformed/truncated JSON lines.
+        }
+        continue;
+      }
+      const m = line.match(/^(?:ok|FAIL)\s+(\S+)\s+([\d.]+)s\b/);
+      if (!m) continue;
+      const file = matchPkg(m[1]!);
       if (file !== null) add(file, toMs(m[2]!, "s"));
     }
   }
@@ -1165,8 +1198,18 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd: withJunitOnStdout(cmd, '--reporter=junit --outputFile.junit="$f"'), env };
     }
     case "playwright": {
-      const cmd = [localBin(rootDir, "playwright"), "test", ...files];
-      if (filter) cmd.push("-g", filter);
+      const pwCmd = [localBin(rootDir, "playwright"), "test", ...files];
+      if (filter) pwCmd.push("-g", filter);
+      const cmd = [
+        "sh",
+        "-c",
+        `command -v "$1" >/dev/null 2>&1 || { echo "[testfaf] $1 not found: install it to run these tests" >&2; exit 127; }; ` +
+          `f=$(mktemp) || exit 1; PLAYWRIGHT_JSON_OUTPUT_NAME="$f" "$@" --reporter=list,json; code=$?; ` +
+          `if [ -s "$f" ]; then printf '\\n${PLAYWRIGHT_JSON_START}\\n'; cat "$f"; printf '\\n${PLAYWRIGHT_JSON_END}\\n'; fi; ` +
+          `rm -f "$f"; exit $code`,
+        "sh",
+        ...pwCmd,
+      ];
       return { cmd, env };
     }
     case "cypress": {
@@ -1209,11 +1252,13 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
         "run",
         ...(hasArchive ? ["--archive-file", archivePath] : []),
         "--no-tests=pass",
+        "--message-format",
+        "libtest-json",
         "--partition",
         `count:${shardIndex + 1}/${shardCount}`,
       ];
       if (filter) cmd.push(filter);
-      return { cmd, env };
+      return { cmd, env: { ...env, NEXTEST_EXPERIMENTAL_LIBTEST_JSON: "1" } };
     }
     case "cargo-test": {
       const cmd = ["cargo", "test"];
@@ -1221,7 +1266,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd, env };
     }
     case "go-test": {
-      const cmd = ["go", "test", "-v", ...(files.length > 0 ? files : ["./..."])];
+      const cmd = ["go", "test", "-json", ...(files.length > 0 ? files : ["./..."])];
       if (filter) cmd.push("-run", filter);
       return { cmd, env };
     }
@@ -1397,6 +1442,38 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
 
+  if (runner === "cargo-nextest") {
+    const summary = [...combined.matchAll(/Summary\s+\[[^\]]+\]\s+\d+\s+tests?\s+run:\s*([^\n]+)/g)].at(-1)?.[1];
+    if (summary) {
+      const passed = Number(summary.match(/(\d+)\s+passed/i)?.[1] ?? 0);
+      const failed = Number(summary.match(/(\d+)\s+failed/i)?.[1] ?? 0);
+      const skipped = Number(summary.match(/(\d+)\s+skipped/i)?.[1] ?? 0);
+      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+    }
+    let jsonEvents = 0;
+    let passed = 0;
+    let failed = 0;
+    let skipped = 0;
+    for (const rawLine of stdout.split("\n")) {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith("{")) continue;
+      try {
+        const ev = JSON.parse(trimmed) as { type?: string; event?: string };
+        if (ev.type === "test") {
+          jsonEvents++;
+          if (ev.event === "ok") passed++;
+          else if (ev.event === "failed") failed++;
+          else if (ev.event === "ignored") skipped++;
+        }
+      } catch {
+        // Tolerate truncated trailing JSON line.
+      }
+    }
+    if (jsonEvents > 0) {
+      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+    }
+  }
+
   if (runner === "cargo-test") {
     // One "test result:" line per test program, often starting with one that has no tests.
     const lines = [...combined.matchAll(/test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored/g)];
@@ -1407,9 +1484,33 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "go-test") {
-    const passed = (combined.match(/--- PASS:/g) ?? []).length;
-    const failed = (combined.match(/--- FAIL:/g) ?? []).length;
-    const skipped = (combined.match(/--- SKIP:/g) ?? []).length;
+    let jsonEvents = 0;
+    let passed = 0;
+    let failed = 0;
+    let skipped = 0;
+    for (const rawLine of stdout.split("\n")) {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith("{")) continue;
+      try {
+        const ev = JSON.parse(trimmed) as { Action?: string; Test?: string };
+        if (typeof ev.Action === "string") {
+          jsonEvents++;
+          if (typeof ev.Test === "string" && ev.Test.length > 0) {
+            if (ev.Action === "pass") passed++;
+            else if (ev.Action === "fail") failed++;
+            else if (ev.Action === "skip") skipped++;
+          }
+        }
+      } catch {
+        // Tolerate truncated trailing JSON line and keep counts from complete events.
+      }
+    }
+    if (jsonEvents > 0) {
+      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+    }
+    passed = (combined.match(/--- PASS:/g) ?? []).length;
+    failed = (combined.match(/--- FAIL:/g) ?? []).length;
+    skipped = (combined.match(/--- SKIP:/g) ?? []).length;
     return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
 

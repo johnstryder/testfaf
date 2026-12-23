@@ -211,14 +211,14 @@ export type RunTestRequest = typeof RunTestRequest.Type;
 export const TestCaseStatus = Schema.Literals(["passed", "failed", "skipped"]);
 export type TestCaseStatus = typeof TestCaseStatus.Type;
 
-/** One test case of a shard, from the runner's JUnit report. */
+/** One test case of a shard, from the runner's structured report. */
 export const TestCaseResult = Schema.Struct({
   /** `file::describe > … > name`. */
   id: Schema.String,
   file: Schema.String,
   name: Schema.String,
   status: TestCaseStatus,
-  /** Error type of a failure, e.g. `AssertionError` or `TypeError`. */
+  /** Failure kind or error type, e.g. `AssertionError`, `TypeError`, `failure` or `error`. */
   kind: Schema.optionalKey(Schema.String),
   /** Failure message, at most 300 characters. */
   message: Schema.optionalKey(Schema.String),
@@ -253,7 +253,7 @@ export const ShardResult = Schema.Struct({
   isolation: IsolationMode,
   stdout: Schema.String,
   stderr: Schema.String,
-  /** Each test case, for runners that report them (bun). Absent when the report was unreadable. */
+  /** Each test case, for runners with a structured report. Absent when missing or truncated. */
   tests: Schema.optionalKey(Schema.Array(TestCaseResult)),
   /**
    * Set on every shard that is not ok. A red is rerun (up to twice, same files, fresh sandbox)
@@ -392,8 +392,8 @@ export const SuiteRunResult = Schema.Struct({
   /**
    * Ids (`file::describe > … > name`) of the tests that failed, at most 200, from the shards'
    * `tests`. Absent when the list would be incomplete: a failing shard has no test cases (a
-   * timeout, an unreadable report, or a runner that does not report them: only bun, vitest,
-   * pytest and rstest do). `[]` means every test that ran is known and none failed.
+   * timeout, a truncated or unreadable report, or a runner that does not report them). `[]`
+   * means every test that ran is known and none failed.
    */
   failedTests: Schema.optionalKey(Schema.Array(Schema.String)),
   imbalance: Schema.optionalKey(Imbalance),
@@ -434,8 +434,8 @@ export const RunTestResponse = Schema.Struct({
   /**
    * Ids (`file::describe > … > name`) of the tests that failed, at most 200, from every suite's
    * shards. Absent when the list would be incomplete: a failing shard has no test cases (a
-   * timeout, an unreadable report, or a runner that does not report them: only bun, vitest,
-   * pytest and rstest do). `[]` means every test that ran is known and none failed.
+   * timeout, a truncated or unreadable report, or a runner that does not report them). `[]`
+   * means every test that ran is known and none failed.
    */
   failedTests: Schema.optionalKey(Schema.Array(Schema.String)),
   /** The primary suite's `imbalance`; `suites[]` has each suite's own (suites run one after another). */

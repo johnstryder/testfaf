@@ -66,7 +66,7 @@ import { rstestScriptFlags } from "./rstest.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 import { filterReplacesFiles } from "./jvm.ts";
-import { extractJunit, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, parseJunit, REPORTS_TESTS } from "./test-report.ts";
+import { extractTestReport, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, REPORTS_TESTS } from "./test-report.ts";
 
 export interface TestOrchestratorService {
   readonly uploadTest: (
@@ -441,8 +441,10 @@ export const TestOrchestratorLive = Layer.effect(
                     shardFiles,
                     shardIndex,
                   });
-                  const report = REPORTS_TESTS.has(runner) ? extractJunit(exec.stdout) : { xml: null, rest: exec.stdout };
-                  const stdout = report.rest;
+                  const report = REPORTS_TESTS.has(runner)
+                    ? extractTestReport(runner, exec.stdout)
+                    : { tests: null, stdout: exec.stdout };
+                  const stdout = report.stdout;
                   const noMatch = matchedNoTests(runner, `${stdout}\n${exec.stderr}`, exec.exitCode);
                   const outcome: AttemptOutcome = exec.timedOut
                     ? "timeout"
@@ -455,7 +457,7 @@ export const TestOrchestratorLive = Layer.effect(
                 const first = yield* attempt;
                 const { exec, report, stdout, noMatch } = first;
                 const firstEnded = performance.now();
-                const tests = report.xml !== null ? parseJunit(report.xml, { zeroBasedLines: runner === "pytest" }) : null;
+                const tests = report.tests;
                 const timings = parseFileTimings(runner, stdout, exec.stderr, shardFiles);
                 const testWorkMs = Object.values(timings).reduce((a, b) => a + b, 0);
                 const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), firstEnded) : undefined;
