@@ -61,7 +61,7 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
   }
 }
 ```
-*(Or pass `"patch": "<unified git diff>"` and/or `"deletePaths": ["old.test.ts"]`.)*
+*(Or pass `"patch": "<unified git diff>"` and/or `"deletePaths": ["old.test.ts"]`. You can also pass optional `"expect": [{ "test": "test/add.test.ts::adds", "kind": "AssertionError", "messageMatches": "Expected: 3" }]` hints for fail-before confidence; they are remembered on the revision.)*
 
 ### Run tests fast
 ```json
@@ -73,6 +73,7 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
   "shards": 8
 }
 ```
+*(Optional `"expect": [{ "test", "kind", "messageMatches" }]` overrides or supplements hints from `modify_test` for fail-before classification.)*
 
 ### Send a diff and test it in one call
 ```json
@@ -105,6 +106,6 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
 - **Escapes:** when a `mode: "all"` run fails a file that an earlier green `affected` run of the same revision skipped, that suite's `suites[].escape` names the files and the `affectedRunId`. The `affected` green was wrong for those files, so don't trust a `graph` green for that kind of change. A failed unfiltered `all` run also un-marks the revision green, and later `affected` runs select the escaped files again until a run is green.
 - **Trust `flakeStatus`; do not rerun:** every failing shard has `shards[].flakeStatus` and `shards[].attempts`. When in doubt (a file in the shard flipped before, or passed on the green parent revision), testfaf has already rerun the red up to twice. `failed` (e.g. `["fail","fail","fail"]`) is a real red: fix it. `flaky` (`["fail","pass"]`) failed and then passed on the same content: the shard stays `ok: false`, so report it instead of rerunning or adding skips. `timeout` hit `timeoutMs` and is not rerun.
 - **Test-weakening notes:** `modify_test`, `send_code_diff` and `mode: "all"` runs may carry `integrity.notes[]`: a test skipped or no longer found, a test file deleted, fewer tests or assertions, more skipped or fewer run than at the last green revision, a `filter` on the final run, and `red_to_green_test_only` (a run failed, then only test files changed, and now it passes). They never change `ok`. If a note fires, fix the code rather than the test, or say why the test change is intended.
-- **Fail-before (bun):** when a run includes test files you added or changed since the last green revision, and source changed too, those tests also run on the last green revision's source. `failBefore.tests[]` labels each one: `fails_correctly` (an assertion fails without your change, so the test guards it), `passes_on_both` (it would pass without your change too), `fails_wrong_reason`, `errors_on_before`, `fails_after` or `flaky_on_before`, with a `reason`. It is information only: it never changes `ok`.
+- **Fail-before (bun):** when a run includes test files you added or changed since the last green revision, and source changed too, those tests also run on the last green revision's source. `failBefore.tests[]` labels each one: `fails_correctly` (an assertion fails without your change, so the test guards it), `passes_on_both` (it would pass without your change too), `fails_wrong_reason`, `errors_on_before`, `fails_after` or `flaky_on_before`, with a `reason`. Without a hint, `fails_correctly` confidence is capped at `medium`. Pass optional `expect: [{ test, kind?, messageMatches? }]` on `modify_test` or `run_test` (where `test` is the test id `file::name`, full name, or leaf name) to state the failure you expect on `before`: a matching failure yields `fails_correctly` with `confidence: "high"`, and a mismatch yields `fails_wrong_reason`. It is information only: it never changes `ok`.
 - **Read structured failures:** start from `failedTests` (ids like `test/refund.test.ts::refund > caps at the total`; bun, vitest, pytest, rstest and maestro). `shards[].tests` has each test's `kind`, `message` and `line`. Otherwise inspect `shards[].ok`, `shards[].failed`, and `shards[].stderr` to fix failing assertions, then loop `modify_test` → `run_test`. No `failedTests` means the names are not known, not that nothing failed.
 - **Read shard timing:** each shard has `dispatchedAt`, `readyAt`, `workStartAt` and `endAt` (ms since the call began; `workStartAt − dispatchedAt` is startup), and `cachedFromMs` on a cache hit. `imbalance.maxOverMean` well above 1 means one shard held the run up. If `imbalance.floorMs` is close to the slowest shard, a single file sets the floor, so use fewer shards or split that file. Pass the same `repo` to `upload_test` on every upload so testfaf learns per-file durations and balances shards across uploads.

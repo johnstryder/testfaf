@@ -105,6 +105,23 @@ const MCP_TOOLS = [
         deletePaths: { type: "array", items: { type: "string" } },
         patch: { type: "string", description: "Unified git diff" },
         runner: { type: "string" },
+        expect: {
+          type: "array",
+          description:
+            "Optional expected before-side failure hints for fail-before confidence (remembered on the revision).",
+          items: {
+            type: "object",
+            required: ["test"],
+            properties: {
+              test: { type: "string", description: "Test ID (file::name), full test name, or leaf test name" },
+              kind: { type: "string", description: "Expected error kind on before (e.g. AssertionError)" },
+              messageMatches: {
+                type: "string",
+                description: "Regex (or literal substring) the before-side failure message must match",
+              },
+            },
+          },
+        },
       },
     },
   },
@@ -133,6 +150,23 @@ const MCP_TOOLS = [
           type: "string",
           description:
             "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
+        expect: {
+          type: "array",
+          description:
+            "Optional expected before-side failure hints for fail-before confidence. Matching raises fails_correctly confidence to high; a mismatch yields fails_wrong_reason.",
+          items: {
+            type: "object",
+            required: ["test"],
+            properties: {
+              test: { type: "string", description: "Test ID (file::name), full test name, or leaf test name" },
+              kind: { type: "string", description: "Expected error kind on before (e.g. AssertionError)" },
+              messageMatches: {
+                type: "string",
+                description: "Regex (or literal substring) the before-side failure message must match",
+              },
+            },
+          },
         },
       },
     },
@@ -170,6 +204,23 @@ const MCP_TOOLS = [
           type: "string",
           description:
             "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
+        expect: {
+          type: "array",
+          description:
+            "Optional expected before-side failure hints for fail-before confidence. Matching raises fails_correctly confidence to high; a mismatch yields fails_wrong_reason.",
+          items: {
+            type: "object",
+            required: ["test"],
+            properties: {
+              test: { type: "string", description: "Test ID (file::name), full test name, or leaf test name" },
+              kind: { type: "string", description: "Expected error kind on before (e.g. AssertionError)" },
+              messageMatches: {
+                type: "string",
+                description: "Regex (or literal substring) the before-side failure message must match",
+              },
+            },
+          },
         },
       },
     },

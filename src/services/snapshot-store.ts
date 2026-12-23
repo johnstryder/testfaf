@@ -17,6 +17,7 @@ import {
 import type {
   DetectedRunner,
   DetectedSuite,
+  ExpectHint,
   IsolationMode,
   RunMode,
   RunnerKind,
@@ -62,6 +63,7 @@ export interface RevisionRecord {
   readonly snapshotHash: string;
   readonly changedFiles: ReadonlyArray<string>;
   readonly detected: DetectedRunner;
+  readonly expect?: ReadonlyArray<ExpectHint>;
   readonly createdAt: string;
 }
 
@@ -123,6 +125,7 @@ export interface SnapshotStoreService {
     readonly deletePaths?: ReadonlyArray<string>;
     readonly patch?: string;
     readonly runnerOverride?: RunnerKind;
+    readonly expect?: ReadonlyArray<ExpectHint>;
   }) => Effect.Effect<
     {
       readonly revision: RevisionRecord;
@@ -163,7 +166,11 @@ export interface SnapshotStoreService {
   readonly beforeRevision: (
     revision: RevisionRecord,
     runner: RunnerKind,
-  ) => Effect.Effect<{ readonly before: RevisionRecord; readonly delta: ReadonlyArray<string> } | null>;
+  ) => Effect.Effect<{
+    readonly before: RevisionRecord;
+    readonly delta: ReadonlyArray<string>;
+    readonly expect: ReadonlyArray<ExpectHint>;
+  } | null>;
 
   /**
    * A synthetic revision: `before` with `after`'s copy of `paths` laid over it (a path gone
@@ -500,6 +507,7 @@ interface RevisionRow {
   snapshot_hash: string;
   changed_files_json: string;
   detected_json: string;
+  expect_json: string | null;
   created_at: string;
 }
 
@@ -511,6 +519,7 @@ const rowToRevision = (row: RevisionRow): RevisionRecord => ({
   snapshotHash: row.snapshot_hash,
   changedFiles: JSON.parse(row.changed_files_json) as Array<string>,
   detected: JSON.parse(row.detected_json) as DetectedRunner,
+  ...(row.expect_json ? { expect: JSON.parse(row.expect_json) as Array<ExpectHint> } : {}),
   createdAt: row.created_at,
 });
 
@@ -582,6 +591,7 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       snapshot_hash TEXT NOT NULL,
       changed_files_json TEXT NOT NULL,
       detected_json TEXT NOT NULL,
+      expect_json TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -677,6 +687,9 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   // Workspaces made before repoId existed are keyed by their name.
   const wsColumns = db.query("PRAGMA table_info(workspaces)").all() as Array<{ name: string }>;
   if (!wsColumns.some((c) => c.name === "repo_id")) db.exec("ALTER TABLE workspaces ADD COLUMN repo_id TEXT");
+  // Revisions made before fail-before expect hints existed have no expect_json.
+  const revColumns = db.query("PRAGMA table_info(revisions)").all() as Array<{ name: string }>;
+  if (!revColumns.some((c) => c.name === "expect_json")) db.exec("ALTER TABLE revisions ADD COLUMN expect_json TEXT");
   // Flake history used to be kept per workspace. Move it to the workspace's repoId (the same
   // fallback as repoIdOf); rows whose workspace is gone have no repo to move to.
   const flakyColumns = db.query("PRAGMA table_info(flaky_files)").all() as Array<{ name: string }>;
@@ -992,9 +1005,10 @@ export const LocalSnapshotStoreLive = Layer.effect(
             );
             const now = new Date().toISOString();
 
+            const expectHints = opts.expect && opts.expect.length > 0 ? opts.expect : undefined;
             db.query(
-              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, expect_json, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
             ).run(
               revisionId,
               opts.workspaceId,
@@ -1003,6 +1017,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
               snapshotHash,
               JSON.stringify(changedFiles),
               JSON.stringify(detected),
+              expectHints ? JSON.stringify(expectHints) : null,
               now,
             );
 
@@ -1019,6 +1034,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 snapshotHash,
                 changedFiles,
                 detected,
+                ...(expectHints ? { expect: expectHints } : {}),
                 createdAt: now,
               },
               parentRevisionId: base.revisionId,
@@ -1086,6 +1102,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           const parentOf = (r: RevisionRecord) =>
             r.parentRevisionId ? (load.get(r.parentRevisionId, r.workspaceId) as RevisionRow | null) : null;
           const delta = new Set(revision.changedFiles);
+          const sinceBefore: Array<RevisionRecord> = [revision];
           let row = parentOf(revision);
           if (!row) return null;
           let current = rowToRevision(row);
@@ -1093,9 +1110,11 @@ export const LocalSnapshotStoreLive = Layer.effect(
             row = parentOf(current);
             if (!row) break;
             for (const file of current.changedFiles) delta.add(file);
+            sinceBefore.push(current);
             current = rowToRevision(row);
           }
-          return { before: current, delta: [...delta].sort() };
+          const expect = sinceBefore.reverse().flatMap((r) => r.expect ?? []);
+          return { before: current, delta: [...delta].sort(), expect };
         }),
 
       forkOverlay: ({ before, after, paths, key }) =>

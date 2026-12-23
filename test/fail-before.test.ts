@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { classifyTest, loadErrorOf, splitDelta } from "../src/services/fail-before.ts";
+import { classifyTest, findExpectHint, loadErrorOf, splitDelta } from "../src/services/fail-before.ts";
 import { extractJunit, parseJunit } from "../src/services/test-report.ts";
 import { makeWebHandler } from "../src/server.ts";
 
@@ -160,6 +160,80 @@ describe("test verdicts", () => {
   });
   test("a failure on before that passes when rerun is flaky", () => {
     expect(verdict({ before: failed("AssertionError", "x"), rerun: after }).verdict).toBe("flaky_on_before");
+  });
+  test("an expect hint matching kind and messageMatches yields fails_correctly with high confidence", () => {
+    const v = verdict({
+      before: failed("AssertionError", "expect(received).toBe(expected)\n\nExpected: 10\nReceived: 40"),
+      reaches: [],
+      expect: { test: "t.test.ts::x", kind: "AssertionError", messageMatches: "Expected:\\s+10" },
+    });
+    expect(v).toMatchObject({ verdict: "fails_correctly", confidence: "high" });
+    expect(v.reason).toContain("expect hint");
+  });
+  test("an expect hint with only kind or only messageMatches matches and yields high confidence", () => {
+    expect(
+      verdict({
+        before: failed("AssertionError", "Expected: 10"),
+        expect: { test: "x", kind: "AssertionError" },
+      }),
+    ).toMatchObject({ verdict: "fails_correctly", confidence: "high" });
+    expect(
+      verdict({
+        before: failed("RangeError", "negative amount"),
+        expect: { test: "x", messageMatches: "negative amount" },
+      }),
+    ).toMatchObject({ verdict: "fails_correctly", confidence: "high" });
+  });
+  test("an expect hint mismatching kind or messageMatches yields fails_wrong_reason", () => {
+    expect(
+      verdict({
+        before: failed("AssertionError", "Expected: 10\nReceived: 40"),
+        reaches: ["src/refund.ts"],
+        expect: { test: "t.test.ts::x", kind: "AssertionError", messageMatches: "Expected: 99" },
+      }),
+    ).toMatchObject({ verdict: "fails_wrong_reason", confidence: "high" });
+    expect(
+      verdict({
+        before: failed("TypeError", "Expected: 10"),
+        expect: { test: "t.test.ts::x", kind: "AssertionError", messageMatches: "Expected: 10" },
+      }),
+    ).toMatchObject({ verdict: "fails_wrong_reason", confidence: "high" });
+  });
+  test("an expect hint with invalid regex falls back to literal substring matching", () => {
+    expect(
+      verdict({
+        before: failed("AssertionError", "expect(received).toBe(expected)"),
+        expect: { test: "x", messageMatches: "expect(received" },
+      }),
+    ).toMatchObject({ verdict: "fails_correctly", confidence: "high" });
+  });
+  test("an expect hint with neither kind nor messageMatches falls through to default signals", () => {
+    expect(
+      verdict({
+        before: failed("AssertionError", "Expected: 10"),
+        reaches: ["src/refund.ts"],
+        expect: { test: "x" },
+      }),
+    ).toMatchObject({ verdict: "fails_correctly", confidence: "medium" });
+  });
+  test("findExpectHint matches by exact id, exact name, or leaf name, preferring exact and later hints", () => {
+    const deep = { id: "test/a.test.ts::outer > inner > deep", file: "test/a.test.ts", name: "outer > inner > deep", status: "passed" as const };
+    const hints = [
+      { test: "deep", messageMatches: "leaf" },
+      { test: "outer > inner > deep", messageMatches: "full-name" },
+      { test: "test/a.test.ts::outer > inner > deep", messageMatches: "exact-id" },
+    ];
+    expect(findExpectHint(deep, hints)?.messageMatches).toBe("exact-id");
+    expect(findExpectHint(deep, hints.slice(0, 2))?.messageMatches).toBe("full-name");
+    expect(findExpectHint(deep, hints.slice(0, 1))?.messageMatches).toBe("leaf");
+    expect(findExpectHint(deep, [{ test: "other", messageMatches: "x" }])).toBeUndefined();
+    // Later hint of the same specificity wins.
+    expect(
+      findExpectHint(deep, [
+        { test: "deep", messageMatches: "first" },
+        { test: "deep", messageMatches: "second" },
+      ])?.messageMatches,
+    ).toBe("second");
   });
 });
 
@@ -373,5 +447,90 @@ describe("fail-before on run_test", () => {
     });
     const r = await post("/v0/run_test", { workspaceId });
     expect(verdicts(r)).toEqual({ "test/ready.test.ts::is ready": "flaky_on_before" });
+  });
+
+  test("run_test expect hint raises matching failures to high confidence and marks mismatches fails_wrong_reason", async () => {
+    const { workspaceId } = await uploadGreen();
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/refund.ts": FIXED, "test/cap.test.ts": NEW_TEST },
+    });
+
+    // Matching hint yields fails_correctly with confidence: high.
+    const matched = await post("/v0/run_test", {
+      workspaceId,
+      mode: "affected",
+      expect: [
+        {
+          test: "test/cap.test.ts::caps the refund at the total",
+          kind: "AssertionError",
+          messageMatches: "Expected: 10",
+        },
+      ],
+    });
+    expect(matched.ok).toBe(true);
+    const capMatched = matched.failBefore.tests.find(
+      (t: any) => t.id === "test/cap.test.ts::caps the refund at the total",
+    );
+    expect(capMatched).toMatchObject({ verdict: "fails_correctly", confidence: "high" });
+
+    // Mismatched hint on the same memoized before-side result yields fails_wrong_reason.
+    const mismatched = await post("/v0/run_test", {
+      workspaceId,
+      expect: [
+        {
+          test: "caps the refund at the total",
+          kind: "AssertionError",
+          messageMatches: "Expected: 999",
+        },
+      ],
+    });
+    expect(mismatched.ok).toBe(true);
+    const capMismatched = mismatched.failBefore.tests.find(
+      (t: any) => t.id === "test/cap.test.ts::caps the refund at the total",
+    );
+    expect(capMismatched).toMatchObject({ verdict: "fails_wrong_reason", confidence: "high" });
+  });
+
+  test("modify_test expect hint is remembered across edits and overridden by run_test expect", async () => {
+    const { workspaceId } = await uploadGreen();
+    // Add the test with an expect hint, then fix source in a follow-up edit without repeating expect.
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "test/cap.test.ts": NEW_TEST },
+      expect: [
+        {
+          test: "test/cap.test.ts::caps the refund at the total",
+          kind: "AssertionError",
+          messageMatches: "Expected: 10",
+        },
+      ],
+    });
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/refund.ts": FIXED },
+    });
+
+    const fromModify = await post("/v0/run_test", { workspaceId, mode: "affected" });
+    expect(fromModify.ok).toBe(true);
+    expect(
+      fromModify.failBefore.tests.find((t: any) => t.id === "test/cap.test.ts::caps the refund at the total"),
+    ).toMatchObject({ verdict: "fails_correctly", confidence: "high" });
+
+    // Passing expect on run_test overrides the hint stored by modify_test.
+    const overridden = await post("/v0/run_test", {
+      workspaceId,
+      expect: [
+        {
+          test: "test/cap.test.ts::caps the refund at the total",
+          kind: "TypeError",
+          messageMatches: "Expected: 10",
+        },
+      ],
+    });
+    expect(overridden.ok).toBe(true);
+    expect(
+      overridden.failBefore.tests.find((t: any) => t.id === "test/cap.test.ts::caps the refund at the total"),
+    ).toMatchObject({ verdict: "fails_wrong_reason", confidence: "high" });
   });
 });
