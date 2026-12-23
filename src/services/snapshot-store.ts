@@ -668,6 +668,15 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       PRIMARY KEY (repo_id, runner, shard_count, file)
     );
 
+    -- Measured startup time s (in ms) from a calibration shard, per (runner, isolation).
+    CREATE TABLE IF NOT EXISTS runner_calibrations (
+      runner TEXT NOT NULL,
+      isolation TEXT NOT NULL,
+      startup_ms REAL NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (runner, isolation)
+    );
+
     CREATE TABLE IF NOT EXISTS shard_cache (
       cache_key TEXT PRIMARY KEY,
       result_json TEXT NOT NULL,

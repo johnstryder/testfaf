@@ -47,6 +47,7 @@ export interface ParsedTestCounts {
 /** The tool stopped because the name filter, or the backend in use, left nothing to run in these files. Not a failing test. */
 export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: number): boolean =>
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
+  (runner === "playwright" && exitCode !== 0 && /\bNo tests found\b/.test(Bun.stripANSI(output))) ||
   (runner === "maestro" && exitCode !== 0 && maestroMatchedNothing(output)) ||
   (runner === "pytest" && exitCode === 5) ||
   (runner === "tunit" && exitCode === 8) ||
@@ -121,6 +122,17 @@ export const parseFileTimings = (
   return out;
 };
 
+/** Runners with expensive cold startup whose default shard count is capped by Option B (`W / (k·s)`). */
+export const SLOW_START_RUNNERS: ReadonlySet<RunnerKind> = new Set([
+  "maven",
+  "gradle",
+  "playwright",
+  "dotnet-test",
+]);
+
+/** Filter pattern used by calibration shards to boot the runner and match zero tests. */
+export const CALIBRATION_NOOP_FILTER = "__testfaf_calibration_noop__";
+
 export interface RunnerDetectorService {
   readonly detect: (
     rootDir: string,
@@ -137,6 +149,11 @@ export interface RunnerDetectorService {
     readonly allFiles?: boolean;
     /** How many tests may run at once inside one shard. Default: 1. */
     readonly jobs?: number;
+  }) => ShardCommand;
+  /** Builds a no-op calibration command to measure a runner's startup cost `s`. */
+  readonly buildCalibrationCommand: (opts: {
+    readonly rootDir: string;
+    readonly runner: RunnerKind;
   }) => ShardCommand;
   readonly parseOutput: (
     runner: RunnerKind,
@@ -1522,6 +1539,21 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   return { passed, failed, skipped };
 };
 
+const buildCalibrationCommandImpl: RunnerDetectorService["buildCalibrationCommand"] = ({
+  rootDir,
+  runner,
+}) =>
+  buildShardCommandImpl({
+    rootDir,
+    runner,
+    files: [],
+    filter: runner === "dotnet-test" ? `FullyQualifiedName=${CALIBRATION_NOOP_FILTER}` : CALIBRATION_NOOP_FILTER,
+    shardIndex: 0,
+    shardCount: 1,
+    allFiles: false,
+    jobs: 1,
+  });
+
 export const RunnerDetectorLive = Layer.succeed(RunnerDetector, {
   detect: (rootDir, override) =>
     Effect.sync(() => ({
@@ -1529,5 +1561,6 @@ export const RunnerDetectorLive = Layer.succeed(RunnerDetector, {
       ...(override ? { chosen: true } : {}),
     })),
   buildShardCommand: buildShardCommandImpl,
+  buildCalibrationCommand: buildCalibrationCommandImpl,
   parseOutput: parseOutputImpl,
 });

@@ -4,12 +4,18 @@ import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import type { IsolationMode } from "./schema.ts";
+import { DEFAULT_MIN_WORK_PER_SHARD_RATIO } from "./services/shard-balance.ts";
 
 export interface TestfafConfigData {
   readonly host: string;
   readonly port: number;
   readonly dataDir: string;
   readonly maxConcurrency: number;
+  /**
+   * Minimum ratio `k` of real test work to calibrated startup cost per shard (`W / (k·s)`)
+   * used to cap shard count for slow-start runners when `shards` is omitted.
+   */
+  readonly minWorkPerShardRatio: number;
   readonly defaultIsolation: IsolationMode;
   readonly defaultTimeoutMs: number;
   readonly apiToken: string;
@@ -77,6 +83,12 @@ export const defaultTestfafConfig = (
       Number(
         process.env.TESTFAF_MAX_CONCURRENCY ??
           String(Math.max(2, Os.cpus().length)),
+      ),
+    minWorkPerShardRatio:
+      overrides?.minWorkPerShardRatio ??
+      Number(
+        process.env.TESTFAF_MIN_WORK_PER_SHARD_RATIO ??
+          String(DEFAULT_MIN_WORK_PER_SHARD_RATIO),
       ),
     defaultIsolation: rawIso,
     defaultTimeoutMs:

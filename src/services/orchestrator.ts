@@ -45,7 +45,7 @@ import type {
   UploadTestResponse,
 } from "../schema.ts";
 import { ResultCache } from "./cache.ts";
-import { matchedNoTests, parseFileTimings, RunnerDetector } from "./detector.ts";
+import { matchedNoTests, parseFileTimings, RunnerDetector, SLOW_START_RUNNERS } from "./detector.ts";
 import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { classifyTest, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
@@ -63,7 +63,7 @@ import {
 } from "./mutate.ts";
 import { odinPackagesOf } from "./odin.ts";
 import { rstestScriptFlags } from "./rstest.ts";
-import { imbalanceOf, planShards } from "./shard-balance.ts";
+import { capShardsByStartup, estimateTotalWorkMs, imbalanceOf, planShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 import { filterReplacesFiles } from "./jvm.ts";
 import { extractJunit, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, parseJunit, REPORTS_TESTS } from "./test-report.ts";
@@ -323,16 +323,52 @@ export const TestOrchestratorLive = Layer.effect(
             return { selected: selectedTests, result };
           }
 
-          const desiredShards = suite.supportsSharding && !(req.filter !== undefined && filterReplacesFiles(runner))
-            ? Math.max(
-                1,
-                Math.min(
-                  req.shards ?? cfg.maxConcurrency,
-                  cfg.maxConcurrency,
-                  selectedTests.length,
-                ),
-              )
-            : 1;
+          const baseDesiredShards =
+            suite.supportsSharding && !(req.filter !== undefined && filterReplacesFiles(runner))
+              ? Math.max(
+                  1,
+                  Math.min(
+                    req.shards ?? cfg.maxConcurrency,
+                    cfg.maxConcurrency,
+                    selectedTests.length,
+                  ),
+                )
+              : 1;
+
+          // Option B: for slow-start runners (JVM, Playwright, dotnet-test), measure startup `s`
+          // once per (runner, isolation) with a no-op calibration shard and cap the default shard
+          // count at `floor(W / (k · s))` when `shards` is omitted. Explicit `shards` is honoured.
+          let startupMs: number | null = SLOW_START_RUNNERS.has(runner)
+            ? yield* durations.calibration(runner, isolation)
+            : null;
+          let desiredShards = baseDesiredShards;
+          if (req.shards === undefined && SLOW_START_RUNNERS.has(runner) && baseDesiredShards > 1) {
+            if (startupMs === null) {
+              const calCmd = detector.buildCalibrationCommand({ rootDir: rev.rootDir, runner });
+              const cal = yield* sandbox.execute({
+                rootDir: rev.rootDir,
+                cmd: calCmd.cmd,
+                env: calCmd.env,
+                isolation,
+                timeoutMs,
+              });
+              const calNoMatch = matchedNoTests(runner, `${cal.stdout}\n${cal.stderr}`, cal.exitCode);
+              if (!cal.timedOut && cal.exitCode !== 127 && (cal.exitCode === 0 || calNoMatch)) {
+                startupMs = Math.max(1, cal.durationMs);
+                yield* durations.saveCalibration(runner, isolation, startupMs);
+              }
+            }
+            if (startupMs !== null) {
+              const estimates = yield* durations.estimates(repoId, runner, selectedTests);
+              const totalWorkMs = estimateTotalWorkMs(selectedTests, estimates);
+              desiredShards = capShardsByStartup({
+                maxShards: baseDesiredShards,
+                totalWorkMs,
+                startupMs,
+                minWorkRatio: cfg.minWorkPerShardRatio,
+              });
+            }
+          }
 
           const allFiles = mode !== "files";
           // `null` when a linked folder could not be fully read: run, and remember nothing.
@@ -517,8 +553,16 @@ export const TestOrchestratorLive = Layer.effect(
                 }
 
                 // A filtered run times only some of a file's tests, which says nothing about the file.
-                if (req.filter === undefined && !exec.timedOut && Object.keys(timings).length > 0) {
-                  yield* durations.record(repoId, runner, timings);
+                if (req.filter === undefined && !exec.timedOut) {
+                  if (Object.keys(timings).length > 0) {
+                    yield* durations.record(repoId, runner, timings);
+                  } else if (startupMs !== null && shardFiles.length > 0) {
+                    // Fallback when the runner reports no per-file times: `work ≈ shard − s`.
+                    const perFileMs = Math.max(0, exec.durationMs - startupMs) / shardFiles.length;
+                    const fallbackTimings: Record<string, number> = {};
+                    for (const file of shardFiles) fallbackTimings[file] = perFileMs;
+                    yield* durations.record(repoId, runner, fallbackTimings);
+                  }
                 }
 
                 return { result, timings };

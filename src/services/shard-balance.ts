@@ -16,8 +16,46 @@
  */
 export const REPACK_IDLE_SHARE = 0.2;
 
+/** Default minimum ratio of real test work to startup cost per shard (`k` in `W / (k·s)`). */
+export const DEFAULT_MIN_WORK_PER_SHARD_RATIO = 1;
+
 /** A duration rounded to the nearest power of two (on a log scale), at least 1. */
 export const bucketMs = (ms: number): number => 2 ** Math.max(0, Math.round(Math.log2(Math.max(1, ms))));
+
+/**
+ * Estimates total test work `W` (ms) for `files` from per-file duration `estimates`.
+ * Files without an estimate take the median of those that have one.
+ * Returns `null` when none of `files` has an estimate yet.
+ */
+export const estimateTotalWorkMs = (
+  files: ReadonlyArray<string>,
+  estimates: ReadonlyMap<string, number>,
+): number | null => {
+  const known = files.filter((f) => estimates.has(f)).map((f) => estimates.get(f)!);
+  if (known.length === 0) return null;
+  const fallback = median(known);
+  return files.reduce((sum, f) => sum + (estimates.get(f) ?? fallback), 0);
+};
+
+/**
+ * Option B shard cap: caps the shard count for slow-start runners so each shard does at least
+ * `k · s` ms of real test work (`floor(W / (k · s))`, at least 1). When `startupMs <= 0` or
+ * `k <= 0`, returns `maxShards`. When `totalWorkMs` is `null` (no duration history yet),
+ * returns `1` so the first run avoids paying N cold startups before `W` is known.
+ */
+export const capShardsByStartup = (opts: {
+  readonly maxShards: number;
+  readonly totalWorkMs: number | null;
+  readonly startupMs: number;
+  readonly minWorkRatio?: number;
+}): number => {
+  const maxShards = Math.max(1, Math.floor(opts.maxShards));
+  const k = opts.minWorkRatio ?? DEFAULT_MIN_WORK_PER_SHARD_RATIO;
+  if (!(opts.startupMs > 0) || !(k > 0)) return maxShards;
+  if (opts.totalWorkMs === null) return 1;
+  const cap = Math.max(1, Math.floor(opts.totalWorkMs / (k * opts.startupMs)));
+  return Math.min(maxShards, cap);
+};
 
 export interface ShardPlan {
   /** The files of each shard, each sorted by path. No shard is empty. */
