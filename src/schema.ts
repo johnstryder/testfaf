@@ -205,6 +205,11 @@ export const RunTestRequest = Schema.Struct({
    * never reused, since the outside app may have changed.
    */
   externalRef: Schema.optionalKey(Schema.String),
+  /**
+   * Ancestor revision to use as the fail-before baseline (defaults to the last green revision
+   * for the runner, else the upload root). Must be an ancestor of the revision being run.
+   */
+  againstRevisionId: Schema.optionalKey(Schema.String),
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
 

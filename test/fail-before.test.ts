@@ -14,16 +14,15 @@ afterAll(async () => {
   Fs.rmSync(dataDir, { recursive: true, force: true });
   Fs.rmSync(scratch, { recursive: true, force: true });
 });
-const call = async (method: string, path: string, body?: unknown) =>
-  (await (
-    await web.handler(
-      new Request(`http://localhost${path}`, {
-        method,
-        headers: { "content-type": "application/json" },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      }),
-    )
-  ).json()) as any;
+const request = (method: string, path: string, body?: unknown) =>
+  web.handler(
+    new Request(`http://localhost${path}`, {
+      method,
+      headers: { "content-type": "application/json" },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    }),
+  );
+const call = async (method: string, path: string, body?: unknown) => (await (await request(method, path, body)).json()) as any;
 const post = (path: string, body: unknown) => call("POST", path, body);
 
 const JUNIT = `<?xml version="1.0" encoding="UTF-8"?>
@@ -373,5 +372,115 @@ describe("fail-before on run_test", () => {
     });
     const r = await post("/v0/run_test", { workspaceId });
     expect(verdicts(r)).toEqual({ "test/ready.test.ts::is ready": "flaky_on_before" });
+  });
+
+  test("againstRevisionId overrides the fail-before baseline and reports it in failBefore.before", async () => {
+    const { workspaceId, root } = await uploadGreen();
+    // Fix lands in rev1 and goes green; rev2 then adds the regression test.
+    const rev1 = await post("/v0/modify_test", { workspaceId, files: { "src/refund.ts": FIXED } });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", { workspaceId, files: { "test/cap.test.ts": NEW_TEST } });
+
+    // Default baseline is rev1 (last green), so rev2 looks like a test-only change.
+    const byDefault = await post("/v0/run_test", { workspaceId });
+    expect(byDefault.ok).toBe(true);
+    expect(byDefault.failBefore).toEqual({
+      before: rev1.revisionId,
+      testDelta: ["test/cap.test.ts"],
+      srcDelta: [],
+      skipped: "no_source_change",
+      tests: [],
+    });
+
+    // Overriding with root (e.g. merge-base) judges the new tests against the buggy build.
+    const againstRoot = await post("/v0/run_test", { workspaceId, againstRevisionId: root });
+    expect(againstRoot.ok).toBe(true);
+    expect(againstRoot.failBefore).toMatchObject({
+      before: root,
+      testDelta: ["test/cap.test.ts"],
+      srcDelta: ["src/refund.ts"],
+    });
+    expect(verdicts(againstRoot)).toEqual({
+      "test/cap.test.ts::caps the refund at the total": "fails_correctly",
+      "test/cap.test.ts::keeps the label": "passes_on_both",
+      "test/cap.test.ts::crashes on before": "fails_wrong_reason",
+    });
+
+    // Passing the revision itself as its own ancestor is valid and has no delta.
+    const againstSelf = await post("/v0/run_test", { workspaceId, againstRevisionId: againstRoot.revisionId });
+    expect(againstSelf.ok).toBe(true);
+    expect(againstSelf.failBefore).toBeUndefined();
+  });
+
+  test("memo key distinguishes different againstRevisionId baselines", async () => {
+    const counter = Path.join(scratch, "baseline-memo.txt");
+    Fs.writeFileSync(counter, "");
+    const markingBuggy = `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(counter)}, "b");\n${BUGGY}`;
+    const { workspaceId, root } = await uploadGreen({ "src/refund.ts": markingBuggy });
+    const rev1 = await post("/v0/modify_test", { workspaceId, files: { "src/refund.ts": FIXED } });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/note.ts": "export const note = 1;\n", "test/cap.test.ts": NEW_TEST },
+    });
+
+    // Against rev1 (where refund is already fixed): caps passes on both.
+    const onRev1 = await post("/v0/run_test", { workspaceId, againstRevisionId: rev1.revisionId });
+    expect(onRev1.failBefore.before).toBe(rev1.revisionId);
+    expect(verdicts(onRev1)["test/cap.test.ts::caps the refund at the total"]).toBe("passes_on_both");
+
+    // Against root (where refund is still buggy): must not reuse rev1's memo.
+    const beforeRootRuns = Fs.readFileSync(counter, "utf-8").length;
+    const onRoot = await post("/v0/run_test", { workspaceId, againstRevisionId: root });
+    const afterRootRuns = Fs.readFileSync(counter, "utf-8").length;
+    expect(afterRootRuns).toBeGreaterThan(beforeRootRuns);
+    expect(onRoot.failBefore.before).toBe(root);
+    expect(onRoot.failBefore.overlayRevisionId).not.toBe(onRev1.failBefore.overlayRevisionId);
+    expect(verdicts(onRoot)["test/cap.test.ts::caps the refund at the total"]).toBe("fails_correctly");
+
+    // Repeating against root hits the memo (does not execute root's overlay again).
+    const onRootAgain = await post("/v0/run_test", { workspaceId, againstRevisionId: root });
+    expect(Fs.readFileSync(counter, "utf-8").length).toBe(afterRootRuns);
+    expect(onRootAgain.failBefore).toEqual(onRoot.failBefore);
+
+    // Repeating against rev1 still returns rev1's result.
+    const onRev1Again = await post("/v0/run_test", { workspaceId, againstRevisionId: rev1.revisionId });
+    expect(onRev1Again.failBefore).toEqual(onRev1.failBefore);
+  });
+
+  test("rejects againstRevisionId that is not an ancestor with 400", async () => {
+    const { workspaceId, root } = await uploadGreen();
+    const other = await uploadGreen();
+    const branchA = await post("/v0/modify_test", {
+      workspaceId,
+      baseRevisionId: root,
+      files: { "src/refund.ts": FIXED },
+    });
+    const branchB = await post("/v0/modify_test", {
+      workspaceId,
+      baseRevisionId: root,
+      files: { "src/other.ts": "export const x = 1;\n" },
+    });
+
+    // Sibling branch
+    expect(
+      (await request("POST", "/v0/run_test", { workspaceId, revisionId: branchB.revisionId, againstRevisionId: branchA.revisionId }))
+        .status,
+    ).toBe(400);
+    // Descendant
+    expect(
+      (await request("POST", "/v0/run_test", { workspaceId, revisionId: root, againstRevisionId: branchA.revisionId }))
+        .status,
+    ).toBe(400);
+    // Nonexistent revision
+    expect(
+      (await request("POST", "/v0/run_test", { workspaceId, revisionId: branchA.revisionId, againstRevisionId: "rev_missing" }))
+        .status,
+    ).toBe(400);
+    // Revision from another workspace
+    expect(
+      (await request("POST", "/v0/run_test", { workspaceId, revisionId: branchA.revisionId, againstRevisionId: other.root }))
+        .status,
+    ).toBe(400);
   });
 });

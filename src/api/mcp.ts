@@ -134,6 +134,11 @@ const MCP_TOOLS = [
           description:
             "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
         },
+        againstRevisionId: {
+          type: "string",
+          description:
+            "Optional ancestor revision to use as the fail-before baseline (defaults to the last green revision, else the upload root).",
+        },
       },
     },
   },

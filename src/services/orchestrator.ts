@@ -92,7 +92,7 @@ export interface TestOrchestratorService {
     req: RunTestRequest,
   ) => Effect.Effect<
     RunTestResponse,
-    WorkspaceNotFound | RevisionNotFound | SandboxError
+    WorkspaceNotFound | RevisionNotFound | InvalidInputError | SandboxError
   >;
 
   /** Apply a unified diff onto a new revision, then run the tests it can affect. */
@@ -675,10 +675,11 @@ export const TestOrchestratorLive = Layer.effect(
       run: SuiteRunResult,
       isolation: IsolationMode,
       timeoutMs: number,
+      against?: { readonly before: RevisionRecord; readonly delta: ReadonlyArray<string> },
     ): Effect.Effect<FailBefore | undefined> =>
       Effect.gen(function* () {
         const runner = suite.kind;
-        const found = yield* store.beforeRevision(rev, runner);
+        const found = against ?? (yield* store.beforeRevision(rev, runner));
         if (!found) return undefined;
         const { testDelta, srcDelta } = splitDelta(found.delta, suite.testFiles);
         const changed = new Set(testDelta);
@@ -785,6 +786,7 @@ export const TestOrchestratorLive = Layer.effect(
       mode: RunMode,
       isolation: IsolationMode,
       timeoutMs: number,
+      against?: { readonly before: RevisionRecord; readonly delta: ReadonlyArray<string> },
     ): Effect.Effect<SuiteRunResult, SandboxError> =>
       Effect.gen(function* () {
         const startedAt = new Date().toISOString();
@@ -802,7 +804,18 @@ export const TestOrchestratorLive = Layer.effect(
           }
         }
 
-        const failBefore = yield* failBeforeFor(runStart, repoId, rev, suite, req, selected, run, isolation, timeoutMs);
+        const failBefore = yield* failBeforeFor(
+          runStart,
+          repoId,
+          rev,
+          suite,
+          req,
+          selected,
+          run,
+          isolation,
+          timeoutMs,
+          against,
+        );
         if (failBefore) result = { ...result, failBefore };
 
         yield* store.recordRun({
@@ -1249,6 +1262,10 @@ export const TestOrchestratorLive = Layer.effect(
           const startedAt = performance.now();
           const runId = `run_${Crypto.randomBytes(6).toString("hex")}`;
           const rev = yield* store.getRevision(req.workspaceId, req.revisionId);
+          const against =
+            req.againstRevisionId !== undefined
+              ? yield* store.beforeFromAncestor(rev, req.againstRevisionId)
+              : undefined;
           const repoId = yield* store.repoIdOf(rev.workspaceId);
 
           const detected =
@@ -1263,7 +1280,9 @@ export const TestOrchestratorLive = Layer.effect(
 
           const results: Array<SuiteRunResult> = [];
           for (const suite of suitesToRun(detected, mode, req.runner !== undefined)) {
-            results.push(yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs));
+            results.push(
+              yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs, against),
+            );
           }
 
           const integrity = mode === "all" ? yield* runIntegrity(rev, req, results) : undefined;
