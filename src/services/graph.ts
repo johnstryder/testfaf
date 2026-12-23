@@ -64,6 +64,8 @@ const EXT_CANDIDATES = [
   ".jsx",
   ".mts",
   ".mjs",
+  ".cts",
+  ".cjs",
   "/index.ts",
   "/index.tsx",
   "/index.js",
@@ -385,7 +387,7 @@ const selectAffectedSync = (
 
   const graph = buildGraph(rootDir, allFiles);
   const testSet = new Set(allTests);
-  const configText = configTexts(rootDir, graph.allFiles);
+  const configLoaded = configLoadedFiles(rootDir, graph.allFiles, graph.allFileSet);
   for (const file of changedFiles) {
     const reached = dependentsIn(graph, [file]);
     if (![...reached].some((f) => testSet.has(f))) {
@@ -393,7 +395,7 @@ const selectAffectedSync = (
     }
     // A config file, or a setup file it names, runs before every test, even if a test imports it too.
     const entry = [...reached].find(
-      (f) => !testSet.has(f) && (loadedByRunner(f) || CONFIG_FILE.test(f) || namedInConfig(configText, f)),
+      (f) => !testSet.has(f) && (loadedByRunner(f) || CONFIG_FILE.test(f) || configLoaded.has(f)),
     );
     if (entry) return everything(`${file} is used by ${entry}, which the test config loads`);
   }
@@ -417,30 +419,274 @@ const selectAffectedSync = (
   };
 };
 
-/** The text of every place a runner's config can name a file. */
-const configTexts = (rootDir: string, files: ReadonlyArray<string>): Array<string> => {
-  const texts: Array<string> = [];
-  for (const f of files) {
-    if (Path.posix.basename(f) === "package.json") {
-      const { jest, vitest, mocha, ava, scripts } = readJson(Path.join(rootDir, f));
-      texts.push(JSON.stringify([jest, vitest, mocha, ava, scripts]));
-    } else if (CONFIG_FILE.test(f)) {
-      try {
-        texts.push(Fs.readFileSync(Path.join(rootDir, f), "utf-8"));
-      } catch {
-        // ignore
-      }
-    }
-  }
-  return texts;
+const CONFIG_LOADER_KEYS = new Set([
+  "setupFiles",
+  "setupFilesAfterEnv",
+  "globalSetup",
+  "globalTeardown",
+  "preload",
+]);
+
+const JSON_MOCHA_LOADER_KEYS = new Set([...CONFIG_LOADER_KEYS, "require"]);
+
+const resolveConfigPath = (
+  cfgPath: string,
+  raw: string,
+  allFileSet: ReadonlySet<string>,
+): string | null => {
+  const cleaned = raw.trim().replace(/\\/g, "/").replace(/^<rootDir>\//, "");
+  if (!cleaned || cleaned.startsWith("/") || cleaned.includes("://")) return null;
+  return resolveSpec(cfgPath, cleaned, allFileSet);
 };
 
-/** Whether any config names `target`, e.g. `setupFiles: ["./test/setup.ts"]`. */
-const namedInConfig = (texts: ReadonlyArray<string>, target: string): boolean => {
-  const stem = Path.posix.basename(target).replace(CODE_FILE, "");
-  const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const named = new RegExp(`(?:^|[/"'\`\\s])${escaped}(?:\\.[cm]?[jt]sx?)?(?=$|["'\`\\s,;\\]])`, "m");
-  return texts.some((t) => named.test(t));
+const extractJsonConfigPaths = (
+  value: unknown,
+  keys: ReadonlySet<string>,
+  out: Array<string>,
+): void => {
+  if (Array.isArray(value)) {
+    for (const item of value) extractJsonConfigPaths(item, keys, out);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  for (const [k, v] of Object.entries(value)) {
+    if (keys.has(k)) {
+      if (typeof v === "string") {
+        out.push(v);
+      } else if (Array.isArray(v)) {
+        for (const item of v) {
+          if (typeof item === "string") out.push(item);
+        }
+      }
+    } else {
+      extractJsonConfigPaths(v, keys, out);
+    }
+  }
+};
+
+const extractScriptConfigPaths = (scripts: unknown, out: Array<string>): void => {
+  if (!scripts || typeof scripts !== "object") return;
+  const flagRe = /(?:--(?:preload|require|import|setupFiles)|-r)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s"'`]+))/g;
+  for (const cmd of Object.values(scripts)) {
+    if (typeof cmd !== "string") continue;
+    for (const m of cmd.matchAll(flagRe)) {
+      const spec = m[1] ?? m[2] ?? m[3];
+      if (spec) out.push(spec);
+    }
+  }
+};
+
+const stripConfigComments = (content: string, isToml: boolean): string => {
+  let out = "";
+  let i = 0;
+  while (i < content.length) {
+    const ch = content[i]!;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < content.length) {
+        const c = content[i]!;
+        out += c;
+        i++;
+        if (c === "\\" && i < content.length) {
+          out += content[i]!;
+          i++;
+        } else if (c === quote) {
+          break;
+        }
+      }
+      continue;
+    }
+    if ((ch === "/" && content[i + 1] === "/") || (isToml && ch === "#")) {
+      while (i < content.length && content[i] !== "\n") {
+        out += " ";
+        i++;
+      }
+      continue;
+    }
+    if (!isToml && ch === "/" && content[i + 1] === "*") {
+      out += "  ";
+      i += 2;
+      while (i < content.length && !(content[i] === "*" && content[i + 1] === "/")) {
+        out += content[i] === "\n" ? "\n" : " ";
+        i++;
+      }
+      if (i < content.length) {
+        out += "  ";
+        i += 2;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+};
+
+const readStringLiteral = (text: string, start: number): { value: string | null; end: number } => {
+  const quote = text[start]!;
+  let value = "";
+  let i = start + 1;
+  let interpolated = false;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\\" && i + 1 < text.length) {
+      value += text[i + 1]!;
+      i += 2;
+      continue;
+    }
+    if (quote === "`" && ch === "$" && text[i + 1] === "{") {
+      interpolated = true;
+    }
+    if (ch === quote) {
+      return { value: interpolated ? null : value, end: i + 1 };
+    }
+    value += ch;
+    i++;
+  }
+  return { value: null, end: i };
+};
+
+const extractPathsFromExpr = (expr: string, out: Array<string>): void => {
+  const strings: Array<string> = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i]!;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const { value, end } = readStringLiteral(expr, i);
+      if (value !== null) strings.push(value);
+      i = end;
+    } else {
+      i++;
+    }
+  }
+  if (strings.length === 0) return;
+  if (strings.length > 1 && /\b(?:resolve|join)\s*\(/.test(expr) && !expr.includes("?")) {
+    out.push(strings.join("/"));
+  } else {
+    for (const s of strings) out.push(s);
+  }
+};
+
+const extractTextConfigPaths = (content: string, isToml: boolean): Array<string> => {
+  const stripped = stripConfigComments(content, isToml);
+  const out: Array<string> = [];
+  const keyRe =
+    /(?:^|[\s,{.])(?:"(setupFiles|setupFilesAfterEnv|globalSetup|globalTeardown|preload)"|'(setupFiles|setupFilesAfterEnv|globalSetup|globalTeardown|preload)'|(setupFiles|setupFilesAfterEnv|globalSetup|globalTeardown|preload))\s*[:=]\s*/gm;
+  for (const m of stripped.matchAll(keyRe)) {
+    const pos = (m.index ?? 0) + m[0].length;
+    if (pos >= stripped.length) continue;
+    const ch = stripped[pos]!;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const { value } = readStringLiteral(stripped, pos);
+      if (value !== null) out.push(value);
+    } else if (ch === "[") {
+      let depth = 1;
+      let paren = 0;
+      let brace = 0;
+      let elemStart = pos + 1;
+      let i = pos + 1;
+      while (i < stripped.length && depth > 0) {
+        const c = stripped[i]!;
+        if (c === '"' || c === "'" || c === "`") {
+          i = readStringLiteral(stripped, i).end;
+          continue;
+        }
+        if (c === "[") depth++;
+        else if (c === "]") {
+          depth--;
+          if (depth === 0) {
+            extractPathsFromExpr(stripped.slice(elemStart, i), out);
+            break;
+          }
+        } else if (c === "(") paren++;
+        else if (c === ")") paren = Math.max(0, paren - 1);
+        else if (c === "{") brace++;
+        else if (c === "}") brace = Math.max(0, brace - 1);
+        else if (c === "," && depth === 1 && paren === 0 && brace === 0) {
+          extractPathsFromExpr(stripped.slice(elemStart, i), out);
+          elemStart = i + 1;
+        }
+        i++;
+      }
+    } else {
+      let paren = 0;
+      let bracket = 0;
+      let brace = 0;
+      let i = pos;
+      while (i < stripped.length) {
+        const c = stripped[i]!;
+        if (c === '"' || c === "'" || c === "`") {
+          i = readStringLiteral(stripped, i).end;
+          continue;
+        }
+        if (c === "(") paren++;
+        else if (c === ")") paren = Math.max(0, paren - 1);
+        else if (c === "[") bracket++;
+        else if (c === "]") {
+          if (bracket === 0) break;
+          bracket--;
+        } else if (c === "{") brace++;
+        else if (c === "}") {
+          if (brace === 0) break;
+          brace--;
+        } else if (paren === 0 && bracket === 0 && brace === 0 && (c === "," || c === ";" || c === "\n")) {
+          break;
+        }
+        i++;
+      }
+      extractPathsFromExpr(stripped.slice(pos, i), out);
+    }
+  }
+  return out;
+};
+
+/** Files explicitly loaded by test configs (e.g. `setupFiles`, `globalSetup`, `preload`), resolved from each config's directory. */
+const configLoadedFiles = (
+  rootDir: string,
+  allFiles: ReadonlyArray<string>,
+  allFileSet: ReadonlySet<string>,
+): ReadonlySet<string> => {
+  const loaded = new Set<string>();
+  const addPaths = (cfgPath: string, rawPaths: ReadonlyArray<string>) => {
+    for (const raw of rawPaths) {
+      const resolved = resolveConfigPath(cfgPath, raw, allFileSet);
+      if (resolved) loaded.add(resolved);
+    }
+  };
+
+  for (const f of allFiles) {
+    if (Path.posix.basename(f) === "package.json") {
+      const pkg = readJson(Path.join(rootDir, f));
+      const rawPaths: Array<string> = [];
+      extractJsonConfigPaths([pkg.jest, pkg.vitest, pkg.rstest], CONFIG_LOADER_KEYS, rawPaths);
+      extractJsonConfigPaths([pkg.mocha, pkg.ava], JSON_MOCHA_LOADER_KEYS, rawPaths);
+      extractScriptConfigPaths(pkg.scripts, rawPaths);
+      addPaths(f, rawPaths);
+    } else if (CONFIG_FILE.test(f)) {
+      let content: string;
+      try {
+        content = Fs.readFileSync(Path.join(rootDir, f), "utf-8");
+      } catch {
+        continue;
+      }
+      const rawPaths: Array<string> = [];
+      if (f.endsWith(".json")) {
+        try {
+          const parsed = JSON.parse(content) as unknown;
+          const keys = Path.posix.basename(f).startsWith(".mocharc") ? JSON_MOCHA_LOADER_KEYS : CONFIG_LOADER_KEYS;
+          extractJsonConfigPaths(parsed, keys, rawPaths);
+        } catch {
+          rawPaths.push(...extractTextConfigPaths(content, false));
+        }
+      } else {
+        rawPaths.push(...extractTextConfigPaths(content, f.endsWith(".toml")));
+      }
+      addPaths(f, rawPaths);
+    }
+  }
+  return loaded;
 };
 
 const resolveSpecOnDisk = (
