@@ -32,6 +32,7 @@ import type {
   MutateDiffResponse,
   MutatedHunk,
   MutationOperator,
+  QuarantinedFileOutcome,
   RunMode,
   RunTestRequest,
   RunTestResponse,
@@ -225,6 +226,7 @@ export const TestOrchestratorLive = Layer.effect(
     const pickAndRun = (
       runStart: number,
       repoId: string,
+      runId: string | null,
       rev: RevisionRecord,
       suite: DetectedSuite,
       req: RunTestRequest,
@@ -362,18 +364,58 @@ export const TestOrchestratorLive = Layer.effect(
             });
           };
 
+          // Active (non-expired, admin-approved) quarantined files for this repo + runner.
+          // A quarantined file still runs, but is excluded from `ok` unless the revision's
+          // changed files touch it or its import closure (D5).
+          const activeQuarantined =
+            runId !== null ? yield* store.activeQuarantinedFiles(repoId, runner) : new Map();
+          const changedInRev = new Set(rev.changedFiles);
+          const quarantineInfo = new Map<
+            string,
+            { readonly reason: string; readonly blocking: boolean; readonly blockedBy: Array<string> }
+          >();
+          for (const file of selectedTests) {
+            const entry = activeQuarantined.get(file);
+            if (!entry) continue;
+            const hits = new Set<string>();
+            if (changedInRev.size > 0) {
+              if (changedInRev.has(file)) hits.add(file);
+              for (const dep of collectShardClosure(rev.rootDir, [file])) {
+                if (!LOADED_BY_EVERY_CLOSURE.has(dep) && changedInRev.has(dep)) hits.add(dep);
+              }
+            }
+            const blockedBy = [...hits].sort();
+            quarantineInfo.set(file, {
+              reason: entry.reason,
+              blocking: blockedBy.length > 0,
+              blockedBy,
+            });
+          }
+
           // nextest splits the tests itself, so every shard gets the same files.
           const splitsItself = runner === "cargo-nextest";
-          const buckets =
+          const normalTests =
+            splitsItself || buildsAll ? selectedTests : selectedTests.filter((f) => !quarantineInfo.has(f));
+          const quarantinedTests =
+            splitsItself || buildsAll ? [] : selectedTests.filter((f) => quarantineInfo.has(f));
+          const normalBuckets =
             splitsItself
               ? Array.from({ length: desiredShards }, () => selectedTests)
               : buildsAll
                 ? [[]]
-                : yield* partitionIntoShards(repoId, runner, selectedTests, desiredShards, (files) =>
-                    isCacheable(files)
-                      ? cache.get(keyOf(files)).pipe(Effect.map((hit) => hit !== null))
-                      : Effect.succeed(false),
-                  );
+                : normalTests.length === 0
+                  ? []
+                  : yield* partitionIntoShards(
+                      repoId,
+                      runner,
+                      normalTests,
+                      Math.min(desiredShards, normalTests.length),
+                      (files) =>
+                        isCacheable(files)
+                          ? cache.get(keyOf(files)).pipe(Effect.map((hit) => hit !== null))
+                          : Effect.succeed(false),
+                    );
+          const buckets = [...normalBuckets, ...quarantinedTests.map((f) => [f])];
 
           const sinceStart = (t: number) => Math.round(t - runStart);
 
@@ -401,11 +443,15 @@ export const TestOrchestratorLive = Layer.effect(
                   splitsItself ? `${shardIndex + 1}/${buckets.length}` : undefined,
                 );
 
+                const qFile =
+                  shardFiles.length === 1 && quarantineInfo.has(shardFiles[0]!) ? shardFiles[0]! : undefined;
+                const qMeta = qFile !== undefined ? quarantineInfo.get(qFile) : undefined;
+
                 if (cacheable) {
                   const hit = yield* cache.get(cacheKey);
                   if (hit) {
                     // The phases stored with the hit belong to the run that made it.
-                    const { readyAt: _r, workStartAt: _w, cachedFromMs: _c, ...stored } = hit;
+                    const { readyAt: _r, workStartAt: _w, cachedFromMs: _c, blocking: _b, ...stored } = hit;
                     const result: ShardResult = {
                       ...stored,
                       shardIndex,
@@ -413,9 +459,19 @@ export const TestOrchestratorLive = Layer.effect(
                       cached: true,
                       durationMs: 0,
                       cachedFromMs: hit.durationMs,
+                      ...(qMeta !== undefined ? { blocking: qMeta.blocking } : {}),
                       dispatchedAt: sinceStart(dispatched),
                       endAt: sinceStart(performance.now()),
                     };
+                    if (qFile !== undefined && runId !== null && req.filter === undefined) {
+                      yield* store.recordQuarantinedOutcome({
+                        repoId,
+                        runner,
+                        file: qFile,
+                        snapshotHash: rev.snapshotHash,
+                        passed: result.ok,
+                      });
+                    }
                     return { result, timings: {} };
                   }
                 }
@@ -484,7 +540,32 @@ export const TestOrchestratorLive = Layer.effect(
                       : attempts.includes("pass")
                         ? "flaky"
                         : "failed";
-                if (flakeStatus === "flaky") yield* store.recordFlip(repoId, runner, shardFiles);
+                if (runId !== null) {
+                  if (flakeStatus === "flaky") {
+                    yield* store.recordFlip(repoId, runner, shardFiles, {
+                      snapshotHash: rev.snapshotHash,
+                      runId,
+                    });
+                  } else if (first.outcome === "pass" || first.outcome === "fail") {
+                    yield* store.recordFileOutcome({
+                      repoId,
+                      runner,
+                      files: shardFiles,
+                      snapshotHash: rev.snapshotHash,
+                      runId,
+                      outcome: first.outcome,
+                    });
+                  }
+                  if (qFile !== undefined && req.filter === undefined) {
+                    yield* store.recordQuarantinedOutcome({
+                      repoId,
+                      runner,
+                      file: qFile,
+                      snapshotHash: rev.snapshotHash,
+                      passed: first.outcome === "pass",
+                    });
+                  }
+                }
 
                 const result: ShardResult = {
                   shardIndex,
@@ -504,6 +585,7 @@ export const TestOrchestratorLive = Layer.effect(
                   stderr: exec.stderr,
                   ...(tests !== null ? { tests } : {}),
                   ...(flakeStatus !== undefined ? { flakeStatus, attempts } : {}),
+                  ...(qMeta !== undefined ? { blocking: qMeta.blocking } : {}),
                   dispatchedAt: sinceStart(dispatched),
                   ...(ready !== undefined ? { readyAt: sinceStart(ready) } : {}),
                   ...(workStart !== undefined ? { workStartAt: sinceStart(workStart) } : {}),
@@ -541,13 +623,31 @@ export const TestOrchestratorLive = Layer.effect(
             (a, s) => a + s.durationMs,
             0,
           );
+          const quarantined: Array<QuarantinedFileOutcome> = [];
+          for (const shard of shardResults) {
+            if (shard.files.length !== 1) continue;
+            const file = shard.files[0]!;
+            const qMeta = quarantineInfo.get(file);
+            if (!qMeta) continue;
+            quarantined.push({
+              file,
+              runner,
+              ok: shard.ok,
+              blocking: qMeta.blocking,
+              reason: qMeta.reason,
+              ...(qMeta.blockedBy.length > 0 ? { blockedBy: qMeta.blockedBy } : {}),
+              ...(shard.flakeStatus !== undefined ? { flakeStatus: shard.flakeStatus } : {}),
+              ...(shard.attempts !== undefined ? { attempts: shard.attempts } : {}),
+            });
+          }
+          const blockingShards = shardResults.filter((s) => s.blocking !== false);
           // Skipped tests did not run. Tests were selected, so something changed since the last
           // green run: a run in which none of them ran proves nothing about the change.
           const noneRan = shardResults.every((s) => s.ok) && passed + failed === 0;
-          const failedTests = REPORTS_TESTS.has(runner) ? failedTestsOf(shardResults) : undefined;
+          const failedTests = REPORTS_TESTS.has(runner) ? failedTestsOf(blockingShards) : undefined;
           // Tests known to be left out may fail. A run of named files does not claim to cover them.
           const missed = runner === "rstest" && mode !== "files" ? rstestScriptFlags(rev.rootDir).missed : null;
-          const ok = shardResults.every((s) => s.ok) && !noneRan && missed === null;
+          const ok = blockingShards.every((s) => s.ok) && !noneRan && missed === null;
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
           // A failed full run proves the revision red, whatever an earlier selection said.
           if (!ok && provesGreen && mode === "all") yield* store.unmarkGreen(rev, runner);
@@ -579,6 +679,7 @@ export const TestOrchestratorLive = Layer.effect(
             shards: shardResults,
             ...(failedTests !== undefined ? { failedTests } : {}),
             ...(imbalance !== undefined ? { imbalance } : {}),
+            ...(quarantined.length > 0 ? { quarantined } : {}),
           };
           return { selected: selectedTests, result };
       });
@@ -598,6 +699,7 @@ export const TestOrchestratorLive = Layer.effect(
       pickAndRun(
         runStart,
         repoId,
+        null,
         rev,
         suite,
         {
@@ -788,7 +890,7 @@ export const TestOrchestratorLive = Layer.effect(
     ): Effect.Effect<SuiteRunResult, SandboxError> =>
       Effect.gen(function* () {
         const startedAt = new Date().toISOString();
-        const { result: run, selected } = yield* pickAndRun(runStart, repoId, rev, suite, req, mode, isolation, timeoutMs);
+        const { result: run, selected } = yield* pickAndRun(runStart, repoId, runId, rev, suite, req, mode, isolation, timeoutMs);
         const filtered = req.filter !== undefined;
 
         let result: SuiteRunResult = run;
@@ -1276,6 +1378,7 @@ export const TestOrchestratorLive = Layer.effect(
             results.every((r) => r.failedTests !== undefined || (r.failed === 0 && r.shards.every((s) => s.ok)))
               ? results.flatMap((r) => r.failedTests ?? []).slice(0, MAX_FAILED_TESTS)
               : undefined;
+          const quarantined = results.flatMap((r) => r.quarantined ?? []);
           const message =
             results.length === 1
               ? primary.message
@@ -1306,6 +1409,7 @@ export const TestOrchestratorLive = Layer.effect(
             ...(failedTests !== undefined ? { failedTests } : {}),
             ...(primary.imbalance !== undefined ? { imbalance: primary.imbalance } : {}),
             suites: results,
+            ...(quarantined.length > 0 ? { quarantined } : {}),
             ...(primary.failBefore !== undefined ? { failBefore: primary.failBefore } : {}),
             ...(integrity ? { integrity } : {}),
           };

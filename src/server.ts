@@ -168,12 +168,46 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             ),
           );
         }),
+      )
+      .handle("listQuarantine", ({ query }) =>
+        Effect.gen(function* () {
+          const store = yield* SnapshotStore;
+          const entries = yield* store.listQuarantined(query);
+          return { entries };
+        }),
+      )
+      .handle("quarantineFile", ({ payload }) =>
+        Effect.gen(function* () {
+          const store = yield* SnapshotStore;
+          return yield* store.quarantineFile(payload).pipe(
+            Effect.catchTags({
+              InvalidInputError: () => Effect.fail(new HttpApiError.BadRequest()),
+              InvalidPathError: () => Effect.fail(new HttpApiError.BadRequest()),
+            }),
+          );
+        }),
+      )
+      .handle("unquarantineFile", ({ payload }) =>
+        Effect.gen(function* () {
+          const store = yield* SnapshotStore;
+          return yield* store.unquarantineFile(payload).pipe(
+            Effect.catchTags({
+              InvalidInputError: () => Effect.fail(new HttpApiError.BadRequest()),
+              InvalidPathError: () => Effect.fail(new HttpApiError.BadRequest()),
+            }),
+          );
+        }),
       ),
 );
 
 const isPublicPath = (rawUrl: string): boolean => {
   const path = rawUrl.split("?")[0] ?? rawUrl;
   return path === "/health" || path === "/openapi.json";
+};
+
+const isAdminPath = (method: string, rawUrl: string): boolean => {
+  const path = rawUrl.split("?")[0] ?? rawUrl;
+  return method.toUpperCase() === "POST" && (path === "/v0/quarantine" || path === "/v0/unquarantine");
 };
 
 /** The token from `Authorization: Bearer <t>` or `X-API-Key: <t>`; agent platforms send either. */
@@ -193,12 +227,47 @@ const makeAuthMiddleware = (cfg: TestfafConfigData) =>
   HttpRouter.middleware(
     (httpApp) =>
       Effect.gen(function* () {
-        if (!cfg.apiToken) return yield* httpApp;
         const req = yield* HttpServerRequest.HttpServerRequest;
         if (req.method.toUpperCase() === "OPTIONS" || isPublicPath(req.url)) {
           return yield* httpApp;
         }
-        if (!tokensMatch(presentedToken(req.headers), cfg.apiToken)) {
+        const token = presentedToken(req.headers);
+        const isAdmin = Boolean(cfg.adminToken) && tokensMatch(token, cfg.adminToken);
+        const isApi = Boolean(cfg.apiToken) && tokensMatch(token, cfg.apiToken);
+
+        if (isAdminPath(req.method, req.url)) {
+          if (!cfg.adminToken) {
+            return HttpServerResponse.jsonUnsafe(
+              {
+                error:
+                  "Forbidden: quarantine changes require TESTFAF_ADMIN_TOKEN to be configured on the server",
+              },
+              { status: 403 },
+            );
+          }
+          if (!token) {
+            return HttpServerResponse.jsonUnsafe(
+              {
+                error:
+                  "Unauthorized: send TESTFAF_ADMIN_TOKEN as `Authorization: Bearer <token>` or `X-API-Key: <token>`",
+              },
+              { status: 401, headers: { "www-authenticate": 'Bearer realm="testfaf"' } },
+            );
+          }
+          if (!isAdmin) {
+            return HttpServerResponse.jsonUnsafe(
+              {
+                error:
+                  "Forbidden: quarantine changes require TESTFAF_ADMIN_TOKEN; TESTFAF_API_TOKEN is not permitted",
+              },
+              { status: 403 },
+            );
+          }
+          return yield* httpApp;
+        }
+
+        if (!cfg.apiToken) return yield* httpApp;
+        if (!isApi && !isAdmin) {
           return HttpServerResponse.jsonUnsafe(
             {
               error:

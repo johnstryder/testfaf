@@ -13,6 +13,20 @@ export interface TestfafConfigData {
   readonly defaultIsolation: IsolationMode;
   readonly defaultTimeoutMs: number;
   readonly apiToken: string;
+  /** Optional admin bearer token (`TESTFAF_ADMIN_TOKEN`); only admin calls may quarantine or unquarantine files. */
+  readonly adminToken: string;
+  /** Flips within `quarantineFlipWindowDays` required to auto-propose quarantine (D7, default 2). */
+  readonly quarantineFlipThreshold: number;
+  /** Rolling window in days for counting flips toward auto-proposed quarantine (D7, default 7). */
+  readonly quarantineFlipWindowDays: number;
+  /** Consecutive passes required for a quarantined file to exit automatically (D7, default 30). */
+  readonly quarantineExitPasses: number;
+  /** Minimum distinct snapshot hashes across those consecutive passes to exit quarantine (D7, default 5). */
+  readonly quarantineExitHashes: number;
+  /** Hard TTL in days for a quarantined file before it expires (D7, default 30). */
+  readonly quarantineTtlDays: number;
+  /** Quarantine budget as a fraction of tests in the repo (D7, default 0.05). */
+  readonly quarantineBudgetRatio: number;
   /** Browser origins allowed to call /mcp besides loopback ("*" allows any). */
   readonly mcpAllowedOrigins: ReadonlyArray<string>;
   readonly maxInlineFileBytes: number;
@@ -83,6 +97,25 @@ export const defaultTestfafConfig = (
       overrides?.defaultTimeoutMs ??
       Number(process.env.TESTFAF_TIMEOUT_MS ?? "60000"),
     apiToken: overrides?.apiToken ?? process.env.TESTFAF_API_TOKEN ?? "",
+    adminToken: overrides?.adminToken ?? process.env.TESTFAF_ADMIN_TOKEN ?? "",
+    quarantineFlipThreshold:
+      overrides?.quarantineFlipThreshold ??
+      Number(process.env.TESTFAF_QUARANTINE_FLIPS ?? "2"),
+    quarantineFlipWindowDays:
+      overrides?.quarantineFlipWindowDays ??
+      Number(process.env.TESTFAF_QUARANTINE_WINDOW_DAYS ?? "7"),
+    quarantineExitPasses:
+      overrides?.quarantineExitPasses ??
+      Number(process.env.TESTFAF_QUARANTINE_EXIT_PASSES ?? "30"),
+    quarantineExitHashes:
+      overrides?.quarantineExitHashes ??
+      Number(process.env.TESTFAF_QUARANTINE_EXIT_HASHES ?? "5"),
+    quarantineTtlDays:
+      overrides?.quarantineTtlDays ??
+      Number(process.env.TESTFAF_QUARANTINE_TTL_DAYS ?? "30"),
+    quarantineBudgetRatio:
+      overrides?.quarantineBudgetRatio ??
+      Number(process.env.TESTFAF_QUARANTINE_BUDGET_RATIO ?? "0.05"),
     mcpAllowedOrigins:
       overrides?.mcpAllowedOrigins ??
       (process.env.TESTFAF_MCP_ALLOWED_ORIGINS ?? "")

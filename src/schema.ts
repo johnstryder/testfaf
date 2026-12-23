@@ -238,6 +238,71 @@ export type FlakeStatus = typeof FlakeStatus.Type;
 export const AttemptOutcome = Schema.Literals(["pass", "fail", "timeout"]);
 export type AttemptOutcome = typeof AttemptOutcome.Type;
 
+export const QuarantineStatus = Schema.Literals(["proposed", "quarantined"]);
+export type QuarantineStatus = typeof QuarantineStatus.Type;
+
+/** One file-level quarantine entry (or system auto-proposal) stored per `repoId` and `runner`. */
+export const QuarantineEntry = Schema.Struct({
+  repoId: Schema.String,
+  runner: RunnerKind,
+  file: Schema.String,
+  status: QuarantineStatus,
+  reason: Schema.String,
+  evidenceRunIds: Schema.Array(Schema.String),
+  proposedAt: Schema.optionalKey(Schema.String),
+  quarantinedAt: Schema.optionalKey(Schema.String),
+  expiresAt: Schema.optionalKey(Schema.String),
+  consecutivePasses: Schema.Number,
+  passHashCount: Schema.Number,
+  updatedAt: Schema.String,
+});
+export type QuarantineEntry = typeof QuarantineEntry.Type;
+
+/** Outcome of a quarantined file in a run; non-blocking failures are excluded from `ok`. */
+export const QuarantinedFileOutcome = Schema.Struct({
+  file: Schema.String,
+  runner: RunnerKind,
+  ok: Schema.Boolean,
+  /** True when the revision's changed files touch this test file or its import closure. */
+  blocking: Schema.Boolean,
+  reason: Schema.String,
+  /** Changed files in this revision that caused the quarantined file to block again. */
+  blockedBy: Schema.optionalKey(Schema.Array(Schema.String)),
+  flakeStatus: Schema.optionalKey(FlakeStatus),
+  attempts: Schema.optionalKey(Schema.Array(AttemptOutcome)),
+});
+export type QuarantinedFileOutcome = typeof QuarantinedFileOutcome.Type;
+
+export const QuarantineRequest = Schema.Struct({
+  repoId: Schema.String,
+  runner: RunnerKind,
+  file: Schema.String,
+  reason: Schema.String,
+});
+export type QuarantineRequest = typeof QuarantineRequest.Type;
+
+export const UnquarantineRequest = Schema.Struct({
+  repoId: Schema.String,
+  runner: RunnerKind,
+  file: Schema.String,
+  reason: Schema.String,
+});
+export type UnquarantineRequest = typeof UnquarantineRequest.Type;
+
+export const UnquarantineResponse = Schema.Struct({
+  unquarantined: Schema.Boolean,
+  repoId: Schema.String,
+  runner: RunnerKind,
+  file: Schema.String,
+  reason: Schema.String,
+});
+export type UnquarantineResponse = typeof UnquarantineResponse.Type;
+
+export const QuarantineListResponse = Schema.Struct({
+  entries: Schema.Array(QuarantineEntry),
+});
+export type QuarantineListResponse = typeof QuarantineListResponse.Type;
+
 export const ShardResult = Schema.Struct({
   shardIndex: Schema.Number,
   shardCount: Schema.Number,
@@ -263,6 +328,8 @@ export const ShardResult = Schema.Struct({
   flakeStatus: Schema.optionalKey(FlakeStatus),
   /** Each execution of the shard in order, e.g. `["fail", "pass"]`. `durationMs` sums them all. */
   attempts: Schema.optionalKey(Schema.Array(AttemptOutcome)),
+  /** False when this shard holds a quarantined file that is not touched by the revision's changes. */
+  blocking: Schema.optionalKey(Schema.Boolean),
   /**
    * Phase timestamps, in ms since the `run_test` call began. `dispatchedAt`: handed to the
    * backend (or looked up in the cache). `readyAt`: the isolation is up (process spawned,
@@ -404,6 +471,8 @@ export const SuiteRunResult = Schema.Struct({
   escape: Schema.optionalKey(
     Schema.Struct({ affectedRunId: Schema.String, files: Schema.Array(Schema.String) }),
   ),
+  /** Quarantined files that ran in this suite, with whether each blocked `ok`. */
+  quarantined: Schema.optionalKey(Schema.Array(QuarantinedFileOutcome)),
   failBefore: Schema.optionalKey(FailBefore),
 });
 export type SuiteRunResult = typeof SuiteRunResult.Type;
@@ -445,6 +514,8 @@ export const RunTestResponse = Schema.Struct({
    * whose test files no earlier suite owns, unless a runner was chosen; the fields above sum them.
    */
   suites: Schema.Array(SuiteRunResult),
+  /** Quarantined files that ran across all suites, with whether each blocked `ok`. */
+  quarantined: Schema.optionalKey(Schema.Array(QuarantinedFileOutcome)),
   /** The primary suite's `failBefore`. Analytics only: it never affects `ok`. */
   failBefore: Schema.optionalKey(FailBefore),
   /**
