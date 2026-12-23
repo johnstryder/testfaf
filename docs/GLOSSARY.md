@@ -77,7 +77,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **exit 124** | main | The timeout convention. A timed-out shard reports exit code 124 and `timedOut: true`. |
 | **128 KiB truncation** | main | Shard stdout and stderr are each cut at 128 KiB (`MAX_OUTPUT_BYTES`, `backend.ts`). |
 | **`durationMs`** | main | One number per shard whose meaning differs by backend: spawn→exit for process; `max(guest, host)` for Firecracker, which excludes snapshot restore; and Worker-side time for Cloudflare, which excludes the ~150 ms network round trip. It is set to 0 on a cache hit, and since #31 `cachedFromMs` holds the original. For timing that means the same on every backend, use the phases (§8). |
-| **nested fan-out** | main | N shards × M workers inside each runner. vitest (`--maxWorkers=1`), rstest (`--pool.maxWorkers=1`) and jest (`--runInBand`) are capped. odin-test gets `jobs / shards` test threads (`ODIN_TEST_THREADS`); its compiler is not capped. Playwright, go-test (`-p`) and nextest (`test-threads`) are not. |
+| **nested fan-out** | main | N shards × M workers inside each runner. vitest (`--maxWorkers=1`), rstest (`--pool.maxWorkers=1`), jest (`--runInBand`), Playwright (`--workers=1`) and go-test (`-p 1`) are capped at 1 worker per shard. cargo-nextest (`--test-threads`) and odin-test (`ODIN_TEST_THREADS`) get `max(1, floor(jobs / shards))` test threads per shard; odin's compiler is not capped. |
 
 ## 5. Isolation modes (`IsolationMode`)
 

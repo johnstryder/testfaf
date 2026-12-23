@@ -23,9 +23,9 @@ Status: first slice partly shipped in #31 (2026-12-19): step 1 (phase timestamps
 | vitest | `--maxWorkers=1` (`:666`) | capped (this cap is the 6.1s → 1.35s fix) |
 | jest | `--runInBand` (`:676`) | capped |
 | bun, node-test, pytest | none | single process by default (pytest has no xdist) |
-| playwright | none (`:670-674`) | **uncapped**: uses the project config's `workers`, whose default is half the cores. The benchmark only escapes this because its fixture sets `workers: 1` (`bench/run-language-benchmarks.ts:402`) |
-| go-test | none (`:714`) | **uncapped**: `-p` defaults to GOMAXPROCS, so each shard runs packages in parallel |
-| cargo-nextest | none | **uncapped**: `test-threads` defaults to the CPU count. This explains the 0.9x result |
+| playwright | `--workers=1` | capped (was uncapped; previously relied on the project config's `workers`) |
+| go-test | `-p 1` | capped (was uncapped; `-p` previously defaulted to `GOMAXPROCS`) |
+| cargo-nextest | `--test-threads <max(1, floor(jobs / shards))>` | capped per shard (was uncapped; `test-threads` previously defaulted to the CPU count) |
 | maven / gradle | `-B` / `--no-daemon` | no fork fan-out, but a cold JVM (plus the Gradle daemon) on every shard |
 | ctest, dotnet | ctest: `-j <jobs>` inside its single shard (since #13, `src/services/cpp.ts:43-44`); dotnet: none | ctest now runs its tests side by side within one shard, so there is no N × M; `dotnet test` runs assemblies in parallel |
 
