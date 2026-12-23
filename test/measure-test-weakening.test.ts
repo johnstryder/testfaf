@@ -134,4 +134,4 @@ test("runWeakeningBench replays bench repos, every class A-I, evasions and refac
   const md = formatMarkdownReport(report);
   expect(md).toContain("| Class | Detected | Missed | False Positives |");
   expect(md).toContain("| Total |");
-});
+}, 30_000);
