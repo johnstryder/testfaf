@@ -214,6 +214,22 @@ export interface SnapshotStoreService {
     files: ReadonlyArray<string>,
   ) => Effect.Effect<void>;
 
+  /** Records passing test files and/or test ids on a revision's `snapshotHash` under `runner`. */
+  readonly recordPasses: (opts: {
+    readonly snapshotHash: string;
+    readonly runner: RunnerKind;
+    readonly files?: ReadonlyArray<string>;
+    readonly tests?: ReadonlyArray<string>;
+  }) => Effect.Effect<void>;
+
+  /** The subset of `targets` (`kind`: `"test"` or `"file"`) recorded as passing on `snapshotHash` under `runner`. */
+  readonly passedOnHash: (
+    snapshotHash: string,
+    runner: RunnerKind,
+    kind: "test" | "file",
+    targets: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlySet<string>>;
+
   /** Appends one suite's part of a `run_test` call to the `runs` log. */
   readonly recordRun: (run: RunRecord) => Effect.Effect<void>;
 
@@ -672,6 +688,15 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       cache_key TEXT PRIMARY KEY,
       result_json TEXT NOT NULL,
       created_at TEXT NOT NULL
+    );
+
+    -- Passing tests and files per (snapshot_hash, runner), for regression detection against a parent revision.
+    CREATE TABLE IF NOT EXISTS passed_tests (
+      snapshot_hash TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      target TEXT NOT NULL,
+      PRIMARY KEY (snapshot_hash, runner, kind, target)
     );
   `);
   // Workspaces made before repoId existed are keyed by their name.
@@ -1241,6 +1266,26 @@ export const LocalSnapshotStoreLive = Layer.effect(
           db.transaction(() => {
             for (const file of files) flip.run(repoId, runner, file, at);
           })();
+        }),
+
+      recordPasses: ({ snapshotHash, runner, files, tests }) =>
+        Effect.sync(() => {
+          if (!files?.length && !tests?.length) return;
+          const insert = db.query(
+            `INSERT OR IGNORE INTO passed_tests (snapshot_hash, runner, kind, target) VALUES (?1, ?2, ?3, ?4)`,
+          );
+          db.transaction(() => {
+            if (files) for (const f of files) insert.run(snapshotHash, runner, "file", f);
+            if (tests) for (const t of tests) insert.run(snapshotHash, runner, "test", t);
+          })();
+        }),
+
+      passedOnHash: (snapshotHash, runner, kind, targets) =>
+        Effect.sync(() => {
+          const hit = db.query(
+            `SELECT 1 FROM passed_tests WHERE snapshot_hash = ?1 AND runner = ?2 AND kind = ?3 AND target = ?4`,
+          );
+          return new Set(targets.filter((t) => hit.get(snapshotHash, runner, kind, t) !== null));
         }),
 
       recordRun: (run) =>
