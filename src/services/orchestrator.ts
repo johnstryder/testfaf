@@ -139,6 +139,26 @@ export class TestOrchestrator extends Context.Service<
 
 /** How many times a doubtful red is rerun (flake-quarantine decision D2). */
 export const FLAKE_RERUNS = 2;
+
+/** Stable digest of a shard's peer file set, recorded with the outcome for later bisection. */
+export const shardPeersHash = (files: ReadonlyArray<string>): string =>
+  Crypto.createHash("sha256").update(JSON.stringify([...files].sort())).digest("hex");
+
+/** Which files in a failing shard failed, from JUnit when available, else the whole shard. */
+const failingFilesOfShard = (
+  shardFiles: ReadonlyArray<string>,
+  tests: ReadonlyArray<TestCaseResult> | null,
+): Array<string> => {
+  if (!tests) return [...shardFiles];
+  const norm = (f: string) => f.replace(/^\.\//, "");
+  const failedFiles = new Set(tests.filter((t) => t.status === "failed").map((t) => norm(t.file)));
+  const matched = shardFiles.filter((f) => failedFiles.has(norm(f)));
+  if (matched.length > 0) return matched;
+  // A file that failed to load may have produced no test cases in the JUnit report.
+  const reportedFiles = new Set(tests.map((t) => norm(t.file)));
+  const unreported = shardFiles.filter((f) => !reportedFiles.has(norm(f)));
+  return unreported.length > 0 ? unreported : [...shardFiles];
+};
 /**
  * The suites a run covers, primary first. A whole-workspace run covers every detected suite, so
  * an E2E or second-language suite is not skipped for not being the primary. A suite whose test
@@ -395,6 +415,7 @@ export const TestOrchestratorLive = Layer.effect(
             (shardFiles, shardIndex) =>
               Effect.gen(function* () {
                 const dispatched = performance.now();
+                const peersHash = shardPeersHash(shardFiles);
                 const cacheable = isCacheable(shardFiles);
                 const cacheKey = keyOf(
                   shardFiles,
@@ -413,6 +434,7 @@ export const TestOrchestratorLive = Layer.effect(
                       cached: true,
                       durationMs: 0,
                       cachedFromMs: hit.durationMs,
+                      shardPeersHash: stored.shardPeersHash ?? peersHash,
                       dispatchedAt: sinceStart(dispatched),
                       endAt: sinceStart(performance.now()),
                     };
@@ -469,14 +491,15 @@ export const TestOrchestratorLive = Layer.effect(
                 // A red keeps its first attempt's output and counts, so the failure stays readable.
                 const attempts: Array<AttemptOutcome> = [first.outcome];
                 let durationMs = exec.durationMs;
-                if (first.outcome === "fail" && (yield* inDoubt(shardFiles))) {
+                const doubtful = first.outcome === "fail" && (yield* inDoubt(shardFiles));
+                if (doubtful) {
                   for (let i = 0; i < FLAKE_RERUNS && attempts.at(-1) !== "pass"; i++) {
                     const rerun = yield* attempt;
                     attempts.push(rerun.outcome);
                     durationMs += rerun.exec.durationMs;
                   }
                 }
-                const flakeStatus: FlakeStatus | undefined =
+                let flakeStatus: FlakeStatus | undefined =
                   first.outcome === "pass"
                     ? undefined
                     : first.outcome === "timeout"
@@ -484,13 +507,66 @@ export const TestOrchestratorLive = Layer.effect(
                       : attempts.includes("pass")
                         ? "flaky"
                         : "failed";
+                // On a confirmed failure (doubtful red that failed every peer rerun) in a multi-file
+                // shard, rerun each failing file alone (a shard of 1): fail-with-peers + pass-alone
+                // reports `order_dependent`. Reds that are not in doubt report at once (D2).
+                const canIsolate =
+                  suite.supportsSharding &&
+                  !splitsItself &&
+                  !(req.filter !== undefined && filterReplacesFiles(runner)) &&
+                  shardFiles.length > 1;
+                if (doubtful && flakeStatus === "failed" && canIsolate) {
+                  const failingFiles = failingFilesOfShard(shardFiles, tests);
+                  let allPassedAlone = failingFiles.length > 0;
+                  for (const file of failingFiles) {
+                    const aloneCmd = detector.buildShardCommand({
+                      rootDir: rev.rootDir,
+                      runner,
+                      files: [file],
+                      ...(req.filter !== undefined ? { filter: req.filter } : {}),
+                      shardIndex: 0,
+                      shardCount: 1,
+                      allFiles: false,
+                      jobs: 1,
+                    });
+                    const aloneExec = yield* sandbox.execute({
+                      rootDir: rev.rootDir,
+                      cmd: aloneCmd.cmd,
+                      env: aloneCmd.env,
+                      isolation,
+                      timeoutMs,
+                      shardFiles: [file],
+                      shardIndex,
+                    });
+                    const aloneReport = REPORTS_TESTS.has(runner)
+                      ? extractJunit(aloneExec.stdout)
+                      : { xml: null, rest: aloneExec.stdout };
+                    const aloneNoMatch = matchedNoTests(
+                      runner,
+                      `${aloneReport.rest}\n${aloneExec.stderr}`,
+                      aloneExec.exitCode,
+                    );
+                    const aloneOutcome: AttemptOutcome = aloneExec.timedOut
+                      ? "timeout(alone)"
+                      : aloneExec.exitCode === 0 || aloneNoMatch
+                        ? "pass(alone)"
+                        : "fail(alone)";
+                    attempts.push(aloneOutcome);
+                    durationMs += aloneExec.durationMs;
+                    if (aloneOutcome !== "pass(alone)") {
+                      allPassedAlone = false;
+                      break;
+                    }
+                  }
+                  if (allPassedAlone) flakeStatus = "order_dependent";
+                }
                 if (flakeStatus === "flaky") yield* store.recordFlip(repoId, runner, shardFiles);
 
                 const result: ShardResult = {
                   shardIndex,
                   shardCount: buckets.length,
                   files: shardFiles,
-                  // A rerun that passed does not make the shard ok: it is reported as flaky.
+                  // A rerun that passed does not make the shard ok: it is reported as flaky or order_dependent.
                   ok: first.outcome === "pass",
                   exitCode: exec.exitCode,
                   cached: false,
@@ -504,6 +580,7 @@ export const TestOrchestratorLive = Layer.effect(
                   stderr: exec.stderr,
                   ...(tests !== null ? { tests } : {}),
                   ...(flakeStatus !== undefined ? { flakeStatus, attempts } : {}),
+                  shardPeersHash: peersHash,
                   dispatchedAt: sinceStart(dispatched),
                   ...(ready !== undefined ? { readyAt: sinceStart(ready) } : {}),
                   ...(workStart !== undefined ? { workStartAt: sinceStart(workStart) } : {}),

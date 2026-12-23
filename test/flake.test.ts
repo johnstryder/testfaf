@@ -1,4 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
+import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
@@ -233,4 +234,179 @@ test("flake history kept per workspace moves to the workspace's repo on startup"
   } finally {
     Fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const expectedPeersHash = (files: ReadonlyArray<string>) =>
+  Crypto.createHash("sha256").update(JSON.stringify([...files].sort())).digest("hex");
+
+test("a file that fails with shard-mates on a confirmed failure but passes alone reports order_dependent and records shardPeersHash", async () => {
+  // a.test.ts leaks state into the shared process; b.test.ts fails only when a.test.ts ran in the same shard.
+  const polluter = `import { expect, test } from "bun:test";
+test("pollutes env", () => {
+  process.env.TESTFAF_ORDER_DEP_LEAK = "1";
+  expect(1).toBe(1);
+});
+`;
+  const victim = `import { expect, test } from "bun:test";
+test("expects clean env", () => {
+  expect(process.env.TESTFAF_ORDER_DEP_LEAK).toBeUndefined();
+});
+`;
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: { "package.json": "{}", "a.test.ts": steady, "b.test.ts": victim },
+  });
+  // Green parent revision so the next failure is in doubt and confirmed by peer reruns.
+  expect((await post("/v0/run_test", { workspaceId, shards: 1 })).ok).toBe(true);
+
+  await post("/v0/modify_test", { workspaceId, files: { "a.test.ts": polluter } });
+  const run = await post("/v0/run_test", { workspaceId, shards: 1 });
+  expect(run.ok).toBe(false);
+  expect(run.shards).toHaveLength(1);
+  const shard = run.shards[0];
+  expect(shard.ok).toBe(false);
+  expect(shard.flakeStatus).toBe("order_dependent");
+  expect(shard.attempts).toEqual(["fail", "fail", "fail", "pass(alone)"]);
+  expect(shard.shardPeersHash).toBe(expectedPeersHash(["a.test.ts", "b.test.ts"]));
+
+  // Never cached: asking again runs the shard again.
+  const again = await post("/v0/run_test", { workspaceId, shards: 1 });
+  expect(again.shards[0].cached).toBe(false);
+  expect(again.shards[0].flakeStatus).toBe("order_dependent");
+});
+
+test("a file that fails both with shard-mates and alone stays failed and records shardPeersHash", async () => {
+  const broken = `import { expect, test } from "bun:test";
+import { v } from "./src/val.ts";
+test("checks val", () => {
+  expect(v).toBe(1);
+});
+`;
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: { "package.json": "{}", "src/val.ts": "export const v = 1;\n", "a.test.ts": steady, "b.test.ts": broken },
+  });
+  expect((await post("/v0/run_test", { workspaceId, shards: 1 })).ok).toBe(true);
+
+  await post("/v0/modify_test", { workspaceId, files: { "src/val.ts": "export const v = 2;\n" } });
+  const run = await post("/v0/run_test", { workspaceId, shards: 1 });
+  expect(run.ok).toBe(false);
+  const shard = run.shards[0];
+  expect(shard.flakeStatus).toBe("failed");
+  expect(shard.attempts).toEqual(["fail", "fail", "fail", "fail(alone)"]);
+  expect(shard.shardPeersHash).toBe(expectedPeersHash(["a.test.ts", "b.test.ts"]));
+});
+
+test("a multi-file red that is not in doubt reports immediately without rerunning alone (D2)", async () => {
+  const broken = `import { expect, test } from "bun:test";
+test("always broken", () => {
+  expect(1).toBe(2);
+});
+`;
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: { "package.json": "{}", "a.test.ts": steady, "b.test.ts": broken },
+  });
+  const run = await post("/v0/run_test", { workspaceId, shards: 1 });
+  expect(run.ok).toBe(false);
+  const shard = run.shards[0];
+  expect(shard.flakeStatus).toBe("failed");
+  expect(shard.attempts).toEqual(["fail"]);
+  expect(shard.shardPeersHash).toBe(expectedPeersHash(["a.test.ts", "b.test.ts"]));
+});
+
+test("a single-file shard is not rerun alone, and still records shardPeersHash", async () => {
+  const t = planned("solo-fail");
+  t.set("fp");
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: { "package.json": "{}", "x.test.ts": t.source },
+  });
+  const run = await post("/v0/run_test", { workspaceId, shards: 1 });
+  expect(run.shards[0].flakeStatus).toBe("failed");
+  expect(run.shards[0].attempts).toEqual(["fail"]);
+  expect(run.shards[0].shardPeersHash).toBe(expectedPeersHash(["x.test.ts"]));
+  expect(t.left()).toBe("p");
+});
+
+test("order_dependent does not add files to flaky_files history", async () => {
+  const polluter = `import { expect, test } from "bun:test";
+test("pollutes", () => {
+  process.env.TESTFAF_ORDER_DEP_NO_FLIP = "1";
+  expect(1).toBe(1);
+});
+`;
+  const victim = `import { expect, test } from "bun:test";
+test("checks", () => {
+  expect(process.env.TESTFAF_ORDER_DEP_NO_FLIP).toBeUndefined();
+});
+`;
+  const repo = "acme/order-dep-no-flip";
+  const { workspaceId } = await post("/v0/upload_test", {
+    repo,
+    runner: "bun",
+    files: { "package.json": "{}", "a.test.ts": steady, "b.test.ts": victim },
+  });
+  expect((await post("/v0/run_test", { workspaceId, shards: 1 })).ok).toBe(true);
+  await post("/v0/modify_test", { workspaceId, files: { "a.test.ts": polluter } });
+  const run = await post("/v0/run_test", { workspaceId, shards: 1 });
+  expect(run.shards[0].flakeStatus).toBe("order_dependent");
+
+  // A fresh upload of the same repo with a single failing b.test.ts must NOT be treated as having flake history.
+  const t = planned("order-dep-check-history");
+  t.set("fp");
+  const second = await post("/v0/upload_test", {
+    repo,
+    runner: "bun",
+    files: { "package.json": "{}", "b.test.ts": t.source },
+  });
+  const check = await post("/v0/run_test", { workspaceId: second.workspaceId, shards: 1 });
+  expect(check.shards[0].flakeStatus).toBe("failed");
+  expect(check.shards[0].attempts).toEqual(["fail"]);
+  expect(t.left()).toBe("p");
+});
+
+test("a shard with one order-dependent file and one genuinely broken file stays failed", async () => {
+  const polluter = `import { expect, test } from "bun:test";
+test("pollutes", () => {
+  process.env.TESTFAF_ORDER_DEP_MIXED = "1";
+  expect(1).toBe(1);
+});
+`;
+  const victim = `import { expect, test } from "bun:test";
+test("checks", () => {
+  expect(process.env.TESTFAF_ORDER_DEP_MIXED).toBeUndefined();
+});
+`;
+  const broken = `import { expect, test } from "bun:test";
+import { v } from "./src/val.ts";
+test("broken", () => {
+  expect(v).toBe(1);
+});
+`;
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: { "package.json": "{}", "src/val.ts": "export const v = 1;\n", "a.test.ts": steady, "b.test.ts": victim, "c.test.ts": broken },
+  });
+  expect((await post("/v0/run_test", { workspaceId, shards: 1 })).ok).toBe(true);
+  await post("/v0/modify_test", { workspaceId, files: { "a.test.ts": polluter, "src/val.ts": "export const v = 2;\n" } });
+  const run = await post("/v0/run_test", { workspaceId, shards: 1 });
+  expect(run.ok).toBe(false);
+  expect(run.shards[0].flakeStatus).toBe("failed");
+  expect(run.shards[0].attempts).toEqual(["fail", "fail", "fail", "pass(alone)", "fail(alone)"]);
+  expect(run.shards[0].shardPeersHash).toBe(expectedPeersHash(["a.test.ts", "b.test.ts", "c.test.ts"]));
+});
+
+test("passing and cached shards also record a consistent shardPeersHash", async () => {
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: { "package.json": "{}", "a.test.ts": steady, "b.test.ts": steady },
+  });
+  const first = await post("/v0/run_test", { workspaceId, shards: 1 });
+  const second = await post("/v0/run_test", { workspaceId, shards: 1 });
+  const expected = expectedPeersHash(["a.test.ts", "b.test.ts"]);
+  expect(first.shards[0].cached).toBe(false);
+  expect(second.shards[0].cached).toBe(true);
+  expect(first.shards[0].shardPeersHash).toBe(expected);
+  expect(second.shards[0].shardPeersHash).toBe(expected);
 });
