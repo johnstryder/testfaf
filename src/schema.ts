@@ -325,6 +325,30 @@ export type TestVerdict = typeof TestVerdict.Type;
 export const FailBeforeConfidence = Schema.Literals(["high", "medium", "low"]);
 export type FailBeforeConfidence = typeof FailBeforeConfidence.Type;
 
+export const FailBeforeTestMutation = Schema.Struct({
+  /** Mutants on changed `srcDelta` lines that this test caught (failed, timed out, or broke load). */
+  caught: Schema.Number,
+  /** Mutants on changed `srcDelta` lines that this test still passed on. */
+  survived: Schema.Number,
+});
+export type FailBeforeTestMutation = typeof FailBeforeTestMutation.Type;
+
+export const FailBeforeMutation = Schema.Struct({
+  /** Candidates on changed `srcDelta` lines that parsed and changed emitted JS. */
+  generated: Schema.Number,
+  /** Mutants executed against the judged tests (capped at `cap` per run). */
+  run: Schema.Number,
+  /** Maximum mutants executed per fail-before run. */
+  cap: Schema.Number,
+  /** Mutants caught by at least one judged test (includes `timedOut`). */
+  caught: Schema.Number,
+  /** Mutants that every judged test passed on. */
+  survived: Schema.Number,
+  /** Mutants that hit the per-mutant timeout (counted in `caught`). */
+  timedOut: Schema.Number,
+});
+export type FailBeforeMutation = typeof FailBeforeMutation.Type;
+
 export const FailBeforeTest = Schema.Struct({
   id: Schema.String,
   file: Schema.String,
@@ -342,6 +366,11 @@ export const FailBeforeTest = Schema.Struct({
   ),
   after: Schema.Struct({ status: TestCaseStatus }),
   reason: Schema.String,
+  /**
+   * Diff-scoped mutation summary for this test across mutants of changed `srcDelta` lines.
+   * Present when at least one mutant ran and this test passed on `after`. Analytics only.
+   */
+  mutation: Schema.optionalKey(FailBeforeTestMutation),
 });
 export type FailBeforeTest = typeof FailBeforeTest.Type;
 
@@ -370,6 +399,11 @@ export const FailBefore = Schema.Struct({
   skipped: Schema.optionalKey(FailBeforeSkip),
   message: Schema.optionalKey(Schema.String),
   tests: Schema.Array(FailBeforeTest),
+  /**
+   * Summary of diff-scoped mutation of changed `srcDelta` lines run against the judged tests
+   * through `forkOverlay`. Present when at least one mutant ran. Analytics only: never affects `ok`.
+   */
+  mutation: Schema.optionalKey(FailBeforeMutation),
 });
 export type FailBefore = typeof FailBefore.Type;
 

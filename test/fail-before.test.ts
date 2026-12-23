@@ -375,3 +375,213 @@ describe("fail-before on run_test", () => {
     expect(verdicts(r)).toEqual({ "test/ready.test.ts::is ready": "flaky_on_before" });
   });
 });
+
+describe("fail-before v2: diff-scoped mutation of srcDelta lines", () => {
+  test("mutates only changed srcDelta lines and reports caught/survived per test without affecting ok", async () => {
+    const unchangedAndChangedBefore = [
+      // Unchanged line: should NEVER be mutated.
+      "export const unchanged = (n: number) => n > 100 ? 10 : 20;",
+      "export const discount = (price: number, vip: boolean) => {",
+      "  return price;",
+      "};",
+    ].join("\n");
+    const unchangedAndChangedAfter = [
+      // Unchanged line stays identical.
+      "export const unchanged = (n: number) => n > 100 ? 10 : 20;",
+      "export const discount = (price: number, vip: boolean) => {",
+      "  if (vip && price >= 100) return price - 10;",
+      "  return price;",
+      "};",
+    ].join("\n");
+    const baseTest = `import { expect, test } from "bun:test";
+import { discount } from "../src/price";
+test("regular price", () => expect(discount(50, false)).toBe(50));
+`;
+    const newTests = `import { expect, test } from "bun:test";
+import { discount } from "../src/price";
+test("applies vip discount at threshold", () => {
+  expect(discount(100, true)).toBe(90);
+  expect(discount(99, true)).toBe(99);
+  expect(discount(100, false)).toBe(100);
+});
+test("weak test passes on both", () => {
+  expect(discount(50, false)).toBe(50);
+});
+`;
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "bun",
+      files: {
+        "package.json": "{}",
+        "src/price.ts": unchangedAndChangedBefore,
+        "test/base.test.ts": baseTest,
+      },
+    });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    const fix = await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/price.ts": unchangedAndChangedAfter, "test/discount.test.ts": newTests },
+    });
+    const r = await post("/v0/run_test", { workspaceId, mode: "affected" });
+    expect(r.ok).toBe(true);
+    expect(r.failBefore.mutation).toBeDefined();
+    // Changed line `if (vip && price >= 100) return price - 10;` produces mutants for:
+    // && -> ||, >= -> >, 100 -> 101, - -> +, 10 -> 11, return expr -> return undefined (6 mutants).
+    // Unchanged line `unchanged` must NOT contribute mutants.
+    expect(r.failBefore.mutation.generated).toBe(6);
+    expect(r.failBefore.mutation.run).toBe(6);
+    expect(r.failBefore.mutation.caught).toBe(6);
+    expect(r.failBefore.mutation.survived).toBe(0);
+    expect(r.failBefore.mutation.timedOut).toBe(0);
+
+    const strong = r.failBefore.tests.find((t: any) => t.id === "test/discount.test.ts::applies vip discount at threshold");
+    const weak = r.failBefore.tests.find((t: any) => t.id === "test/discount.test.ts::weak test passes on both");
+    expect(strong.verdict).toBe("fails_correctly");
+    expect(strong.mutation).toEqual({ caught: 6, survived: 0 });
+    expect(weak.verdict).toBe("passes_on_both");
+    // Weak test only tests (50, false): `&& -> ||` makes (false || 50 >= 100) still false;
+    // every mutant on the vip branch survives this weak test.
+    expect(weak.mutation).toEqual({ caught: 0, survived: 6 });
+
+    // Overlays never become latest and never inflate revisionCount.
+    const summary = await call("GET", `/v0/workspaces/${workspaceId}`);
+    expect([summary.latestRevisionId, summary.revisionCount]).toEqual([fix.revisionId, 2]);
+  });
+
+  test("surviving mutants are analytics only and never set ok to false", async () => {
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "bun",
+      files: {
+        "package.json": "{}",
+        "src/flag.ts": "export const active = (x: number) => false;\n",
+        "test/base.test.ts": `import { expect, test } from "bun:test";\nimport { active } from "../src/flag";\ntest("base", () => expect(typeof active(1)).toBe("boolean"));\n`,
+      },
+    });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: {
+        "src/flag.ts": "export const active = (x: number) => x > 10;\n",
+        "test/weak.test.ts": `import { expect, test } from "bun:test";\nimport { active } from "../src/flag";\ntest("tautology", () => expect(typeof active(5)).toBe("boolean"));\n`,
+      },
+    });
+    const r = await post("/v0/run_test", { workspaceId });
+    expect(r.ok).toBe(true);
+    expect(r.failBefore.mutation.run).toBeGreaterThan(0);
+    expect(r.failBefore.mutation.survived).toBe(r.failBefore.mutation.run);
+    expect(r.failBefore.mutation.caught).toBe(0);
+    const t = r.failBefore.tests[0];
+    expect(t.verdict).toBe("passes_on_both");
+    expect(t.mutation).toEqual({ caught: 0, survived: r.failBefore.mutation.run });
+  });
+
+  test("caps mutants per run to bound cost", async () => {
+    const bigSrc = Array.from({ length: 25 }, (_, i) => `export const f${i} = (x: number) => x > ${i + 2};`).join("\n") + "\n";
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "bun",
+      files: {
+        "package.json": "{}",
+        "src/many.ts": "export const f0 = (x: number) => false;\n",
+        "test/base.test.ts": `import { expect, test } from "bun:test";\nimport { f0 } from "../src/many";\ntest("base", () => expect(typeof f0(1)).toBe("boolean"));\n`,
+      },
+    });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: {
+        "src/many.ts": bigSrc,
+        "test/many.test.ts": `import { expect, test } from "bun:test";\nimport { f0 } from "../src/many";\ntest("checks f0", () => expect(f0(3)).toBe(true));\n`,
+      },
+    });
+    const r = await post("/v0/run_test", { workspaceId });
+    expect(r.ok).toBe(true);
+    expect(r.failBefore.mutation.generated).toBeGreaterThan(r.failBefore.mutation.cap);
+    expect(r.failBefore.mutation.run).toBe(r.failBefore.mutation.cap);
+  });
+
+  test("memoizes mutation results on repeated runs and omits mutation on fails_after tests", async () => {
+    const counter = Path.join(scratch, "mut-runs.txt");
+    Fs.writeFileSync(counter, "");
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "bun",
+      files: {
+        "package.json": "{}",
+        "src/m.ts": "export const check = (x: number) => false;\n",
+        "test/base.test.ts": `import { expect, test } from "bun:test";\nimport { check } from "../src/m";\ntest("base", () => expect(typeof check(1)).toBe("boolean"));\n`,
+      },
+    });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: {
+        "src/m.ts": `import { appendFileSync } from "node:fs";\nexport const check = (x: number) => {\n  appendFileSync(${JSON.stringify(counter)}, "m");\n  return x > 5;\n};\n`,
+        "test/m.test.ts": `import { expect, test } from "bun:test";\nimport { check } from "../src/m";\ntest("passes", () => expect(check(6)).toBe(true));\ntest("fails", () => expect(check(6)).toBe(false));\n`,
+      },
+    });
+    const first = await post("/v0/run_test", { workspaceId });
+    expect(first.ok).toBe(false);
+    const afterFirst = Fs.readFileSync(counter, "utf-8").length;
+    expect(afterFirst).toBeGreaterThan(1);
+    const passing = first.failBefore.tests.find((t: any) => t.id === "test/m.test.ts::passes");
+    const failing = first.failBefore.tests.find((t: any) => t.id === "test/m.test.ts::fails");
+    expect(passing.mutation).toBeDefined();
+    expect(failing.verdict).toBe("fails_after");
+    expect(failing.mutation).toBeUndefined();
+
+    // Second run with cache hits memo for both before and mutation; only the main run executes.
+    const second = await post("/v0/run_test", { workspaceId });
+    expect(second.failBefore).toEqual(first.failBefore);
+    // Main run failed so it isn't in shard_cache, so it executes once (+2 calls: passes & fails),
+    // whereas mutants did NOT re-run (which would have added 2 * run calls).
+    const afterSecond = Fs.readFileSync(counter, "utf-8").length;
+    expect(afterSecond - afterFirst).toBeLessThanOrEqual(2);
+  });
+
+  test("an infinite-loop mutant times out and counts as caught without affecting ok", async () => {
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "bun",
+      files: {
+        "package.json": "{}",
+        "src/loop.ts": "export const countDown = (n: number) => 0;\n",
+        "test/base.test.ts": `import { expect, test } from "bun:test";\nimport { countDown } from "../src/loop";\ntest("base", () => expect(typeof countDown(0)).toBe("number"));\n`,
+      },
+    });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: {
+        // Mutating `n--` -> `n++` causes an infinite loop when n > 0.
+        "src/loop.ts": "export const countDown = (n: number) => { while (n > 0) { n--; } return n; };\n",
+        "test/loop.test.ts": `import { expect, test } from "bun:test";\nimport { countDown } from "../src/loop";\ntest("reaches zero", () => expect(countDown(3)).toBe(0));\n`,
+      },
+    });
+    const r = await post("/v0/run_test", { workspaceId, timeoutMs: 2500 });
+    expect(r.ok).toBe(true);
+    expect(r.failBefore.mutation.timedOut).toBeGreaterThanOrEqual(1);
+    expect(r.failBefore.mutation.caught).toBeGreaterThanOrEqual(r.failBefore.mutation.timedOut);
+    expect(r.failBefore.tests[0].mutation.caught).toBeGreaterThanOrEqual(1);
+  });
+
+  test("non-JS/TS srcDelta files omit mutation", async () => {
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "bun",
+      files: {
+        "package.json": "{}",
+        "config.json": '{"v":1}\n',
+        "test/base.test.ts": `import { expect, test } from "bun:test";\nimport { readFileSync } from "node:fs";\ntest("base", () => expect(readFileSync("config.json", "utf8")).toContain("v"));\n`,
+      },
+    });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: {
+        "config.json": '{"v":2}\n',
+        "test/cfg.test.ts": `import { expect, test } from "bun:test";\nimport { readFileSync } from "node:fs";\ntest("reads v2", () => expect(JSON.parse(readFileSync("config.json", "utf8")).v).toBe(2));\n`,
+      },
+    });
+    const r = await post("/v0/run_test", { workspaceId });
+    expect(r.ok).toBe(true);
+    expect(r.failBefore.tests[0].verdict).toBe("fails_correctly");
+    expect(r.failBefore.mutation).toBeUndefined();
+    expect(r.failBefore.tests[0].mutation).toBeUndefined();
+  });
+});
