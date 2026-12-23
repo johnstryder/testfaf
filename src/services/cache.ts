@@ -31,6 +31,12 @@ export class ResultCache extends Context.Service<
   ResultCacheService
 >()("ResultCache") {}
 
+/**
+ * Raised for a runner whose earlier passes can't be trusted, so none of them is reused.
+ * phpunit 1, pest 1: before PHPUnit 10.4 and Pest 2.21, only a shard's first file had run.
+ */
+const RUNNER_REVISION: Partial<Record<RunnerKind, number>> = { phpunit: 1, pest: 1 };
+
 export const SqliteResultCacheLive = Layer.effect(
   ResultCache,
   Effect.gen(function* () {
@@ -45,6 +51,8 @@ export const SqliteResultCacheLive = Layer.effect(
             snapshotHash,
             linked,
             runner,
+            // Left out when undefined, so other runners keep their keys.
+            runnerRevision: RUNNER_REVISION[runner],
             files: [...files].sort(),
             filter: filter ?? "",
             isolation,

@@ -84,10 +84,10 @@ describe("pest", () => {
     ]);
   });
 
-  test("runs Pest 1 once per file, since it ignores all files but the first", async () => {
+  test.each(["v1.23.1", "v2.0.0", "v2.9.5", "v2.20.0"])("runs Pest %s once per file, since it ignores all files but the first", async (version) => {
     const rootDir = project({
       "vendor/bin/pest": `#!/bin/sh\necho "[$1|$2|$3]"\ncase $1 in *Bad*) exit 2;; esac\n`,
-      "vendor/composer/installed.json": JSON.stringify({ packages: [{ name: "pestphp/pest", version: "v1.23.1" }] }),
+      "vendor/composer/installed.json": JSON.stringify({ packages: [{ name: "pestphp/pest", version }] }),
     });
     const run = async (files: Array<string>, filter?: string) => {
       const { cmd } = await use((d) =>
@@ -99,6 +99,17 @@ describe("pest", () => {
     expect(await run(["ATest.php", "BTest.php"], "it's two")).toEqual(["[ATest.php|--filter|it's two]\n[BTest.php|--filter|it's two]\n", 0]);
     // A failure in an earlier file is not hidden by a later pass.
     expect(await run(["BadTest.php", "BTest.php"])).toEqual(["[BadTest.php||]\n[BTest.php||]\n", 2]);
+  });
+
+  test.each(["v2.21.0", "v2.36.0", "v3.8.0", "v4.1.0", "v20.1.0"])("gives Pest %s every file at once", async (version) => {
+    const rootDir = project({
+      "vendor/bin/pest": "",
+      "vendor/composer/installed.json": JSON.stringify({ packages: [{ name: "pestphp/pest", version }] }),
+    });
+    const files = ["ATest.php", "BTest.php"];
+    expect(await use((d) => d.buildShardCommand({ rootDir, runner: "pest", files, shardIndex: 0, shardCount: 1 }).cmd)).toEqual([
+      Path.join(rootDir, "vendor/bin/pest"), ...files,
+    ]);
   });
 
   test("parses Pest's summary", async () => {
