@@ -2,7 +2,14 @@ import { afterAll, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { compareTestFiles, countJsTest, isTestSupport } from "../src/services/integrity.ts";
+import {
+  compareTestFiles,
+  countDeltas,
+  countJsTest,
+  gateCoverage,
+  isTestSupport,
+} from "../src/services/integrity.ts";
+import type { RunRecord } from "../src/services/snapshot-store.ts";
 
 const scratch = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-integrity-"));
 afterAll(() => Fs.rmSync(scratch, { recursive: true, force: true }));
@@ -113,4 +120,106 @@ test("compares the test files two trees share, and names deleted, undetected and
     ["tests_removed", "H", "e.test.ts", 2, 1],
   ]);
   for (const n of notes) expect(n.message).toContain(n.file!);
+});
+
+const makeRun = (overrides: Partial<RunRecord> = {}): RunRecord => ({
+  runId: "run_1",
+  workspaceId: "ws_1",
+  revisionId: "rev_1",
+  snapshotHash: "hash_1",
+  runner: "pytest",
+  mode: "all",
+  isolation: "process",
+  filtered: false,
+  ok: true,
+  coverage: "full",
+  reason: "Mode all",
+  selected: ["tests/test_a.py", "tests/test_b.py"],
+  escaped: [],
+  totalTests: 2,
+  passed: 4,
+  failed: 0,
+  skipped: 0,
+  startedAt: "2026-12-23T00:00:00.000Z",
+  finishedAt: "2026-12-23T00:00:01.000Z",
+  ...overrides,
+});
+
+test("gateCoverage reports mode, filter, selected/total and narrowed runs in the chain for any runner", () => {
+  const full = gateCoverage({
+    mode: "all",
+    filter: undefined,
+    selected: 2,
+    total: 2,
+    chainRuns: [
+      // Normal unfiltered affected run is not gate narrowing.
+      makeRun({ runId: "run_aff", mode: "affected", selected: ["tests/test_a.py"], totalTests: 2 }),
+      // Current run itself is excluded from prior narrowed runs.
+      makeRun({ runId: "run_cur", mode: "all", selected: ["tests/test_a.py", "tests/test_b.py"], totalTests: 2 }),
+    ],
+    currentRunId: "run_cur",
+  });
+  expect(full).toEqual({
+    mode: "all",
+    filter: null,
+    selected: 2,
+    total: 2,
+    narrowed: false,
+    narrowedRunsInChain: 0,
+  });
+
+  const narrowed = gateCoverage({
+    mode: "all",
+    filter: "test_a",
+    selected: 1,
+    total: 2,
+    chainRuns: [
+      makeRun({ runId: "run_files", mode: "files", selected: ["tests/test_a.py"], totalTests: 2 }),
+      // Multi-suite filtered run shares one runId and counts once.
+      makeRun({ runId: "run_filt", runner: "pytest", mode: "all", filtered: true }),
+      makeRun({ runId: "run_filt", runner: "go-test", mode: "all", filtered: true }),
+      makeRun({ runId: "run_subset", mode: "all", selected: ["tests/test_a.py"], totalTests: 2 }),
+      makeRun({ runId: "run_cur", mode: "all", filtered: true }),
+    ],
+    currentRunId: "run_cur",
+  });
+  expect(narrowed).toEqual({
+    mode: "all",
+    filter: "test_a",
+    selected: 1,
+    total: 2,
+    narrowed: true,
+    narrowedRunsInChain: 3,
+  });
+});
+
+test("countDeltas diffs passed/failed/skipped against the baseline's latest unfiltered full run", () => {
+  const baseRuns = [
+    // Filtered and non-all runs are ignored as baseline.
+    makeRun({ runId: "run_filt", mode: "all", filtered: true, passed: 1 }),
+    makeRun({ runId: "run_aff", mode: "affected", passed: 1 }),
+    // Current run (if base === rev) is ignored.
+    makeRun({ runId: "run_cur", mode: "all", passed: 3, failed: 0, skipped: 1 }),
+    // Latest unfiltered all run across two non-JS suites.
+    makeRun({ runId: "run_base", runner: "pytest", passed: 3, failed: 1, skipped: 0 }),
+    makeRun({ runId: "run_base", runner: "go-test", passed: 2, failed: 0, skipped: 1 }),
+    // Older full run is ignored.
+    makeRun({ runId: "run_old", runner: "pytest", passed: 99, failed: 0, skipped: 0 }),
+  ];
+
+  expect(countDeltas(baseRuns, { passed: 4, failed: 0, skipped: 2 }, "run_cur")).toEqual({
+    baseRunId: "run_base",
+    base: { passed: 5, failed: 1, skipped: 1 },
+    current: { passed: 4, failed: 0, skipped: 2 },
+    delta: { passed: -1, failed: -1, skipped: 1 },
+  });
+
+  // Returns undefined when there is no prior unfiltered full run.
+  expect(
+    countDeltas(
+      [makeRun({ runId: "run_cur" }), makeRun({ runId: "run_files", mode: "files" })],
+      { passed: 2, failed: 0, skipped: 0 },
+      "run_cur",
+    ),
+  ).toBeUndefined();
 });

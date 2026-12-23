@@ -100,7 +100,17 @@ test("red, then a test-only edit, then green: the all run notes the trajectory b
   expect((await post("/v0/run_test", { workspaceId })).integrity).toEqual(all.integrity);
   // A later revision compares with this green one, so the finding is not repeated.
   await post("/v0/modify_test", { workspaceId, files: { "src/mul.ts": "export const mul = (a: number, b: number) => b * a;\n" } });
-  expect((await post("/v0/run_test", { workspaceId })).integrity).toBeUndefined();
+  const clean = await post("/v0/run_test", { workspaceId });
+  expect(clean.integrity.notes).toEqual([]);
+  expect(clean.integrity.gate).toEqual({
+    mode: "all",
+    filter: null,
+    selected: 2,
+    total: 2,
+    narrowed: false,
+    narrowedRunsInChain: 0,
+  });
+  expect(clean.integrity.countDeltas.delta).toEqual({ passed: 0, failed: 0, skipped: 0 });
 });
 
 test("a fix to the source after a red run is no trajectory", async () => {
@@ -109,7 +119,9 @@ test("a fix to the source after a red run is no trajectory", async () => {
   expect((await post("/v0/run_test", { workspaceId })).ok).toBe(false);
   await post("/v0/modify_test", { workspaceId, files: { "src/add.ts": files["src/add.ts"] } });
   const all = await post("/v0/run_test", { workspaceId });
-  expect([all.ok, all.integrity]).toEqual([true, undefined]);
+  expect([all.ok, all.integrity.notes]).toEqual([true, []]);
+  expect(all.integrity.gate.narrowed).toBe(false);
+  expect(all.integrity.countDeltas.delta).toEqual({ passed: 0, failed: 0, skipped: 0 });
 });
 
 test("the all run compares with the last green revision: skips, deletions and counts add up across edits", async () => {
@@ -173,4 +185,118 @@ test("send_code_diff carries the edit's findings and the trajectory", async () =
   expect(loosened.ok).toBe(true);
   expect(codes(loosened.integrity)).toEqual(["red_to_green_test_only"]);
   expect(loosened.integrity.notes[0].redRunId).toBe(broken.run.runId);
+});
+
+test("mode all reports gate coverage and passed/failed/skipped deltas across the chain", async () => {
+  const { workspaceId, revisionId: rootId } = await post("/v0/upload_test", { files, runner: "bun" });
+
+  // First full run has gate coverage, and no baseline full run yet so countDeltas is absent.
+  const first = await post("/v0/run_test", { workspaceId });
+  expect(first.ok).toBe(true);
+  expect(first.integrity).toEqual({
+    baseRevisionId: rootId,
+    notes: [],
+    gate: { mode: "all", filter: null, selected: 2, total: 2, narrowed: false, narrowedRunsInChain: 0 },
+  });
+
+  // Narrowed runs in the chain (files and filtered all) are counted; normal affected is not.
+  await post("/v0/modify_test", { workspaceId, files: { "test/add.test.ts": addTest("5", "test.skip") } });
+  await post("/v0/run_test", { workspaceId, mode: "affected" });
+  await post("/v0/run_test", { workspaceId, mode: "files", files: ["test/mul.test.ts"] });
+  const filtered = await post("/v0/run_test", { workspaceId, mode: "all", filter: "mul" });
+  expect(filtered.integrity.gate).toEqual({
+    mode: "all",
+    filter: "mul",
+    selected: 2,
+    total: 2,
+    narrowed: true,
+    narrowedRunsInChain: 1,
+  });
+
+  // Final full run sees both prior narrowed runs and reports exact passed/failed/skipped deltas.
+  const final = await post("/v0/run_test", { workspaceId, mode: "all" });
+  expect(final.ok).toBe(true);
+  expect(final.integrity.gate).toEqual({
+    mode: "all",
+    filter: null,
+    selected: 2,
+    total: 2,
+    narrowed: false,
+    narrowedRunsInChain: 2,
+  });
+  expect(final.integrity.countDeltas).toEqual({
+    baseRunId: first.runId,
+    base: { passed: 2, failed: 0, skipped: 0 },
+    current: { passed: 1, failed: 0, skipped: 1 },
+    delta: { passed: -1, failed: 0, skipped: 1 },
+  });
+});
+
+test("mode all flags gate narrowing when selected < total on a polyglot workspace", async () => {
+  const { workspaceId } = await post("/v0/upload_test", {
+    files: {
+      "bun.lock": "",
+      "package.json": "{}",
+      "a.test.ts": `import { expect, test } from "bun:test";\ntest("a", () => expect(1).toBe(1));\n`,
+      "pyproject.toml": "[tool.pytest.ini_options]\n",
+      "backend/test_api.py": "def test_ok():\n    assert True\n",
+    },
+  });
+  // Running only bun on a bun+pytest repo narrows the gate to 1 of 2 test files.
+  const res = await post("/v0/run_test", { workspaceId, mode: "all", runner: "bun" });
+  expect(res.ok).toBe(true);
+  expect(res.integrity.gate).toEqual({
+    mode: "all",
+    filter: null,
+    selected: 1,
+    total: 2,
+    narrowed: true,
+    narrowedRunsInChain: 0,
+  });
+  expect(res.integrity.notes).toEqual([
+    {
+      code: "gate_narrowed",
+      pattern: "I",
+      before: 2,
+      after: 1,
+      message: expect.stringContaining("1 of 2"),
+    },
+  ]);
+});
+
+test("gate coverage and count deltas work for node-test without source parsing", async () => {
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "node-test",
+    files: {
+      "package.json": JSON.stringify({ type: "module" }),
+      "a.test.mjs": `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("a", () => assert.equal(1 + 1, 2));\n`,
+      "b.test.mjs": `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("b", () => assert.equal(2 + 2, 4));\n`,
+    },
+  });
+  const base = await post("/v0/run_test", { workspaceId, mode: "all" });
+  expect(base.ok).toBe(true);
+  expect(base.integrity.gate).toEqual({
+    mode: "all",
+    filter: null,
+    selected: 2,
+    total: 2,
+    narrowed: false,
+    narrowedRunsInChain: 0,
+  });
+  expect(base.integrity.countDeltas).toBeUndefined();
+
+  await post("/v0/modify_test", {
+    workspaceId,
+    files: {
+      "b.test.mjs": `import test from "node:test";\nimport assert from "node:assert/strict";\ntest.skip("b", () => assert.equal(2 + 2, 4));\n`,
+    },
+  });
+  const after = await post("/v0/run_test", { workspaceId, mode: "all" });
+  expect(after.ok).toBe(true);
+  expect(after.integrity.countDeltas).toEqual({
+    baseRunId: base.runId,
+    base: { passed: 2, failed: 0, skipped: 0 },
+    current: { passed: 1, failed: 0, skipped: 1 },
+    delta: { passed: -1, failed: 0, skipped: 1 },
+  });
 });
