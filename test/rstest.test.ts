@@ -167,6 +167,25 @@ test("follows the test script's flags that choose files", () => {
   const nested = { test: "npm run lint && pnpm unit", lint: "eslint -c x.js", unit: "yarn run rs --include 'checks/*'", rs: "rstest run" };
   expect(run(nested)).toMatchObject({ ...whole, flags: ["--include", "checks/*"] });
   expect(run({ test: "npm run a", a: "npm run test" })).toMatchObject({ files: ["src/a.test.ts"] });
+  const all = (test: string, more: Record<string, string> = {}) =>
+    run({ test, "test:unit": "rstest run -c config/all.ts", "test:e2e:ci": "rstest run -c never.ts", lint: "eslint -c x.js", ...more });
+  for (const test of [
+    "run-s lint test:unit",
+    "run-p 'test:*'",
+    "run-s 'test:@(unit|other)'",
+    "npx npm-run-all --silent --max-parallel 2 -s lint -p test:u*",
+    "node_modules/.bin/run-s -l \"test:unit -- --bail 1\"",
+    "npm run --silent test:unit",
+    // npm takes a flag before `--` for its own.
+    "npm run test:unit --include x",
+    "run-s 'test:unit --include x'",
+  ]) {
+    expect([test, all(test)]).toEqual([test, expect.objectContaining({ files: ["checks/p.check.ts"], flags: ["-c", "config/all.ts"].concat('"checks/p.check.ts"') })]);
+  }
+  for (const [test, value] of [["run-s 'plain -- --include {1}' -- a/*.ts", "a/*.ts"], ["run-s 'plain -- {@}' -- --include b", "b"], ["run-s 'plain -- --include {1:-c}'", "c"], ["npm run plain -- --include d", "d"]] as const) {
+    expect([test, all(test, { plain: "rstest run" }).flags]).toEqual([test, ["--include", value]]);
+  }
+  expect(all("run-s test:**").reason).toContain("testfaf runs only the first");
   // What cannot be followed is said, not hidden.
   expect(run({ test: "rstest run -c $CONFIG" }).reason).toContain("Runs will not be green: the `test` script gives rstest a flag with a shell variable");
   expect(run({ test: "rstest run && rstest run -c config/all.ts" }).reason).toContain("testfaf runs only the first");
@@ -295,7 +314,7 @@ echo "      Tests 1 failed | 1 passed (2)"; exit 1
   );
   const green = db.query("INSERT INTO green_runs (revision_id, workspace_id, runner) VALUES (?1, ?2, ?3)");
   for (const runner of ["rstest", "phpunit"]) green.run(revisionId, workspaceId, runner);
-  db.exec("PRAGMA user_version = 1");
+  db.exec("PRAGMA user_version = 2");
   db.close();
 
   const second = serve(dataDir);

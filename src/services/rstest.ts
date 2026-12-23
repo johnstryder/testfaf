@@ -75,11 +75,13 @@ const stringsOf = (value: string): Array<string> | null => {
   return parts?.every((p) => /^(?:"[^"\\]*"|'[^'\\]*'|`[^`\\$]*`)$/.test(p)) ? parts.map((p) => p.slice(1, -1)) : null;
 };
 
+/** Writes `@(a|b)` as `{a,b}` and `?(a)` as `{a,}`, which Bun's globs have instead. */
+const withBraces = (pattern: string): string =>
+  pattern.replace(/([?@])\(([^()]*)\)/g, (_, kind: string, body: string) => `{${body.replaceAll("|", ",")}${kind === "?" ? "," : ""}}`);
+
 /** `pattern` in the syntax of Bun's globs, which have `{a,b}` but no `@(a|b)` or `?(a)`; null when it has no equivalent. */
 const toBunPattern = (pattern: string): string | null => {
-  const glob = pattern
-    .replace(/^(?:<rootDir>\/|\.\/)+/, "")
-    .replace(/([?@])\(([^()]*)\)/g, (_, kind: string, body: string) => `{${body.replaceAll("|", ",")}${kind === "?" ? "," : ""}}`);
+  const glob = withBraces(pattern.replace(/^(?:<rootDir>\/|\.\/)+/, ""));
   // Rstest also takes `[id]` as a folder of that very name, so only the usual `[jt]s` is read here.
   return /^(?:[!/]|\.\.\/)|[()<>\\]|\[(?!(?:jt|tj|cm|mc)\])/.test(glob) ? null : glob;
 };
@@ -112,7 +114,44 @@ const WORD = /&&|\|\||[;&|\n]|(?:[^\s"'\\;&|]|\\.|"(?:\\.|[^"\\])*"|'[^']*')+/g;
 const unquote = (word: string): string =>
   word.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'|\\(.)/g, (_, double, single, escaped) => double?.replace(/\\(["\\$`])/g, "$1") ?? single ?? escaped);
 
-/** The commands `scripts[name]` runs, as words still in their quotes, following `npm run other`. */
+/** Runs one or more scripts, named by patterns (`run-s lint "test:*"`). */
+const RUN_ALL = /(?:^|\/)(?:run-[sp]|npm-run-all2?)$/;
+
+/** npm-run-all's `{1}`, `{@}` and `{1:-default}`, filled in with the arguments after its own `--`. */
+const fillIn = (task: string, args: ReadonlyArray<string>): string =>
+  task.replace(/\{(?:[*@]|(\d+))(?::[-=]([^}]*))?\}/g, (_, n: string | undefined, fallback: string | undefined) =>
+    (n === undefined ? args.join(" ") : (args[Number(n) - 1] ?? "")) || (fallback ?? ""),
+  );
+
+/** npm keeps the flags before `--` to itself; what comes after goes to the script. */
+const afterDashes = (words: ReadonlyArray<string>): Array<string> => (words.includes("--") ? words.slice(words.indexOf("--") + 1) : []);
+
+/** The scripts a command runs, each with the arguments it adds; null when it runs none of the project's. */
+const scriptsRunBy = (scripts: Readonly<Record<string, string>>, words: ReadonlyArray<string>): Array<{ name: string; extra: Array<string> }> | null => {
+  const all = words.findIndex((w) => RUN_ALL.test(unquote(w)));
+  if (all >= 0) {
+    const own = words.slice(all + 1);
+    const args = afterDashes(own);
+    return own.slice(0, own.length - args.length).flatMap((word) => {
+      // The pattern ends at the first space, and may hold a `|` of its own.
+      const [, pattern = "", tail = ""] = /^\s*(\S*)([\s\S]*)$/.exec(fillIn(unquote(word), args)) ?? [];
+      const rest = tail.match(WORD) ?? [];
+      if (pattern === "" || pattern.startsWith("-")) return [];
+      // `:` separates the parts of a name as `/` does those of a path, so `test:*` leaves `test:a:b` out.
+      const swap = (s: string) => s.replace(/[:/]/g, (c) => (c === ":" ? "/" : ":"));
+      const glob = new Bun.Glob(swap(withBraces(pattern)));
+      return Object.keys(scripts).filter((n) => n === pattern || glob.match(swap(n))).map((name) => ({ name, extra: afterDashes(rest) }));
+    });
+  }
+  const at = words.findIndex((w) => /^(?:npm|pnpm|yarn|bun)$/.test(w));
+  const nameAt = at < 0 ? -1 : words.findIndex((w, i) => i > at && !w.startsWith("-") && !/^run(?:-script)?$/.test(w));
+  const name = nameAt < 0 ? "" : unquote(words[nameAt]!);
+  if (typeof scripts[name] !== "string") return null;
+  const rest = words.slice(nameAt + 1);
+  return [{ name, extra: words[at] === "npm" ? afterDashes(rest) : rest.filter((w) => w !== "--") }];
+};
+
+/** The commands `scripts[name]` runs, as words still in their quotes, following the other scripts it runs. */
 const commandsOf = (scripts: Readonly<Record<string, string>>, name: string, seen: ReadonlyArray<string> = []): Array<Array<string>> => {
   const commands: Array<Array<string>> = [[]];
   for (const [word] of (scripts[name] ?? "").matchAll(WORD)) {
@@ -120,12 +159,14 @@ const commandsOf = (scripts: Readonly<Record<string, string>>, name: string, see
     else commands.at(-1)!.push(word);
   }
   return commands.flatMap((words) => {
-    const at = words.findIndex((w) => /^(?:npm|pnpm|yarn|bun)$/.test(w));
-    const other = at < 0 ? undefined : words[words[at + 1] === "run" ? at + 2 : at + 1];
-    if (other === undefined || typeof scripts[other] !== "string" || other === name || seen.includes(other)) return [words];
-    const extra = words.slice(words.indexOf(other) + 1).filter((w) => w !== "--");
-    const inner = commandsOf(scripts, other, [...seen, name]);
-    return inner.map((c, i) => (i === inner.length - 1 ? [...c, ...extra] : c));
+    const others = scriptsRunBy(scripts, words);
+    if (others === null) return [words];
+    return others
+      .filter((o) => o.name !== name && !seen.includes(o.name))
+      .flatMap((o) => {
+        const inner = commandsOf(scripts, o.name, [...seen, name]);
+        return inner.map((c, i) => (i === inner.length - 1 ? [...c, ...o.extra] : c));
+      });
   });
 };
 
