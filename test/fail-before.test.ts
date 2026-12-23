@@ -374,4 +374,180 @@ describe("fail-before on run_test", () => {
     const r = await post("/v0/run_test", { workspaceId });
     expect(verdicts(r)).toEqual({ "test/ready.test.ts::is ready": "flaky_on_before" });
   });
+
+  test("the before-run starts in parallel with the after-run", async () => {
+    const log = Path.join(scratch, "parallel-overlap.log");
+    Fs.writeFileSync(log, "");
+    const slowSource = (label: string) =>
+      `import { appendFileSync } from "node:fs";
+export const work = async () => {
+  appendFileSync(${JSON.stringify(log)}, "${label}:start:" + Date.now() + "\\n");
+  await Bun.sleep(350);
+  appendFileSync(${JSON.stringify(log)}, "${label}:end:" + Date.now() + "\\n");
+  return 1;
+};
+`;
+    const slowTest = `import { expect, test } from "bun:test";
+import { work } from "../src/work";
+test("does work", async () => expect(await work()).toBe(1));
+`;
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "bun",
+      files: { "package.json": "{}", "src/work.ts": slowSource("before"), "test/old.test.ts": OLD_TEST, "src/refund.ts": BUGGY },
+    });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/work.ts": slowSource("after"), "test/work.test.ts": slowTest },
+    });
+
+    const r = await post("/v0/run_test", { workspaceId, mode: "affected" });
+    expect(r.ok).toBe(true);
+    expect(verdicts(r)).toEqual({ "test/work.test.ts::does work": "passes_on_both" });
+
+    const events = Object.fromEntries(
+      Fs.readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => {
+          const [who, phase, ts] = line.split(":");
+          return [`${who}:${phase}`, Number(ts)];
+        }),
+    );
+    // Both sides overlapped in time rather than running back-to-back.
+    expect(events["before:start"]).toBeLessThan(events["after:end"]!);
+    expect(events["after:start"]).toBeLessThan(events["before:end"]!);
+  });
+
+  test("before-run and after-run share the concurrency budget", async () => {
+    const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-fb-budget-"));
+    const runningDir = Path.join(dir, "running");
+    const peakFile = Path.join(dir, "peaks.log");
+    Fs.mkdirSync(runningDir);
+    Fs.writeFileSync(peakFile, "");
+    const limited = makeWebHandler({ dataDir: Path.join(dir, "data"), maxConcurrency: 2 });
+    const postLimited = async (path: string, body: unknown) =>
+      (await (
+        await limited.handler(
+          new Request(`http://localhost${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        )
+      ).json()) as any;
+    try {
+      const tracked = (tag: string) => `import { appendFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export const run = async (id: string) => {
+  const token = join(${JSON.stringify(runningDir)}, "${tag}-" + id + "-" + process.pid + "-" + Math.random());
+  writeFileSync(token, "");
+  try {
+    appendFileSync(${JSON.stringify(peakFile)}, String(readdirSync(${JSON.stringify(runningDir)}).length) + "\\n");
+    await Bun.sleep(200);
+  } finally {
+    rmSync(token, { force: true });
+  }
+  return 1;
+};
+`;
+      const makeTest = (id: string) =>
+        `import { expect, test } from "bun:test";\nimport { run } from "../src/work";\ntest("${id}", async () => expect(await run("${id}")).toBe(1));\n`;
+      const { workspaceId } = await postLimited("/v0/upload_test", {
+        runner: "bun",
+        files: { "package.json": "{}", "src/work.ts": tracked("before"), "test/old.test.ts": OLD_TEST, "src/refund.ts": BUGGY },
+      });
+      expect((await postLimited("/v0/run_test", { workspaceId })).ok).toBe(true);
+      await postLimited("/v0/modify_test", {
+        workspaceId,
+        files: {
+          "src/work.ts": tracked("after"),
+          "test/a.test.ts": makeTest("a"),
+          "test/b.test.ts": makeTest("b"),
+        },
+      });
+      const r = await postLimited("/v0/run_test", { workspaceId, mode: "affected" });
+      expect(r.ok).toBe(true);
+      expect(verdicts(r)).toEqual({
+        "test/a.test.ts::a": "passes_on_both",
+        "test/b.test.ts::b": "passes_on_both",
+      });
+      const peaks = Fs.readFileSync(peakFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(Number);
+      expect(Math.max(...peaks)).toBeLessThanOrEqual(2);
+      expect(peaks.length).toBe(4);
+    } finally {
+      await limited.dispose();
+      Fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("flaky_on_before is recorded in flake history keyed by repoId without double-counting memo hits", async () => {
+    const seen = Path.join(scratch, "flaky-history-seen");
+    Fs.rmSync(seen, { force: true });
+    const flakyOld = `import { existsSync, writeFileSync } from "node:fs";
+export const ready = () => { if (existsSync(${JSON.stringify(seen)})) return true; writeFileSync(${JSON.stringify(seen)}, ""); return false; };
+`;
+    const readyTest = `import { expect, test } from "bun:test";
+import { ready } from "../src/ready";
+test("is ready", () => expect(ready()).toBe(true));
+`;
+    const repo = "acme/fail-before-flake";
+    const { workspaceId } = await post("/v0/upload_test", {
+      repo,
+      runner: "bun",
+      files: { "package.json": "{}", "src/ready.ts": flakyOld, "test/old.test.ts": OLD_TEST, "src/refund.ts": BUGGY },
+    });
+    expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/ready.ts": "export const ready = () => true;\n", "test/ready.test.ts": readyTest },
+    });
+
+    const first = await post("/v0/run_test", { workspaceId });
+    expect(verdicts(first)).toEqual({ "test/ready.test.ts::is ready": "flaky_on_before" });
+
+    // A repeat call answered from fail_before_memo does not record a second flip.
+    const second = await post("/v0/run_test", { workspaceId });
+    expect(verdicts(second)).toEqual({ "test/ready.test.ts::is ready": "flaky_on_before" });
+
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(Path.join(dataDir, "testfaf.db"), { readonly: true });
+    const rows = db
+      .query("SELECT repo_id, runner, file, flips FROM flaky_files WHERE repo_id = ?1")
+      .all(repo);
+    db.close();
+    expect(rows).toEqual([{ repo_id: repo, runner: "bun", file: "test/ready.test.ts", flips: 1 }]);
+
+    // A fresh upload of the same repo sees the flake history and reruns a first-run red.
+    const planFile = Path.join(scratch, "flaky-followup-plan.txt");
+    Fs.writeFileSync(planFile, "fp");
+    const plannedReadyTest = `import { expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+test("is ready", () => {
+  const left = readFileSync(${JSON.stringify(planFile)}, "utf8");
+  writeFileSync(${JSON.stringify(planFile)}, left.slice(1));
+  expect(left[0] ?? "p").toBe("p");
+});
+`;
+    const fresh = await post("/v0/upload_test", {
+      repo,
+      runner: "bun",
+      files: { "package.json": "{}", "test/ready.test.ts": plannedReadyTest },
+    });
+    const rerun = await post("/v0/run_test", { workspaceId: fresh.workspaceId });
+    expect([rerun.shards[0].flakeStatus, rerun.shards[0].attempts]).toEqual(["flaky", ["fail", "pass"]]);
+
+    // Another repo does not see it.
+    Fs.writeFileSync(planFile, "fp");
+    const other = await post("/v0/upload_test", {
+      repo: "acme/other-repo-no-flake",
+      runner: "bun",
+      files: { "package.json": "{}", "test/ready.test.ts": plannedReadyTest },
+    });
+    const otherRun = await post("/v0/run_test", { workspaceId: other.workspaceId });
+    expect([otherRun.shards[0].flakeStatus, otherRun.shards[0].attempts]).toEqual(["failed", ["fail"]]);
+  });
 });
