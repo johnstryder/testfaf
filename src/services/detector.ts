@@ -29,6 +29,7 @@ import { moonbitCommand, moonbitManifest, moonbitNoneSupported, moonbitPackages,
 import { elixirCommand, elixirSuite, isElixirTestFile, isMixOutput, mixMatchedNoTests, parseExUnit } from "./elixir.ts";
 import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutput } from "./mojo.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
+import { bloodCommand, bloodMatchedNothing, bloodTestFiles, isBloodRoot, parseBlood } from "./blood.ts";
 import { isLeanTestFile, leanCommand, leanSuite, parseLean } from "./lean.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
@@ -55,7 +56,8 @@ export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: num
   (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output))) ||
   ((runner === "dart-test" || runner === "flutter-test") && exitCode === DART_NO_TESTS) ||
   (runner === "moonbit" && exitCode !== 0 && moonbitNoneSupported(Bun.stripANSI(output))) ||
-  (runner === "exunit" && mixMatchedNoTests(output, exitCode));
+  (runner === "exunit" && mixMatchedNoTests(output, exitCode)) ||
+  (runner === "blood-test" && exitCode === 2 && bloodMatchedNothing(Bun.stripANSI(output)));
 
 const round2 = (ms: number) => Math.round(ms * 100) / 100;
 const toMs = (value: string, unit: string) => Number(value) * (unit === "s" ? 1000 : 1);
@@ -167,6 +169,7 @@ const IGNORED_DIRS = new Set([
   ".gradle",
   ".build",
   ".lake",
+  ".blood",
   "bin",
   "obj",
   "vendor",
@@ -459,6 +462,8 @@ const discoverTestsForRunner = (
       return allFiles.filter((f) => isElixirTestFile(f) && !isMixOutput(f));
     case "lean":
       return allFiles.filter(isLeanTestFile);
+    case "blood-test": // Only when chosen by hand: `bloodTestFiles` reads the files instead.
+      return allFiles.filter((f) => f.endsWith(".blood"));
   }
 };
 
@@ -480,6 +485,8 @@ const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>):
   kind !== "zig-test" &&
   // Two files can import the same module, and each would run its tests.
   kind !== "roc-test" &&
+  // A file also brings in the tests elsewhere that call its code.
+  kind !== "blood-test" &&
   // One build, and ctest runs the tests side by side itself.
   kind !== "ctest" &&
   kind !== "gtest" &&
@@ -561,6 +568,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "mix test <shard-files>";
     case "lean":
       return "lake lean <each-shard-file>";
+    case "blood-test":
+      return "blood test";
   }
 };
 
@@ -1018,6 +1027,12 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
   const lean = leanSuite(rootDir, allFiles);
   if (lean) push({ ...makeSuite("lean", lean.testFiles.length > 0 ? 0.95 : 0.8, lean.reason, allFiles), ...lean });
 
+  // Blood
+  if (isBloodRoot(rootDir)) {
+    const tests = bloodTestFiles(rootDir, allFiles);
+    push(makeSuite("blood-test", tests.length > 0 ? 0.95 : 0.8, "Found a Blood manifest", allFiles, tests));
+  }
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -1313,6 +1328,10 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     }
     case "lean":
       return { cmd: leanCommand({ rootDir, files, allFiles, filter }), env };
+    case "blood-test":
+      // testfaf has its own cache: a run it asks for, such as a flake rerun, has to be a real one.
+      env.BLOOD_NO_VERDICT_CACHE = "1";
+      return { cmd: bloodCommand({ files, allFiles, filter }), env };
   }
 };
 
@@ -1326,6 +1345,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   if (runner === "lean") return parseLean(Bun.stripANSI(stdout), Bun.stripANSI(stderr), exitCode);
 
   const combined = Bun.stripANSI(`${stdout}\n${stderr}`);
+
+  if (runner === "blood-test") return parseBlood(combined, exitCode);
 
   if (runner === "node-test") {
     // Summary lines: "ℹ pass 3" on a terminal, "# pass 3" in older versions.

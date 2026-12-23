@@ -35,6 +35,7 @@ export const RunnerKind = Schema.Literals([
   "exunit",
   "mojo",
   "lean",
+  "blood-test",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
 

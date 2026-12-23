@@ -1,6 +1,6 @@
 # `testfaf` Supported Test Suites, Languages & Snapshot Systems
 
-Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **34 runners** and **polyglot monorepos** out of the box.
+Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **35 runners** and **polyglot monorepos** out of the box.
 
 ## 1. Languages & Test Runners
 
@@ -25,8 +25,11 @@ Because every language adapter only needs 4 functions (**detect**, **discover**,
 | **Tier 3** *(Ecosystems)* | **Elixir** | `exunit` (`mix test`) | File-level, umbrellas under `apps/` included; `affected` runs all tests | **Adapter live**; VM next |
 | **Tier 3** *(Ecosystems)* | **Mojo** | `mojo` (`TestSuite` files, each run with `mojo run`) | File-level; `affected` runs all tests | **Adapter live** |
 | **Tier 3** *(Ecosystems)* | **Lean 4** | `lean` (Lake, needs a lakefile in the top folder) | File-level, each file checked with `lake lean`; one shard with `lake test` when the lakefile names a test driver. `affected` runs all tests; `filter` is refused | **Adapter live** |
+| **Tier 3** *(Ecosystems)* | **Blood** | `blood-test` (`blood test`, needs `package.blood` or `workspace.blood` in the top folder) | One shard; `affected` runs all tests; `filter` matches part of a test name (`-k`) | **Adapter live** (tested with Blood 0.0.19, a pre-alpha) |
 
 **Lean** has no test runner, so a test file passes when Lean accepts it: every `#guard`, `#guard_msgs` and proof in it holds, and its `main`, if any, exits with 0. Test files are those in a `test`, `tests` or `…Test(s)` folder, or named like `FooTest.lean`. Counts are files, not theorems. A file that uses `sorry` counts as **skipped**, because Lean only warns about it but nothing was proved; to make it fail, set `warningAsError` in your lakefile. A `sorry` in the library a test imports is not counted. Run `lake build` before the upload: packages in `.lake/packages` are linked, not copied, so one that is not built yet is built in your own folder.
+
+**Blood** runs in its default dev mode. On Linux, 0.0.19 fails to link tests with GNU `ld` ("TLS definition … mismatches non-TLS reference", [anomalyco/blood#59](https://github.com/anomalyco/blood/issues/59)): install `lld`, or on x86-64 start testfaf with `BLOOD_DEV_BACKEND=x64`. Picking a file also runs the tests that call its code. A test that does not compile or link counts as failed.
 
 **Storybook** stories run under the `vitest` runner, through [`@storybook/addon-vitest`](https://storybook.js.org/docs/writing-tests/integrations/vitest-addon) (tested with Storybook 10 and 11; it needs a Vite builder). testfaf finds them from the `stories` globs in your Storybook config when the root vitest config, or a project config it names, uses the addon's plugin. The machine that runs the shards needs the Playwright browser installed (`npx playwright install chromium`). The older `@storybook/test-runner`, which needs a running Storybook, is not supported.
 
