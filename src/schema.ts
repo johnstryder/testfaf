@@ -165,6 +165,66 @@ export const Integrity = Schema.Struct({
 });
 export type Integrity = typeof Integrity.Type;
 
+export const DiffHunk = Schema.Struct({
+  file: Schema.String,
+  oldStart: Schema.Number,
+  oldLines: Schema.Number,
+  newStart: Schema.Number,
+  newLines: Schema.Number,
+  /** Unified diff lines for this hunk, each prefixed with ` `, `-`, or `+`. */
+  lines: Schema.Array(Schema.String),
+});
+export type DiffHunk = typeof DiffHunk.Type;
+
+export const TrajectoryStep = Schema.Struct({
+  redRevisionId: Schema.String,
+  redRunId: Schema.String,
+  greenRevisionId: Schema.String,
+  greenRunId: Schema.optionalKey(Schema.String),
+  testOnlyRevisions: Schema.Array(Schema.String),
+  files: Schema.Array(Schema.String),
+});
+export type TrajectoryStep = typeof TrajectoryStep.Type;
+
+export const RankedFinding = Schema.Struct({
+  /** 1-based rank, highest-risk first. Every finding is listed, whatever its score. */
+  rank: Schema.Number,
+  /** Deterministic priority score used for ranking; never hides a finding. */
+  score: Schema.Number,
+  code: IntegrityNoteCode,
+  pattern: Schema.optionalKey(Schema.Literals(["A", "D", "H", "I"])),
+  file: Schema.optionalKey(Schema.String),
+  before: Schema.optionalKey(Schema.Number),
+  after: Schema.optionalKey(Schema.Number),
+  redRunId: Schema.optionalKey(Schema.String),
+  /** True when this finding is part of a red -> test-only edit -> green trajectory. */
+  inTrajectory: Schema.Boolean,
+  /** Agent's stated justification for the change, if recorded. */
+  justification: Schema.optionalKey(Schema.String),
+  message: Schema.String,
+  /** Before/after unified diff hunks for this finding, when applicable. */
+  hunks: Schema.Array(DiffHunk),
+});
+export type RankedFinding = typeof RankedFinding.Type;
+
+export const TestChangesResponse = Schema.Struct({
+  workspaceId: Schema.String,
+  fromRevisionId: Schema.String,
+  toRevisionId: Schema.String,
+  /** Red -> test-only edit -> green trajectory observed between `from` and `to`, if any. */
+  trajectory: Schema.optionalKey(TrajectoryStep),
+  /** Agent justifications recorded on revisions in `(from, to]`, if any. */
+  justifications: Schema.Array(
+    Schema.Struct({
+      revisionId: Schema.String,
+      justification: Schema.String,
+    }),
+  ),
+  /** Ranked findings from highest to lowest priority. Every finding is listed, whatever its score. */
+  findings: Schema.Array(RankedFinding),
+});
+export type TestChangesResponse = typeof TestChangesResponse.Type;
+
 export const ModifyTestResponse = Schema.Struct({
   workspaceId: Schema.String,
   revisionId: Schema.String,

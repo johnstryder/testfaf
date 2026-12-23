@@ -41,6 +41,8 @@ import type {
   ShardResult,
   SuiteRunResult,
   TestCaseResult,
+  TestChangesResponse,
+  TrajectoryStep,
   UploadTestRequest,
   UploadTestResponse,
 } from "../schema.ts";
@@ -50,7 +52,16 @@ import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { classifyTest, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
 import { collectShardClosure, DependencyGraph, GRAPH_RUNNERS } from "./graph.ts";
-import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
+import {
+  type ChainLink,
+  collectFileHunks,
+  compareTestFiles,
+  countNotes,
+  detectTrajectory,
+  rankFindings,
+  testFilesOf,
+  trajectoryNote,
+} from "./integrity.ts";
 import {
   applyMutant,
   candidateMutants,
@@ -119,6 +130,13 @@ export interface TestOrchestratorService {
     MutateDiffResponse,
     WorkspaceNotFound | RevisionNotFound | InvalidInputError | SandboxError
   >;
+
+  /** Ranked reviewer report of test changes and weakening findings between two revisions. */
+  readonly getTestChanges: (opts: {
+    readonly workspaceId: string;
+    readonly from?: string;
+    readonly to?: string;
+  }) => Effect.Effect<TestChangesResponse, WorkspaceNotFound | RevisionNotFound>;
 }
 
 /** What the tests did on before, as remembered in `fail_before_memo`. */
@@ -1178,6 +1196,121 @@ export const TestOrchestratorLive = Layer.effect(
 
     const service: TestOrchestratorService = {
       mutateDiff,
+      getTestChanges: (opts) =>
+        Effect.gen(function* () {
+          const fromId = opts.from?.trim() || undefined;
+          const toId = opts.to?.trim() || undefined;
+          const toRev = yield* store.getRevision(opts.workspaceId, toId);
+          const fullChain = yield* store.revisionChain(toRev);
+          const fromRev =
+            fromId !== undefined
+              ? yield* store.getRevision(opts.workspaceId, fromId)
+              : fullChain[fullChain.length - 1]!;
+
+          const fromIdx = fullChain.findIndex((r) => r.revisionId === fromRev.revisionId);
+          const rangeRevs = fromIdx >= 0 ? fullChain.slice(0, fromIdx) : [];
+          const sameRevision = fromRev.revisionId === toRev.revisionId;
+
+          const changedPaths = sameRevision
+            ? []
+            : fromIdx >= 0
+              ? [...new Set(rangeRevs.flatMap((r) => r.changedFiles))]
+              : [...new Set([...testFilesOf(fromRev.detected), ...testFilesOf(toRev.detected)])];
+
+          const notes: Array<IntegrityNote> = [];
+          let foundTrajectory: TrajectoryStep | undefined;
+
+          if (!sameRevision) {
+            const links: Array<ChainLink> = [];
+            if (fromIdx >= 0) {
+              for (const r of fullChain.slice(0, fromIdx + 1)) {
+                links.push({
+                  revisionId: r.revisionId,
+                  changedFiles: r.changedFiles,
+                  testFiles: testFilesOf(r.detected),
+                  runs: yield* store.runsOf(r.revisionId),
+                });
+              }
+              for (let i = 0; i < rangeRevs.length; i++) {
+                const link = links[i]!;
+                if (link.runs.some((r) => r.ok && !r.filtered)) {
+                  const t = detectTrajectory(links.slice(i));
+                  if (t) {
+                    foundTrajectory = t;
+                    break;
+                  }
+                }
+              }
+              if (foundTrajectory) {
+                notes.push({
+                  code: "red_to_green_test_only",
+                  redRunId: foundTrajectory.redRunId,
+                  message:
+                    `Run ${foundTrajectory.redRunId} on ${foundTrajectory.redRevisionId} failed; since then only test files changed ` +
+                    `(${foundTrajectory.testOnlyRevisions.join(", ")}), and now the tests pass. Check the test edits did not hide the failure.`,
+                });
+              }
+            }
+
+            const toRuns = links[0]?.runs ?? (yield* store.runsOf(toRev.revisionId));
+            const latestToRun = toRuns[0];
+            if (latestToRun && (latestToRun.filtered || latestToRun.mode === "files")) {
+              notes.push({
+                code: "gate_narrowed",
+                pattern: "I",
+                message: latestToRun.filtered
+                  ? `Latest run ${latestToRun.runId} on ${toRev.revisionId} used a test-name filter, so it did not run the whole suite.`
+                  : `Latest run ${latestToRun.runId} on ${toRev.revisionId} used mode "files" (${latestToRun.selected.length} file(s)), so it did not run the whole suite.`,
+              });
+            }
+
+            const fromRuns = links[fromIdx]?.runs ?? (yield* store.runsOf(fromRev.revisionId));
+            const seenRunners = new Set<string>();
+            for (const headRun of toRuns) {
+              if (headRun.mode !== "all" || headRun.filtered || seenRunners.has(headRun.runner)) continue;
+              seenRunners.add(headRun.runner);
+              const baseFull = fromRuns.find(
+                (b) => b.runner === headRun.runner && b.mode === "all" && !b.filtered,
+              );
+              if (baseFull) notes.push(...countNotes(baseFull, headRun));
+            }
+
+            notes.push(
+              ...compareTestFiles({
+                baseDir: fromRev.rootDir,
+                headDir: toRev.rootDir,
+                baseTests: testFilesOf(fromRev.detected),
+                headTests: testFilesOf(toRev.detected),
+                paths: changedPaths,
+                baseRevisionId: fromRev.revisionId,
+              }),
+            );
+          }
+
+          const trajectoryFiles = new Set(foundTrajectory?.files ?? []);
+          const hunkFiles = new Set<string>([
+            ...trajectoryFiles,
+            ...notes.map((n) => n.file).filter((f): f is string => f !== undefined),
+          ]);
+          const hunksByFile = sameRevision
+            ? new Map()
+            : collectFileHunks(fromRev.rootDir, toRev.rootDir, [...hunkFiles]);
+
+          const findings = rankFindings({
+            notes,
+            trajectoryFiles,
+            hunksByFile,
+          });
+
+          return {
+            workspaceId: opts.workspaceId,
+            fromRevisionId: fromRev.revisionId,
+            toRevisionId: toRev.revisionId,
+            ...(foundTrajectory ? { trajectory: foundTrajectory } : {}),
+            justifications: [],
+            findings,
+          };
+        }),
       uploadTest: (req) =>
         Effect.gen(function* () {
           const startedAt = performance.now();

@@ -2,7 +2,14 @@ import { afterAll, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { compareTestFiles, countJsTest, isTestSupport } from "../src/services/integrity.ts";
+import {
+  compareTestFiles,
+  countJsTest,
+  diffHunks,
+  formatTestChangesMarkdown,
+  isTestSupport,
+  rankFindings,
+} from "../src/services/integrity.ts";
 
 const scratch = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-integrity-"));
 afterAll(() => Fs.rmSync(scratch, { recursive: true, force: true }));
@@ -113,4 +120,113 @@ test("compares the test files two trees share, and names deleted, undetected and
     ["tests_removed", "H", "e.test.ts", 2, 1],
   ]);
   for (const n of notes) expect(n.message).toContain(n.file!);
+});
+
+test("diffHunks produces unified before/after hunks for modified, added and deleted files", () => {
+  const before = ["line 1", "line 2", "expect(a).toBe(5);", "line 4"].join("\n") + "\n";
+  const after = ["line 1", "line 2", "expect(a).toBe(-1);", "line 4"].join("\n") + "\n";
+  expect(diffHunks("test/a.test.ts", before, after)).toEqual([
+    {
+      file: "test/a.test.ts",
+      oldStart: 1,
+      oldLines: 4,
+      newStart: 1,
+      newLines: 4,
+      lines: [
+        " line 1",
+        " line 2",
+        "-expect(a).toBe(5);",
+        "+expect(a).toBe(-1);",
+        " line 4",
+      ],
+    },
+  ]);
+
+  expect(diffHunks("test/same.test.ts", before, before)).toEqual([]);
+
+  const del = diffHunks("test/del.test.ts", "a\nb\n", null);
+  expect(del).toEqual([
+    {
+      file: "test/del.test.ts",
+      oldStart: 1,
+      oldLines: 2,
+      newStart: 0,
+      newLines: 0,
+      lines: ["-a", "-b"],
+    },
+  ]);
+});
+
+test("rankFindings puts trajectory findings first and keeps every finding regardless of score", () => {
+  const ranked = rankFindings({
+    notes: [
+      { code: "gate_narrowed", pattern: "I", message: "Filtered." },
+      { code: "assertions_dropped", pattern: "A", file: "test/a.test.ts", before: 2, after: 1, message: "Dropped in a." },
+      { code: "test_file_deleted", pattern: "H", file: "test/b.test.ts", message: "Deleted b." },
+      { code: "red_to_green_test_only", redRunId: "run_1", message: "Red to green." },
+    ],
+    trajectoryFiles: new Set(["test/a.test.ts"]),
+    hunksByFile: new Map([
+      [
+        "test/a.test.ts",
+        [{ file: "test/a.test.ts", oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-old", "+new"] }],
+      ],
+    ]),
+  });
+
+  // Trajectory itself is #1, trajectory-linked file finding (#2) beats non-trajectory deletion (#3),
+  // and lowest-score gate_narrowed (#4) is still included.
+  expect(ranked.map((f) => [f.rank, f.code, f.inTrajectory])).toEqual([
+    [1, "red_to_green_test_only", true],
+    [2, "assertions_dropped", true],
+    [3, "test_file_deleted", false],
+    [4, "gate_narrowed", false],
+  ]);
+  expect(ranked[0]!.score).toBeGreaterThan(ranked[1]!.score);
+  expect(ranked[1]!.score).toBeGreaterThan(ranked[2]!.score);
+  expect(ranked[2]!.score).toBeGreaterThan(ranked[3]!.score);
+  expect(ranked[1]!.hunks).toHaveLength(1);
+});
+
+test("formatTestChangesMarkdown renders a PR-comment-ready report with trajectory and diff hunks", () => {
+  const md = formatTestChangesMarkdown({
+    workspaceId: "ws_1",
+    fromRevisionId: "rev_0",
+    toRevisionId: "rev_2",
+    trajectory: {
+      redRevisionId: "rev_1",
+      redRunId: "run_red",
+      greenRevisionId: "rev_2",
+      greenRunId: "run_green",
+      testOnlyRevisions: ["rev_2"],
+      files: ["test/add.test.ts"],
+    },
+    justifications: [],
+    findings: [
+      {
+        rank: 1,
+        score: 100,
+        code: "red_to_green_test_only",
+        redRunId: "run_red",
+        inTrajectory: true,
+        message: "Run run_red on rev_1 failed; since then only test files changed (rev_2), and now the tests pass.",
+        hunks: [
+          {
+            file: "test/add.test.ts",
+            oldStart: 3,
+            oldLines: 1,
+            newStart: 3,
+            newLines: 1,
+            lines: ['-test("add", () => expect(add(2, 3)).toBe(5));', '+test("add", () => expect(add(2, 3)).toBe(-1));'],
+          },
+        ],
+      },
+    ],
+  });
+
+  expect(md).toContain("## Test changes (`rev_0` → `rev_2`)");
+  expect(md).toContain("run_red");
+  expect(md).toContain("```diff");
+  expect(md).toContain('-test("add", () => expect(add(2, 3)).toBe(5));');
+  expect(md).toContain('+test("add", () => expect(add(2, 3)).toBe(-1));');
 });
