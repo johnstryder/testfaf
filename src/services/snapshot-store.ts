@@ -723,9 +723,9 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   db.transaction(() => {
     const { user_version } = db.query("PRAGMA user_version").get() as { user_version: number };
     if (user_version < 1) db.exec("DELETE FROM green_runs WHERE runner IN ('phpunit', 'pest'); PRAGMA user_version = 1;");
-    // Before 2, rstest's test files left out those only its config or the `test` script names. The
+    // Before 3, rstest's test files left out those only its config or the `test` script names. The
     // lists stored then are still run, so rstest now picks the files of those revisions itself.
-    if (user_version < 2) {
+    if (user_version < 3) {
       const update = db.query("UPDATE revisions SET detected_json = ?2 WHERE id = ?1");
       const rows = db.query(`SELECT id, detected_json FROM revisions WHERE detected_json LIKE '%"rstest"%'`).all();
       for (const { id, detected_json } of rows as Array<{ id: string; detected_json: string }>) {
@@ -736,7 +736,7 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
         const detected = JSON.parse(detected_json) as DetectedRunner;
         update.run(id, JSON.stringify({ ...whole(detected), suites: detected.suites.map(whole) }));
       }
-      db.exec("DELETE FROM green_runs WHERE runner = 'rstest'; PRAGMA user_version = 2;");
+      db.exec("DELETE FROM green_runs WHERE runner = 'rstest'; PRAGMA user_version = 3;");
     }
   }).immediate();
   return db;
