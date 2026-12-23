@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bucketMs, imbalanceOf, planShards } from "../src/services/shard-balance.ts";
+import { bucketMs, imbalanceOf, planShards, predictWallMs, suggestShards } from "../src/services/shard-balance.ts";
 
 const est = (o: Record<string, number>) => new Map(Object.entries(o));
 const noLayout = new Map<string, number>();
@@ -167,4 +167,62 @@ test("imbalance: max over mean, tail waste and the floor set by the longest file
   expect(imbalanceOf([100, 100, 100], {})).toEqual({ maxOverMean: 1, tailWasteMs: 0 });
   expect(imbalanceOf([], {})).toBeUndefined();
   expect(imbalanceOf([0, 0], {})).toEqual({ maxOverMean: 1, tailWasteMs: 0 });
+});
+
+test("shard-count model: Maven on 4 vCPU explains 0.6x at 4 shards and suggests fewer", () => {
+  // Cold JVM startup dominates: 4 JVMs contending on 4 vCPUs is slower than serial (0.6x).
+  const input = { s: 3000, sCpu: 6000, W: 800, C: 4, fileCount: 8, longestFileMs: 100 };
+  const wall1 = predictWallMs(1, input);
+  const wall4 = predictWallMs(4, input);
+  expect(wall4).toBeGreaterThan(wall1);
+  expect(wall1 / wall4).toBeCloseTo(0.61, 1);
+
+  const suggested = suggestShards(input);
+  expect(suggested).toEqual({
+    shards: 2,
+    predictedWallMs: 3400,
+    basis: { s: 3000, sCpu: 6000, W: 800, C: 4, longestFileMs: 100 },
+  });
+
+  // With even less test work, 1 shard beats 2.
+  expect(suggestShards({ ...input, W: 400, sCpu: 7000 })?.shards).toBe(1);
+});
+
+test("shard-count model: Firecracker-in-CF nested KVM picks 4 VMs over 8 and 16 on 4 vCPU", () => {
+  const input = { s: 200, sCpu: 250, W: 4400, C: 4, fileCount: 16, longestFileMs: 275 };
+  const wall4 = predictWallMs(4, input);
+  const wall8 = predictWallMs(8, input);
+  const wall16 = predictWallMs(16, input);
+  expect(wall4).toBeLessThan(wall8);
+  expect(wall8).toBeLessThan(wall16);
+
+  const suggested = suggestShards(input);
+  expect(suggested).toEqual({
+    shards: 4,
+    predictedWallMs: 1350,
+    basis: { s: 200, sCpu: 250, W: 4400, C: 4, longestFileMs: 275 },
+  });
+});
+
+test("shard-count model: longest single file sets the floor and avoids extra shards", () => {
+  // 32 files where one 5 s spec dominates; 2 shards already hit the floor, so 16 wastes startup.
+  const suggested = suggestShards({ s: 50, W: 5310, C: 16, fileCount: 32, longestFileMs: 5000 });
+  expect(suggested?.shards).toBe(2);
+  expect(suggested?.predictedWallMs).toBe(5050);
+  // sCpu defaults to s when not separately measured.
+  expect(suggested?.basis.sCpu).toBe(50);
+});
+
+test("shard-count model: fast-start balanced suite uses all available cores", () => {
+  const suggested = suggestShards({ s: 25, W: 2400, C: 16, fileCount: 16, longestFileMs: 150 });
+  expect(suggested?.shards).toBe(16);
+  expect(suggested?.predictedWallMs).toBe(175);
+});
+
+test("shard-count model: edge cases (maxShards cap, zero work, invalid inputs)", () => {
+  expect(suggestShards({ s: 25, W: 2400, C: 16, fileCount: 16, maxShards: 1 })?.shards).toBe(1);
+  expect(suggestShards({ s: 20, W: 0, C: 8, fileCount: 4 })?.shards).toBe(1);
+  expect(suggestShards({ s: 20, W: 100, C: 4, fileCount: 0 })).toBeUndefined();
+  expect(suggestShards({ s: -1, W: 100, C: 4, fileCount: 4 })).toBeUndefined();
+  expect(suggestShards({ s: 20, W: 100, C: 0, fileCount: 4 })).toBeUndefined();
 });

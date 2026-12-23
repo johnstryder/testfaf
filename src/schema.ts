@@ -297,6 +297,38 @@ export const Imbalance = Schema.Struct({
 export type Imbalance = typeof Imbalance.Type;
 
 /**
+ * Inputs to the shard-count model `wall(N) ≈ max(s + max(W/N, longestFileMs), (N·sCpu + W)/C)`.
+ * See `docs/explore/shard-balancing.md` §2 (option C).
+ */
+export const SuggestedShardsBasis = Schema.Struct({
+  /** Measured startup wall time per shard, in ms (`s`). */
+  s: Schema.Number,
+  /** Startup CPU cost per shard, in ms (`s_cpu`). Defaults to `s` when not measured separately. */
+  sCpu: Schema.Number,
+  /** Total test work across selected files, in ms (`W`). */
+  W: Schema.Number,
+  /** Effective core count (`C`). */
+  C: Schema.Number,
+  /** Longest single test file, in ms, when known. */
+  longestFileMs: Schema.optionalKey(Schema.Number),
+});
+export type SuggestedShardsBasis = typeof SuggestedShardsBasis.Type;
+
+/**
+ * Advisory shard count from the shard-count model (option C), emitted once startup `s` is
+ * measured. Does not change the default shard count.
+ */
+export const SuggestedShards = Schema.Struct({
+  /** Suggested shard count `N` minimizing predicted `wall(N)`. */
+  shards: Schema.Number,
+  /** Predicted wall time at `shards`, in ms. */
+  predictedWallMs: Schema.Number,
+  /** Model inputs (`s`, `sCpu`, `W`, `C`, and `longestFileMs` when known). */
+  basis: SuggestedShardsBasis,
+});
+export type SuggestedShards = typeof SuggestedShards.Type;
+
+/**
  * How a run chose its tests. `full`: every test of the suite. `graph`: the tests the import
  * graph says the change can reach. `unchanged`: none, because nothing changed since the last
  * green run. `files`: the files the caller named.
@@ -397,6 +429,7 @@ export const SuiteRunResult = Schema.Struct({
    */
   failedTests: Schema.optionalKey(Schema.Array(Schema.String)),
   imbalance: Schema.optionalKey(Imbalance),
+  suggestedShards: Schema.optionalKey(SuggestedShards),
   /**
    * Set on a failing unfiltered `all` run when an earlier `affected` run of the same revision
    * was green: `files` are test files that run skipped and that sit in a failing shard here.
@@ -440,6 +473,8 @@ export const RunTestResponse = Schema.Struct({
   failedTests: Schema.optionalKey(Schema.Array(Schema.String)),
   /** The primary suite's `imbalance`; `suites[]` has each suite's own (suites run one after another). */
   imbalance: Schema.optionalKey(Imbalance),
+  /** The primary suite's advisory `suggestedShards`; `suites[]` has each suite's own. */
+  suggestedShards: Schema.optionalKey(SuggestedShards),
   /**
    * Each suite that ran, primary first. `mode: "all"` and `"affected"` run every detected suite
    * whose test files no earlier suite owns, unless a runner was chosen; the fields above sum them.
