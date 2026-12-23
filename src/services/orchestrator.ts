@@ -680,7 +680,10 @@ export const TestOrchestratorLive = Layer.effect(
         const runner = suite.kind;
         const found = yield* store.beforeRevision(rev, runner);
         if (!found) return undefined;
-        const { testDelta, srcDelta } = splitDelta(found.delta, suite.testFiles);
+        const { testDelta, srcDelta } = splitDelta(found.delta, suite.testFiles, {
+          beforeDir: found.before.rootDir,
+          afterDir: rev.rootDir,
+        });
         const changed = new Set(testDelta);
         const judged = selected.filter((f) => changed.has(f) && Fs.existsSync(Path.join(rev.rootDir, f)));
         if (judged.length === 0) return undefined;
@@ -1117,6 +1120,7 @@ export const TestOrchestratorLive = Layer.effect(
             changedFiles: r.changedFiles,
             testFiles: testFilesOf(r.detected),
             runs: yield* store.runsOf(r.revisionId),
+            rootDir: r.rootDir,
           });
         }
         return trajectoryNote(links);

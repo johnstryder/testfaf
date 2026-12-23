@@ -32,6 +32,7 @@ import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 import { bloodCommand, bloodMatchedNothing, bloodTestFiles, isBloodRoot, parseBlood } from "./blood.ts";
 import { isLeanTestFile, leanCommand, leanSuite, parseLean } from "./lean.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
+import { changedLines, toHunks } from "./mutate.ts";
 
 export interface ShardCommand {
   readonly cmd: ReadonlyArray<string>;
@@ -372,6 +373,427 @@ const isCppTestFile = (rel: string): boolean =>
   ) || /(?:^|\/)tests?\/.*\.(?:c|cc|cpp|cxx)$/.test(rel);
 
 const isZigTestFile = (rel: string): boolean => rel.endsWith(".zig");
+
+/** 1-based inclusive line range of a hunk or test block. */
+export interface LineHunk {
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+export interface InlineTestChange {
+  readonly hasTestChanges: boolean;
+  readonly hasSourceChanges: boolean;
+}
+
+/** Files whose language puts unit tests inline in ordinary source files (Rust and Zig). */
+export const isInlineTestFile = (rel: string): boolean => rel.endsWith(".rs") || rel.endsWith(".zig");
+
+const isUnderTestsDir = (rel: string): boolean => /(?:^|\/)tests\//.test(rel);
+
+const isIdentStart = (ch: string | undefined): boolean => ch !== undefined && /[A-Za-z_]/.test(ch);
+const isIdentChar = (ch: string | undefined): boolean => ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+
+const rustTestRanges = (src: string): Array<LineHunk> => {
+  const n = src.length;
+  const totalLines = src.split("\n").length;
+  let i = 0;
+  let line = 1;
+  const ranges: Array<LineHunk> = [];
+
+  const advance = () => {
+    if (src[i] === "\n") line++;
+    i++;
+  };
+
+  const skipWsAndComments = () => {
+    while (i < n) {
+      const ch = src[i]!;
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+        advance();
+      } else if (ch === "/" && src[i + 1] === "/") {
+        while (i < n && src[i] !== "\n") advance();
+      } else if (ch === "/" && src[i + 1] === "*") {
+        advance();
+        advance();
+        let depth = 1;
+        while (i < n && depth > 0) {
+          if (src[i] === "/" && src[i + 1] === "*") {
+            advance();
+            advance();
+            depth++;
+          } else if (src[i] === "*" && src[i + 1] === "/") {
+            advance();
+            advance();
+            depth--;
+          } else {
+            advance();
+          }
+        }
+      } else {
+        break;
+      }
+    }
+  };
+
+  /** Skips Rust strings, raw strings (`r#"..."#`), byte/c strings, and char literals (not lifetimes). */
+  const skipStringOrChar = (): boolean => {
+    const ch = src[i]!;
+    // Raw string: r"...", r#"..."#, br#"..."#, cr#"..."#
+    const rawOffset = (ch === "b" || ch === "c") && src[i + 1] === "r" ? 1 : ch === "r" ? 0 : -1;
+    if (rawOffset >= 0) {
+      let j = i + rawOffset + 1;
+      let hashes = 0;
+      while (j < n && src[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (src[j] === '"') {
+        while (i <= j) advance();
+        while (i < n) {
+          if (src[i] === '"') {
+            advance();
+            let k = 0;
+            while (k < hashes && src[i] === "#") {
+              advance();
+              k++;
+            }
+            if (k === hashes) return true;
+          } else {
+            advance();
+          }
+        }
+        return true;
+      }
+    }
+    // Normal / byte / c string: "...", b"...", c"..."
+    if (ch === '"' || ((ch === "b" || ch === "c") && src[i + 1] === '"')) {
+      if (ch !== '"') advance();
+      advance();
+      while (i < n) {
+        if (src[i] === "\\") {
+          advance();
+          if (i < n) advance();
+        } else if (src[i] === '"') {
+          advance();
+          return true;
+        } else {
+          advance();
+        }
+      }
+      return true;
+    }
+    // Char / byte literal: 'a', '\'', b'}' (distinguished from lifetimes like 'a / 'static)
+    if (ch === "'" || (ch === "b" && src[i + 1] === "'")) {
+      const start = ch === "b" ? i + 1 : i;
+      if (src[start + 1] === "\\") {
+        while (i <= start) advance();
+        advance();
+        if (i < n) advance();
+        while (i < n && src[i] !== "'" && src[i] !== "\n") advance();
+        if (src[i] === "'") advance();
+        return true;
+      }
+      if (src[start + 1] !== undefined && src[start + 1] !== "\n" && src[start + 2] === "'") {
+        while (i <= start + 2) advance();
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const skipBalanced = (open: string, close: string) => {
+    if (src[i] !== open) return;
+    advance();
+    let depth = 1;
+    while (i < n && depth > 0) {
+      skipWsAndComments();
+      if (i >= n) break;
+      if (skipStringOrChar()) continue;
+      if (src[i] === open) {
+        depth++;
+        advance();
+      } else if (src[i] === close) {
+        depth--;
+        advance();
+      } else {
+        advance();
+      }
+    }
+  };
+
+  let attrStartLine: number | null = null;
+  let attrIsCfgTest = false;
+  let attrIsTest = false;
+
+  while (i < n) {
+    skipWsAndComments();
+    if (i >= n) break;
+
+    if (src[i] === "#" && (src[i + 1] === "[" || (src[i + 1] === "!" && src[i + 2] === "["))) {
+      const isInner = src[i + 1] === "!";
+      if (!isInner && attrStartLine === null) attrStartLine = line;
+      advance();
+      if (isInner) advance();
+      const contentStart = i + 1;
+      skipBalanced("[", "]");
+      const attrBody = src.slice(contentStart, Math.max(contentStart, i - 1));
+      const isCfgTest = /^\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)/.test(attrBody);
+      const isTest = /^\s*(?:::)?(?:[A-Za-z_]\w*::)*test(?:\s*\([\s\S]*\))?\s*$/.test(attrBody);
+      if (isInner) {
+        if (isCfgTest) return [{ startLine: 1, endLine: totalLines }];
+      } else {
+        if (isCfgTest) attrIsCfgTest = true;
+        if (isTest) attrIsTest = true;
+      }
+      continue;
+    }
+
+    if (attrStartLine !== null && (attrIsCfgTest || attrIsTest)) {
+      let sawFn = false;
+      while (i < n) {
+        skipWsAndComments();
+        if (i >= n) break;
+        if (src[i] === "{") {
+          if (attrIsCfgTest || sawFn) {
+            skipBalanced("{", "}");
+            ranges.push({ startLine: attrStartLine, endLine: line });
+          } else {
+            advance();
+          }
+          break;
+        }
+        if (src[i] === ";") {
+          if (attrIsCfgTest) ranges.push({ startLine: attrStartLine, endLine: line });
+          advance();
+          break;
+        }
+        if (src[i] === "(") {
+          skipBalanced("(", ")");
+        } else if (src[i] === "[") {
+          skipBalanced("[", "]");
+        } else if (isIdentStart(src[i])) {
+          const start = i;
+          while (i < n && isIdentChar(src[i])) advance();
+          if (src.slice(start, i) === "fn") sawFn = true;
+        } else if (!skipStringOrChar()) {
+          advance();
+        }
+      }
+      attrStartLine = null;
+      attrIsCfgTest = false;
+      attrIsTest = false;
+      continue;
+    }
+
+    attrStartLine = null;
+    attrIsCfgTest = false;
+    attrIsTest = false;
+    if (!skipStringOrChar()) advance();
+  }
+
+  return ranges;
+};
+
+const zigTestRanges = (src: string): Array<LineHunk> => {
+  const n = src.length;
+  let i = 0;
+  let line = 1;
+  const ranges: Array<LineHunk> = [];
+
+  const advance = () => {
+    if (src[i] === "\n") line++;
+    i++;
+  };
+
+  const skipWsAndComments = () => {
+    while (i < n) {
+      const ch = src[i]!;
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+        advance();
+      } else if (ch === "/" && src[i + 1] === "/") {
+        while (i < n && src[i] !== "\n") advance();
+      } else {
+        break;
+      }
+    }
+  };
+
+  const skipStringOrChar = (): boolean => {
+    const ch = src[i]!;
+    // Multiline string literal: \\... to end of line
+    if (ch === "\\" && src[i + 1] === "\\") {
+      while (i < n && src[i] !== "\n") advance();
+      return true;
+    }
+    // Normal string or @"quoted ident"
+    if (ch === '"' || (ch === "@" && src[i + 1] === '"')) {
+      if (ch === "@") advance();
+      advance();
+      while (i < n) {
+        if (src[i] === "\\") {
+          advance();
+          if (i < n) advance();
+        } else if (src[i] === '"') {
+          advance();
+          return true;
+        } else {
+          advance();
+        }
+      }
+      return true;
+    }
+    if (ch === "'") {
+      advance();
+      while (i < n) {
+        if (src[i] === "\\") {
+          advance();
+          if (i < n) advance();
+        } else if (src[i] === "'") {
+          advance();
+          return true;
+        } else {
+          advance();
+        }
+      }
+      return true;
+    }
+    return false;
+  };
+
+  const skipBalancedBraces = () => {
+    if (src[i] !== "{") return;
+    advance();
+    let depth = 1;
+    while (i < n && depth > 0) {
+      skipWsAndComments();
+      if (i >= n) break;
+      if (skipStringOrChar()) continue;
+      if (src[i] === "{") {
+        depth++;
+        advance();
+      } else if (src[i] === "}") {
+        depth--;
+        advance();
+      } else {
+        advance();
+      }
+    }
+  };
+
+  let prevNonWs = "";
+  while (i < n) {
+    skipWsAndComments();
+    if (i >= n) break;
+    if (skipStringOrChar()) {
+      prevNonWs = '"';
+      continue;
+    }
+    if (isIdentStart(src[i])) {
+      const start = i;
+      const startLine = line;
+      while (i < n && isIdentChar(src[i])) advance();
+      const word = src.slice(start, i);
+      if (word === "test" && prevNonWs !== ".") {
+        const savedI = i;
+        const savedLine = line;
+        skipWsAndComments();
+        if (src[i] === '"' || (src[i] === "@" && src[i + 1] === '"')) {
+          skipStringOrChar();
+        } else if (isIdentStart(src[i])) {
+          while (i < n && isIdentChar(src[i])) advance();
+        }
+        skipWsAndComments();
+        if (src[i] === "{") {
+          skipBalancedBraces();
+          ranges.push({ startLine, endLine: line });
+          prevNonWs = "}";
+          continue;
+        }
+        i = savedI;
+        line = savedLine;
+      }
+      prevNonWs = "a";
+      continue;
+    }
+    prevNonWs = src[i]!;
+    advance();
+  }
+
+  return ranges;
+};
+
+/** 1-based inclusive line ranges of inline test blocks in a Rust or Zig source file. */
+export const inlineTestRanges = (rel: string, content: string): Array<LineHunk> => {
+  if (rel.endsWith(".rs")) return rustTestRanges(content);
+  if (rel.endsWith(".zig")) return zigTestRanges(content);
+  return [];
+};
+
+const inRanges = (line: number, ranges: ReadonlyArray<LineHunk>): boolean =>
+  ranges.some((r) => line >= r.startLine && line <= r.endLine);
+
+/**
+ * Whether a changed hunk (1-based inclusive line range) in a Rust or Zig file falls inside
+ * test code: `#[cfg(test)] mod` / `#[test]` blocks (Rust), `test "…"` blocks (Zig), or any
+ * file under `tests/`.
+ */
+export const isTestHunk = (rel: string, content: string, hunk: LineHunk): boolean => {
+  if (!isInlineTestFile(rel)) return false;
+  if (isUnderTestsDir(rel)) return true;
+  const ranges = inlineTestRanges(rel, content);
+  if (ranges.length === 0) return false;
+  const lines = content.split("\n");
+  const start = Math.max(1, hunk.startLine);
+  const end = Math.min(lines.length, hunk.endLine);
+  if (start > end) return false;
+  const nonBlank: Array<number> = [];
+  for (let l = start; l <= end; l++) {
+    if (lines[l - 1]!.trim() !== "") nonBlank.push(l);
+  }
+  const check = nonBlank.length > 0 ? nonBlank : Array.from({ length: end - start + 1 }, (_, k) => start + k);
+  return check.every((l) => inRanges(l, ranges));
+};
+
+/** Whether a Rust or Zig file is under `tests/` or contains at least one inline test block. */
+export const hasInlineTests = (rel: string, content: string): boolean =>
+  isInlineTestFile(rel) && (isUnderTestsDir(rel) || inlineTestRanges(rel, content).length > 0);
+
+/**
+ * Classifies a change to a Rust or Zig file per hunk, checking both removed lines in `before`
+ * and added lines in `after`. A file under `tests/` is always test-only; otherwise each hunk
+ * is classified against inline test blocks so production edits do not look like test edits.
+ */
+export const classifyInlineTestChange = (
+  rel: string,
+  before: string | null,
+  after: string | null,
+): InlineTestChange => {
+  if (before === after) return { hasTestChanges: false, hasSourceChanges: false };
+  if (isUnderTestsDir(rel)) return { hasTestChanges: true, hasSourceChanges: false };
+  let hasTestChanges = false;
+  let hasSourceChanges = false;
+
+  const inspect = (content: string | null, changed: ReadonlyArray<number>) => {
+    if (content === null || changed.length === 0) return;
+    const ranges = inlineTestRanges(rel, content);
+    const lines = content.split("\n");
+    for (const [startLine, endLine] of toHunks(changed)) {
+      const nonBlank: Array<number> = [];
+      for (let l = startLine; l <= endLine; l++) {
+        if ((lines[l - 1] ?? "").trim() !== "") nonBlank.push(l);
+      }
+      const check = nonBlank.length > 0 ? nonBlank : Array.from({ length: endLine - startLine + 1 }, (_, k) => startLine + k);
+      for (const l of check) {
+        if (inRanges(l, ranges)) hasTestChanges = true;
+        else hasSourceChanges = true;
+      }
+    }
+  };
+
+  inspect(after, after === null ? [] : changedLines(before, after));
+  inspect(before, before === null ? [] : changedLines(after, before));
+  return { hasTestChanges, hasSourceChanges };
+};
 
 const isDotnetTestFile = (rel: string): boolean =>
   /(?:Tests?|Spec)\.cs$/.test(rel);

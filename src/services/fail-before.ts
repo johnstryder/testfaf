@@ -3,8 +3,22 @@
  * result on the build without the fix (before) says about it. Analytics only: nothing here
  * decides `ok`. See docs/explore/fail-before-pass-after.md.
  */
+import * as Fs from "node:fs";
 import * as Path from "node:path";
 import type { FailBeforeConfidence, TestCaseResult, TestVerdict } from "../schema.ts";
+import { classifyInlineTestChange, isInlineTestFile } from "./detector.ts";
+
+const MAX_READ_BYTES = 1024 * 1024;
+
+const readText = (dir: string, rel: string): string | null => {
+  try {
+    const abs = Path.join(dir, rel);
+    const st = Fs.statSync(abs);
+    return st.isFile() && st.size <= MAX_READ_BYTES ? Fs.readFileSync(abs, "utf-8") : null;
+  } catch {
+    return null;
+  }
+};
 
 const TEST_DIRS = new Set(["test", "tests", "__tests__", "spec", "__mocks__", "fixtures", "__fixtures__", "testdata"]);
 const HELPER = /(?:^|[-_.])(?:test|spec)[-_]?(?:utils?|helpers?|setup|support)\.[^/]+$|^setupTests\.[^/]+$|^conftest\.py$/i;
@@ -21,16 +35,25 @@ const isTestSide = (path: string, testFiles: ReadonlySet<string>): boolean =>
 export const splitDelta = (
   delta: ReadonlyArray<string>,
   testFiles: ReadonlyArray<string>,
+  trees?: { readonly beforeDir: string; readonly afterDir: string },
 ): { testDelta: Array<string>; srcDelta: Array<string>; snapshots: Array<string> } => {
   const tests = new Set(testFiles);
   const sorted = [...new Set(delta)].sort();
   const snapshots = sorted.filter(isSnapshot);
   const rest = sorted.filter((p) => !isSnapshot(p));
-  return {
-    testDelta: rest.filter((p) => isTestSide(p, tests)),
-    srcDelta: rest.filter((p) => !isTestSide(p, tests)),
-    snapshots,
-  };
+  const testDelta: Array<string> = [];
+  const srcDelta: Array<string> = [];
+  for (const p of rest) {
+    if (trees && isInlineTestFile(p)) {
+      const cls = classifyInlineTestChange(p, readText(trees.beforeDir, p), readText(trees.afterDir, p));
+      if (cls.hasTestChanges) testDelta.push(p);
+      if (cls.hasSourceChanges) srcDelta.push(p);
+      continue;
+    }
+    if (isTestSide(p, tests)) testDelta.push(p);
+    else srcDelta.push(p);
+  }
+  return { testDelta, srcDelta, snapshots };
 };
 
 export interface Verdict {
