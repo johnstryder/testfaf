@@ -19,6 +19,7 @@ import type {
   AttemptOutcome,
   DetectedRunner,
   DetectedSuite,
+  DifferentialResult,
   FailBefore,
   FailBeforeTest,
   FlakeStatus,
@@ -50,7 +51,7 @@ import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { classifyTest, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
 import { collectShardClosure, DependencyGraph, GRAPH_RUNNERS } from "./graph.ts";
-import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
+import { compareTestFiles, countNotes, isTestSupport, testFilesOf, trajectoryNote } from "./integrity.ts";
 import {
   applyMutant,
   candidateMutants,
@@ -231,6 +232,7 @@ export const TestOrchestratorLive = Layer.effect(
       mode: RunMode,
       isolation: IsolationMode,
       timeoutMs: number,
+      quiet = false,
     ): Effect.Effect<{ result: SuiteRunResult; selected: Array<string> }, SandboxError> =>
       Effect.gen(function* () {
           const runner = suite.kind;
@@ -284,7 +286,7 @@ export const TestOrchestratorLive = Layer.effect(
           }
 
           // Only an unfiltered run of every test proves a revision green, for this runner.
-          const provesGreen = mode !== "files" && req.filter === undefined;
+          const provesGreen = !quiet && mode !== "files" && req.filter === undefined;
 
           // A C++ project is built before its tests run, and code that does not build is never
           // green, so it is not passed over when none of its files look like tests.
@@ -380,12 +382,13 @@ export const TestOrchestratorLive = Layer.effect(
           // A red is rerun only when in doubt (D2): a file has flake history, or it passed on
           // the parent revision, which holds when the parent is green and the file itself did
           // not change since. Anything else reports at once, so real failures stay fast.
-          const parentGreen = rev.parentRevisionId
+          const parentGreen = !quiet && rev.parentRevisionId
             ? yield* store.isGreen(rev.parentRevisionId, runner)
             : false;
           const changedHere = new Set(rev.changedFiles);
           const inDoubt = (files: ReadonlyArray<string>) =>
             Effect.gen(function* () {
+              if (quiet) return false;
               if (parentGreen && files.some((f) => !changedHere.has(f))) return true;
               return (yield* store.flakyFiles(repoId, runner, files)).size > 0;
             });
@@ -517,7 +520,7 @@ export const TestOrchestratorLive = Layer.effect(
                 }
 
                 // A filtered run times only some of a file's tests, which says nothing about the file.
-                if (req.filter === undefined && !exec.timedOut && Object.keys(timings).length > 0) {
+                if (!quiet && req.filter === undefined && !exec.timedOut && Object.keys(timings).length > 0) {
                   yield* durations.record(repoId, runner, timings);
                 }
 
@@ -1103,8 +1106,147 @@ export const TestOrchestratorLive = Layer.effect(
         return report(results, { baselineMs: baseline.durationMs, forkMs: Math.round(forkMs) });
       });
 
-    const integrityOf = (baseRevisionId: string, notes: Array<IntegrityNote>): Integrity | undefined =>
-      notes.length > 0 ? { baseRevisionId, notes } : undefined;
+    const integrityOf = (
+      baseRevisionId: string,
+      notes: Array<IntegrityNote>,
+      differential?: DifferentialResult,
+    ): Integrity | undefined =>
+      notes.length > 0 || differential !== undefined
+        ? { baseRevisionId, notes, ...(differential !== undefined ? { differential } : {}) }
+        : undefined;
+
+    /** The integrity base (closest strict green ancestor for `runner`, else upload root) and files changed since. */
+    const integrityBase = (rev: RevisionRecord, runner: DetectedRunner["kind"]) =>
+      Effect.gen(function* () {
+        const chain = yield* store.revisionChain(rev);
+        let base = chain[chain.length - 1]!;
+        const changed = new Set<string>();
+        for (let i = 0; i < chain.length - 1; i++) {
+          for (const f of chain[i]!.changedFiles) changed.add(f);
+          if (yield* store.isGreen(chain[i + 1]!.revisionId, runner)) {
+            base = chain[i + 1]!;
+            break;
+          }
+        }
+        return { base, changed: [...changed].sort() };
+      });
+
+    const differentialFailedNote = (diff: DifferentialResult): IntegrityNote => ({
+      code: "differential_failed",
+      message:
+        `Baseline tests from ${diff.baseRevisionId} failed on the new code ` +
+        `(${diff.failed} failed) while the edited tests passed.`,
+    });
+
+    /**
+     * Opt-in `differential: true` run: forks `rev` with `base`'s test files, runs them quietly
+     * against `rev`'s new code, and returns the advisory result. Never fails the parent run.
+     */
+    const differentialFor = (
+      runStart: number,
+      repoId: string,
+      rev: RevisionRecord,
+      base: RevisionRecord,
+      changed: ReadonlyArray<string>,
+      req: RunTestRequest,
+      isolation: IsolationMode,
+      timeoutMs: number,
+    ): Effect.Effect<DifferentialResult> =>
+      Effect.gen(function* () {
+        const startedAt = performance.now();
+        if (base.revisionId === rev.revisionId) {
+          return {
+            baseRevisionId: base.revisionId,
+            restoredTestFiles: [],
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            skippedReason: "no_baseline",
+            message: "This revision is the upload root, so there is no baseline to compare against.",
+            durationMs: 0,
+          };
+        }
+
+        const allTests = new Set([...testFilesOf(base.detected), ...testFilesOf(rev.detected)]);
+        const restoredTestFiles = changed.filter((f) => isTestSupport(f, allTests));
+        if (restoredTestFiles.length === 0) {
+          return {
+            baseRevisionId: base.revisionId,
+            restoredTestFiles: [],
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            skippedReason: "no_test_change",
+            message: `No test files changed since ${base.revisionId}, so the baseline tests are unchanged.`,
+            durationMs: 0,
+          };
+        }
+
+        return yield* Effect.gen(function* () {
+          const overlay = yield* store.forkOverlay({
+            before: rev,
+            after: base,
+            paths: restoredTestFiles,
+            key: `differential:${req.runner ?? ""}`,
+            ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
+          });
+          const overlayReq: RunTestRequest = {
+            workspaceId: rev.workspaceId,
+            revisionId: overlay.revisionId,
+            mode: "all",
+            ...(req.shards !== undefined ? { shards: req.shards } : {}),
+            ...(req.runner !== undefined ? { runner: req.runner } : {}),
+            ...(req.noCache !== undefined ? { noCache: req.noCache } : {}),
+            ...(req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
+          };
+          const suites = suitesToRun(overlay.detected, "all", req.runner !== undefined);
+          const diffResults: Array<SuiteRunResult> = [];
+          for (const suite of suites) {
+            const { result } = yield* pickAndRun(
+              runStart,
+              repoId,
+              overlay,
+              suite,
+              overlayReq,
+              "all",
+              isolation,
+              timeoutMs,
+              true,
+            );
+            diffResults.push(result);
+          }
+          const sum = (pick: (r: SuiteRunResult) => number) => diffResults.reduce((a, r) => a + pick(r), 0);
+          const failedTests =
+            diffResults.some((r) => r.failedTests !== undefined) &&
+            diffResults.every((r) => r.failedTests !== undefined || (r.failed === 0 && r.shards.every((s) => s.ok)))
+              ? diffResults.flatMap((r) => r.failedTests ?? []).slice(0, MAX_FAILED_TESTS)
+              : undefined;
+          return {
+            baseRevisionId: base.revisionId,
+            overlayRevisionId: overlay.revisionId,
+            restoredTestFiles,
+            ok: diffResults.every((r) => r.ok),
+            passed: sum((r) => r.passed),
+            failed: sum((r) => r.failed),
+            skipped: sum((r) => r.skipped),
+            ...(failedTests !== undefined ? { failedTests } : {}),
+            durationMs: Math.round(performance.now() - startedAt),
+          } satisfies DifferentialResult;
+        }).pipe(
+          Effect.catch((e: SandboxError | SnapshotStoreError) =>
+            Effect.succeed<DifferentialResult>({
+              baseRevisionId: base.revisionId,
+              restoredTestFiles,
+              passed: 0,
+              failed: 0,
+              skipped: 0,
+              skippedReason: "run_failed",
+              message: e.message,
+              durationMs: Math.round(performance.now() - startedAt),
+            }),
+          ),
+        );
+      });
 
     /** The red -> test-only edit -> green trajectory ending at `rev`, which just went green. */
     const trajectory = (rev: RevisionRecord): Effect.Effect<IntegrityNote | null> =>
@@ -1124,27 +1266,25 @@ export const TestOrchestratorLive = Layer.effect(
 
     /**
      * Findings for a full run of `rev`: compared with the last green revision before it (else
-     * the upload), the base's last full run of each suite, the trajectory and a narrowing filter.
+     * the upload), the base's last full run of each suite, the trajectory, a narrowing filter,
+     * and an opt-in differential run when requested.
      */
     const runIntegrity = (
+      runStart: number,
+      repoId: string,
       rev: RevisionRecord,
+      detected: DetectedRunner,
       req: RunTestRequest,
       results: ReadonlyArray<SuiteRunResult>,
+      isolation: IsolationMode,
+      timeoutMs: number,
     ): Effect.Effect<Integrity | undefined> =>
       Effect.gen(function* () {
-        const chain = yield* store.revisionChain(rev);
-        let base = chain[chain.length - 1]!;
-        const changed = new Set<string>();
-        for (let i = 0; i < chain.length - 1; i++) {
-          for (const f of chain[i]!.changedFiles) changed.add(f);
-          if (yield* store.isGreen(chain[i + 1]!.revisionId, rev.detected.kind)) {
-            base = chain[i + 1]!;
-            break;
-          }
-        }
+        const { base, changed } = yield* integrityBase(rev, detected.kind);
 
         const notes: Array<IntegrityNote> = [];
         const filtered = req.filter !== undefined;
+        const allOk = results.every((r) => r.ok);
         if (filtered) {
           notes.push({
             code: "gate_narrowed",
@@ -1152,7 +1292,7 @@ export const TestOrchestratorLive = Layer.effect(
             message: `This all run used filter "${req.filter}", so it is not the whole suite.`,
           });
         }
-        if (!filtered && results.every((r) => r.ok)) {
+        if (!filtered && allOk) {
           const note = yield* trajectory(rev);
           if (note) notes.push(note);
         }
@@ -1169,11 +1309,17 @@ export const TestOrchestratorLive = Layer.effect(
             headDir: rev.rootDir,
             baseTests: testFilesOf(base.detected),
             headTests: testFilesOf(rev.detected),
-            paths: [...changed],
+            paths: changed,
             baseRevisionId: base.revisionId,
           }),
         );
-        return integrityOf(base.revisionId, notes);
+        const differential = req.differential
+          ? yield* differentialFor(runStart, repoId, rev, base, changed, req, isolation, timeoutMs)
+          : undefined;
+        if (differential?.ok === false && allOk) {
+          notes.push(differentialFailedNote(differential));
+        }
+        return integrityOf(base.revisionId, notes, differential);
       });
 
     const service: TestOrchestratorService = {
@@ -1266,7 +1412,25 @@ export const TestOrchestratorLive = Layer.effect(
             results.push(yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs));
           }
 
-          const integrity = mode === "all" ? yield* runIntegrity(rev, req, results) : undefined;
+          const allOk = results.every((r) => r.ok);
+          let integrity: Integrity | undefined;
+          if (mode === "all") {
+            integrity = yield* runIntegrity(startedAt, repoId, rev, detected, req, results, isolation, timeoutMs);
+          } else if (req.differential) {
+            const { base, changed } = yield* integrityBase(rev, detected.kind);
+            const differential = yield* differentialFor(
+              startedAt,
+              repoId,
+              rev,
+              base,
+              changed,
+              req,
+              isolation,
+              timeoutMs,
+            );
+            const notes = differential.ok === false && allOk ? [differentialFailedNote(differential)] : [];
+            integrity = integrityOf(base.revisionId, notes, differential);
+          }
           const primary = results[0]!;
           const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
           const failing = results.filter((r) => !r.ok && r.message !== undefined);
@@ -1337,6 +1501,7 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.noCache !== undefined ? { noCache: req.noCache } : {}),
             ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
             ...(req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
+            ...(req.differential !== undefined ? { differential: req.differential } : {}),
           });
 
           const notes = [...(applied.integrity?.notes ?? [])];
@@ -1345,7 +1510,11 @@ export const TestOrchestratorLive = Layer.effect(
             const note = yield* trajectory(rev);
             if (note) notes.unshift(note);
           }
-          const integrity = integrityOf(applied.parentRevisionId, notes);
+          const differential = run.integrity?.differential;
+          if (differential?.ok === false && run.ok) {
+            notes.push(differentialFailedNote(differential));
+          }
+          const integrity = integrityOf(applied.parentRevisionId, notes, differential);
 
           return {
             workspaceId: req.workspaceId,

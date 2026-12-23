@@ -130,6 +130,7 @@ export type ModifyTestRequest = typeof ModifyTestRequest.Type;
  */
 export const IntegrityNoteCode = Schema.Literals([
   "red_to_green_test_only",
+  "differential_failed",
   "gate_narrowed",
   "more_skipped",
   "fewer_ran",
@@ -140,6 +141,38 @@ export const IntegrityNoteCode = Schema.Literals([
   "test_file_undetected",
 ]);
 export type IntegrityNoteCode = typeof IntegrityNoteCode.Type;
+
+/**
+ * Why an opt-in `differential: true` run did not execute. `no_baseline`: the revision is the
+ * upload root. `no_test_change`: no test or test-support files changed since the baseline.
+ * `run_failed`: the overlay could not be forked or run; `message` says why.
+ */
+export const DifferentialSkip = Schema.Literals(["no_baseline", "no_test_change", "run_failed"]);
+export type DifferentialSkip = typeof DifferentialSkip.Type;
+
+/**
+ * Result of an opt-in `differential: true` run: the baseline's test files run against this
+ * revision's source code in a forked overlay. Advisory only: it never changes `ok`.
+ */
+export const DifferentialResult = Schema.Struct({
+  /** The baseline revision whose test files were restored onto the new code. */
+  baseRevisionId: Schema.String,
+  /** The synthetic overlay revision (new code + baseline test files). */
+  overlayRevisionId: Schema.optionalKey(Schema.String),
+  /** Test and test-support files restored from the baseline (or removed if added since). */
+  restoredTestFiles: Schema.Array(Schema.String),
+  /** True when the baseline's tests passed on the new code. Absent when skipped. */
+  ok: Schema.optionalKey(Schema.Boolean),
+  passed: Schema.Number,
+  failed: Schema.Number,
+  skipped: Schema.Number,
+  /** Ids of failing baseline tests, when reported by the runner (see `RunTestResponse.failedTests`). */
+  failedTests: Schema.optionalKey(Schema.Array(Schema.String)),
+  skippedReason: Schema.optionalKey(DifferentialSkip),
+  message: Schema.optionalKey(Schema.String),
+  durationMs: Schema.Number,
+});
+export type DifferentialResult = typeof DifferentialResult.Type;
 
 export const IntegrityNote = Schema.Struct({
   code: IntegrityNoteCode,
@@ -157,11 +190,14 @@ export type IntegrityNote = typeof IntegrityNote.Type;
 
 /**
  * Advisory test-weakening findings: they never change `ok`. Present only when there is at least
- * one note. `baseRevisionId` is what the test files were compared with.
+ * one note or a requested `differential` result. `baseRevisionId` is what the test files were
+ * compared with.
  */
 export const Integrity = Schema.Struct({
   baseRevisionId: Schema.String,
   notes: Schema.Array(IntegrityNote),
+  /** Result of an opt-in `differential: true` run (baseline tests against new code). */
+  differential: Schema.optionalKey(DifferentialResult),
 });
 export type Integrity = typeof Integrity.Type;
 
@@ -205,6 +241,11 @@ export const RunTestRequest = Schema.Struct({
    * never reused, since the outside app may have changed.
    */
   externalRef: Schema.optionalKey(Schema.String),
+  /**
+   * Opt-in differential run (off by default): fork the revision with the baseline's test files,
+   * run them against the new code, and report the result in `integrity.differential`.
+   */
+  differential: Schema.optionalKey(Schema.Boolean),
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
 
@@ -481,6 +522,8 @@ export const SendCodeDiffRequest = Schema.Struct({
   timeoutMs: Schema.optionalKey(Schema.Number),
   /** See `RunTestRequest.externalRef`. */
   externalRef: Schema.optionalKey(Schema.String),
+  /** See `RunTestRequest.differential`. */
+  differential: Schema.optionalKey(Schema.Boolean),
 });
 export type SendCodeDiffRequest = typeof SendCodeDiffRequest.Type;
 

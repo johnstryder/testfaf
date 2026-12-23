@@ -173,4 +173,129 @@ test("send_code_diff carries the edit's findings and the trajectory", async () =
   expect(loosened.ok).toBe(true);
   expect(codes(loosened.integrity)).toEqual(["red_to_green_test_only"]);
   expect(loosened.integrity.notes[0].redRunId).toBe(broken.run.runId);
+  expect(loosened.integrity.notes[0].message).toContain("differential: true");
+  // Nothing runs differential automatically.
+  expect(loosened.integrity.differential).toBeUndefined();
+});
+
+test("differential: true on run_test runs baseline tests against new code and reports failure in integrity", async () => {
+  const { workspaceId, rootId } = await greenWorkspace();
+  await post("/v0/modify_test", { workspaceId, files: { "src/add.ts": brokenAdd } });
+  const red = await post("/v0/run_test", { workspaceId, mode: "affected" });
+  expect(red.ok).toBe(false);
+
+  // Agent weakens test to match broken add(); normal run suggests differential: true without running it.
+  const weakened = await post("/v0/modify_test", { workspaceId, files: { "test/add.test.ts": addTest("-1") } });
+  const normal = await post("/v0/run_test", { workspaceId });
+  expect(normal.ok).toBe(true);
+  expect(normal.integrity.notes[0].code).toBe("red_to_green_test_only");
+  expect(normal.integrity.notes[0].message).toContain("differential: true");
+  expect(normal.integrity.differential).toBeUndefined();
+
+  // Opt-in differential: true forks the new revision with root's test files; old tests fail on new code.
+  const diffRun = await post("/v0/run_test", { workspaceId, differential: true });
+  expect(diffRun.ok).toBe(true); // advisory only
+  expect(diffRun.integrity.baseRevisionId).toBe(rootId);
+  expect(diffRun.integrity.differential).toMatchObject({
+    baseRevisionId: rootId,
+    restoredTestFiles: ["test/add.test.ts"],
+    ok: false,
+    passed: 1,
+    failed: 1,
+    skipped: 0,
+  });
+  expect(diffRun.integrity.differential.overlayRevisionId).toBeString();
+  expect(diffRun.integrity.differential.failedTests).toEqual(["test/add.test.ts::add"]);
+  expect(codes(diffRun.integrity)).toContain("differential_failed");
+
+  // Overlay never becomes latest and is not counted in revisionCount.
+  const ws = await (await web.handler(new Request(`http://localhost/v0/workspaces/${workspaceId}`))).json() as any;
+  expect(ws.latestRevisionId).toBe(weakened.revisionId);
+  expect(ws.revisionCount).toBe(3);
+});
+
+test("differential: true passes when refactored code still satisfies baseline tests", async () => {
+  const { workspaceId, rootId } = await greenWorkspace();
+  await post("/v0/modify_test", {
+    workspaceId,
+    files: {
+      "src/add.ts": "export const add = (a: number, b: number) => b + a;\n",
+      "test/add.test.ts": addTest("5").replace('("add"', '("adds two numbers"'),
+    },
+  });
+  const res = await post("/v0/run_test", { workspaceId, differential: true });
+  expect(res.ok).toBe(true);
+  expect(res.integrity.differential).toMatchObject({
+    baseRevisionId: rootId,
+    restoredTestFiles: ["test/add.test.ts"],
+    ok: true,
+    passed: 2,
+    failed: 0,
+    skipped: 0,
+  });
+  expect(codes(res.integrity)).not.toContain("differential_failed");
+});
+
+test("differential: true restores deleted baseline tests and removes newly added ones", async () => {
+  const { workspaceId, rootId } = await greenWorkspace();
+  // Break mul(), delete mul.test.ts, add a trivially passing test.
+  await post("/v0/modify_test", {
+    workspaceId,
+    files: {
+      "src/mul.ts": "export const mul = (a: number, b: number) => a + b;\n",
+      "test/trivial.test.ts": `import { expect, test } from "bun:test";\ntest("trivial", () => expect(true).toBe(true));\n`,
+    },
+    deletePaths: ["test/mul.test.ts"],
+  });
+  const res = await post("/v0/run_test", { workspaceId, differential: true });
+  expect(res.ok).toBe(true);
+  expect(res.integrity.differential).toMatchObject({
+    baseRevisionId: rootId,
+    restoredTestFiles: ["test/mul.test.ts", "test/trivial.test.ts"],
+    ok: false,
+    passed: 1,
+    failed: 1,
+    skipped: 0,
+  });
+  expect(res.integrity.differential.failedTests).toEqual(["test/mul.test.ts::mul"]);
+});
+
+test("differential: true works on send_code_diff (default affected mode)", async () => {
+  const { workspaceId, rootId } = await greenWorkspace();
+  const brokenDiff =
+    `diff --git a/src/add.ts b/src/add.ts\n--- a/src/add.ts\n+++ b/src/add.ts\n@@ -1 +1 @@\n-${files["src/add.ts"].trimEnd()}\n+${brokenAdd.trimEnd()}\n` +
+    `diff --git a/test/add.test.ts b/test/add.test.ts\n--- a/test/add.test.ts\n+++ b/test/add.test.ts\n@@ -3 +3 @@\n-${addTest().split("\n")[2]}\n+${addTest("-1").split("\n")[2]}\n`;
+  const res = await post("/v0/send_code_diff", { workspaceId, diff: brokenDiff, differential: true });
+  expect(res.ok).toBe(true);
+  expect(res.integrity.differential).toMatchObject({
+    baseRevisionId: rootId,
+    restoredTestFiles: ["test/add.test.ts"],
+    ok: false,
+    passed: 1,
+    failed: 1,
+  });
+  expect(res.run.integrity.differential).toEqual(res.integrity.differential);
+  expect(codes(res.integrity)).toContain("differential_failed");
+});
+
+test("differential: true reports skippedReason when there is no baseline or no test change", async () => {
+  const { workspaceId, rootId } = await greenWorkspace();
+  // On root revision: no baseline.
+  const onRoot = await post("/v0/run_test", { workspaceId, differential: true });
+  expect(onRoot.ok).toBe(true);
+  expect(onRoot.integrity.differential).toMatchObject({
+    baseRevisionId: rootId,
+    restoredTestFiles: [],
+    skippedReason: "no_baseline",
+  });
+
+  // Source-only edit: no test change.
+  await post("/v0/modify_test", { workspaceId, files: { "src/add.ts": "export const add = (a: number, b: number) => b + a;\n" } });
+  const srcOnly = await post("/v0/run_test", { workspaceId, differential: true });
+  expect(srcOnly.ok).toBe(true);
+  expect(srcOnly.integrity.differential).toMatchObject({
+    baseRevisionId: rootId,
+    restoredTestFiles: [],
+    skippedReason: "no_test_change",
+  });
 });

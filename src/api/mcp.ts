@@ -134,6 +134,11 @@ const MCP_TOOLS = [
           description:
             "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
         },
+        differential: {
+          type: "boolean",
+          description:
+            "Opt-in differential run (off by default): fork the revision with the baseline's test files, run them against the new code, and report the result in `integrity.differential`.",
+        },
       },
     },
   },
@@ -170,6 +175,11 @@ const MCP_TOOLS = [
           type: "string",
           description:
             "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
+        differential: {
+          type: "boolean",
+          description:
+            "Opt-in differential run (off by default): fork the revision with the baseline's test files, run them against the new code, and report the result in `integrity.differential`.",
         },
       },
     },

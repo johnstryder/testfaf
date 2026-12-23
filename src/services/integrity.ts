@@ -211,7 +211,8 @@ export const trajectoryNote = (chain: ReadonlyArray<ChainLink>): IntegrityNote |
         redRunId: latest.runId,
         message:
           `Run ${latest.runId} on ${parent.revisionId} failed; since then only test files changed ` +
-          `(${edits.join(", ")}), and now the tests pass. Check the test edits did not hide the failure.`,
+          `(${edits.join(", ")}), and now the tests pass. Check the test edits did not hide the failure, ` +
+          `or rerun with differential: true to run the baseline tests against the new code.`,
       };
     }
     if (run.every((r) => r.ok)) return null;
