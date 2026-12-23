@@ -41,12 +41,27 @@ export interface SandboxBackendService {
   readonly execute: (
     req: SandboxExecRequest,
   ) => Effect.Effect<SandboxExecResult, SandboxError>;
+  /**
+   * Effective core count `C` for `isolation`: the configured per-backend value when set,
+   * otherwise a one-time `nproc` probe inside that sandbox whose result is cached.
+   */
+  readonly effectiveCores: (
+    isolation: IsolationMode,
+  ) => Effect.Effect<number, SandboxError>;
 }
 
 export class SandboxBackend extends Context.Service<
   SandboxBackend,
   SandboxBackendService
 >()("SandboxBackend") {}
+
+/** Parses the stdout of `nproc` into a positive integer core count. */
+export const parseCoreCount = (stdout: string): number | undefined => {
+  const trimmed = stdout.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+};
 
 const MAX_OUTPUT_BYTES = 128 * 1024;
 
@@ -220,70 +235,129 @@ export const SandboxBackendLive = Layer.effect(
   SandboxBackend,
   Effect.gen(function* () {
     const cfg = yield* TestfafConfig;
+    const coresCache = new Map<IsolationMode, number>();
+    const probeInFlight = new Map<IsolationMode, Promise<number>>();
 
-    return {
-      execute: (req) => {
-        if (req.isolation === "firecracker") {
-          return executeFirecracker(cfg, req);
-        }
+    const execute: SandboxBackendService["execute"] = (req) => {
+      if (req.isolation === "firecracker") {
+        return executeFirecracker(cfg, req);
+      }
 
-        if (req.isolation === "cloudflare") {
-          return Effect.tryPromise({
-            try: () => executeInCloudflareSandbox(cfg, req),
-            catch: (e) =>
-              new SandboxError({
-                isolation: "cloudflare",
-                message: e instanceof Error ? e.message : String(e),
-              }),
-          });
-        }
-
+      if (req.isolation === "cloudflare") {
         return Effect.tryPromise({
-          try: async () => {
-            if (req.isolation === "namespace") {
-              return withEphemeralOverlay(cfg.dataDir, req.rootDir, async (workDir) => {
-                if (!Bun.which("unshare")) {
-                  throw new Error("`unshare` binary not found for namespace isolation");
-                }
-                const nsCmd = [
-                  "unshare",
-                  "--user",
-                  "--map-root-user",
-                  "--pid",
-                  "--fork",
-                  "--mount-proc",
-                  "--",
-                  ...req.cmd,
-                ];
-                return runSpawnWithTimeout(nsCmd, workDir, req.env, req.timeoutMs);
-              });
-            }
-            // Fast path for process mode: run directly against immutable revision dir
-            // with an isolated per-shard TMPDIR (avoids copying 30k+ files per shard).
-            const shardTmp = Path.join(
-              cfg.dataDir,
-              "shards",
-              `tmp-${Crypto.randomBytes(6).toString("hex")}`,
-            );
-            Fs.mkdirSync(shardTmp, { recursive: true });
-            try {
-              return await runSpawnWithTimeout(
-                req.cmd,
-                req.rootDir,
-                { ...req.env, TMPDIR: shardTmp },
-                req.timeoutMs,
-              );
-            } finally {
-              removeScratchDir(shardTmp);
-            }
-          },
+          try: () => executeInCloudflareSandbox(cfg, req),
           catch: (e) =>
             new SandboxError({
-              isolation: req.isolation,
+              isolation: "cloudflare",
               message: e instanceof Error ? e.message : String(e),
             }),
         });
-      },
+      }
+
+      return Effect.tryPromise({
+        try: async () => {
+          if (req.isolation === "namespace") {
+            return withEphemeralOverlay(cfg.dataDir, req.rootDir, async (workDir) => {
+              if (!Bun.which("unshare")) {
+                throw new Error("`unshare` binary not found for namespace isolation");
+              }
+              const nsCmd = [
+                "unshare",
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--",
+                ...req.cmd,
+              ];
+              return runSpawnWithTimeout(nsCmd, workDir, req.env, req.timeoutMs);
+            });
+          }
+          // Fast path for process mode: run directly against immutable revision dir
+          // with an isolated per-shard TMPDIR (avoids copying 30k+ files per shard).
+          const shardTmp = Path.join(
+            cfg.dataDir,
+            "shards",
+            `tmp-${Crypto.randomBytes(6).toString("hex")}`,
+          );
+          Fs.mkdirSync(shardTmp, { recursive: true });
+          try {
+            return await runSpawnWithTimeout(
+              req.cmd,
+              req.rootDir,
+              { ...req.env, TMPDIR: shardTmp },
+              req.timeoutMs,
+            );
+          } finally {
+            removeScratchDir(shardTmp);
+          }
+        },
+        catch: (e) =>
+          new SandboxError({
+            isolation: req.isolation,
+            message: e instanceof Error ? e.message : String(e),
+          }),
+      });
     };
+
+    const probeCoresOnce = (isolation: IsolationMode): Promise<number> => {
+      const existing = probeInFlight.get(isolation);
+      if (existing) return existing;
+
+      const task = (async (): Promise<number> => {
+        const probeDir = Path.join(
+          cfg.dataDir,
+          "shards",
+          `probe-${Crypto.randomBytes(6).toString("hex")}`,
+        );
+        Fs.mkdirSync(probeDir, { recursive: true });
+        try {
+          const res = await Effect.runPromise(
+            execute({
+              rootDir: probeDir,
+              cmd: ["nproc"],
+              env: {},
+              isolation,
+              timeoutMs: cfg.defaultTimeoutMs,
+              shardIndex: 0,
+            }),
+          );
+          const parsed = res.exitCode === 0 ? parseCoreCount(res.stdout) : undefined;
+          const cores = parsed ?? 1;
+          coresCache.set(isolation, cores);
+          return cores;
+        } finally {
+          removeScratchDir(probeDir);
+          probeInFlight.delete(isolation);
+        }
+      })();
+
+      probeInFlight.set(isolation, task);
+      return task;
+    };
+
+    const effectiveCores: SandboxBackendService["effectiveCores"] = (isolation) => {
+      const configured = cfg.backendCores[isolation];
+      if (configured !== undefined && Number.isInteger(configured) && configured > 0) {
+        return Effect.succeed(configured);
+      }
+      const cached = coresCache.get(isolation);
+      if (cached !== undefined) {
+        return Effect.succeed(cached);
+      }
+      return Effect.tryPromise({
+        try: () => probeCoresOnce(isolation),
+        catch: (e) =>
+          e instanceof SandboxError
+            ? e
+            : new SandboxError({
+                isolation,
+                message: e instanceof Error ? e.message : String(e),
+              }),
+      });
+    };
+
+    return { execute, effectiveCores };
   }),
 );
