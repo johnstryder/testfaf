@@ -13,6 +13,22 @@ export interface TestfafConfigData {
   readonly defaultIsolation: IsolationMode;
   readonly defaultTimeoutMs: number;
   readonly apiToken: string;
+  /** Optional admin token for privileged actions such as quarantine management (D4). */
+  readonly adminToken: string;
+  /** Consecutive passes required for a quarantined file to auto-exit (default 30). */
+  readonly quarantineExitPasses: number;
+  /** Distinct snapshot hashes required for a quarantined file to auto-exit (default 5). */
+  readonly quarantineExitHashes: number;
+  /** Days after auto-exit during which a flip re-quarantines with a higher bar (default 14). */
+  readonly quarantineReentryWindowDays: number;
+  /** Hard TTL in days before a quarantine entry expires (default 30). */
+  readonly quarantineTtlDays: number;
+  /** Fraction of test files allowed in quarantine before run_test emits a warning (default 0.05). */
+  readonly quarantineBudgetRatio: number;
+  /** Straight failures in quarantine before ejecting a file to failing (default 20). */
+  readonly quarantineEjectFailures: number;
+  /** Clock provider (defaults to `() => new Date()`). */
+  readonly now?: () => Date;
   /** Browser origins allowed to call /mcp besides loopback ("*" allows any). */
   readonly mcpAllowedOrigins: ReadonlyArray<string>;
   readonly maxInlineFileBytes: number;
@@ -83,6 +99,26 @@ export const defaultTestfafConfig = (
       overrides?.defaultTimeoutMs ??
       Number(process.env.TESTFAF_TIMEOUT_MS ?? "60000"),
     apiToken: overrides?.apiToken ?? process.env.TESTFAF_API_TOKEN ?? "",
+    adminToken: overrides?.adminToken ?? process.env.TESTFAF_ADMIN_TOKEN ?? "",
+    quarantineExitPasses:
+      overrides?.quarantineExitPasses ??
+      Number(process.env.TESTFAF_QUARANTINE_EXIT_PASSES ?? "30"),
+    quarantineExitHashes:
+      overrides?.quarantineExitHashes ??
+      Number(process.env.TESTFAF_QUARANTINE_EXIT_HASHES ?? "5"),
+    quarantineReentryWindowDays:
+      overrides?.quarantineReentryWindowDays ??
+      Number(process.env.TESTFAF_QUARANTINE_REENTRY_WINDOW_DAYS ?? "14"),
+    quarantineTtlDays:
+      overrides?.quarantineTtlDays ??
+      Number(process.env.TESTFAF_QUARANTINE_TTL_DAYS ?? "30"),
+    quarantineBudgetRatio:
+      overrides?.quarantineBudgetRatio ??
+      Number(process.env.TESTFAF_QUARANTINE_BUDGET_RATIO ?? "0.05"),
+    quarantineEjectFailures:
+      overrides?.quarantineEjectFailures ??
+      Number(process.env.TESTFAF_QUARANTINE_EJECT_FAILURES ?? "20"),
+    ...(overrides?.now !== undefined ? { now: overrides.now } : {}),
     mcpAllowedOrigins:
       overrides?.mcpAllowedOrigins ??
       (process.env.TESTFAF_MCP_ALLOWED_ORIGINS ?? "")

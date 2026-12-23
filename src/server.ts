@@ -168,6 +168,49 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             ),
           );
         }),
+      )
+      .handle("listQuarantine", ({ params }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* TestOrchestrator;
+          return yield* orchestrator.listQuarantined(params.workspaceId).pipe(
+            Effect.catchTag("WorkspaceNotFound", () =>
+              Effect.fail(new HttpApiError.NotFound()),
+            ),
+          );
+        }),
+      )
+      .handle("quarantineFile", ({ params, payload }) =>
+        Effect.gen(function* () {
+          const cfg = yield* TestfafConfig;
+          const req = yield* HttpServerRequest.HttpServerRequest;
+          if (!isAdminAuthorized(cfg, presentedToken(req.headers))) {
+            return yield* Effect.fail(new HttpApiError.Forbidden());
+          }
+          const orchestrator = yield* TestOrchestrator;
+          return yield* orchestrator.quarantineFile(params.workspaceId, payload).pipe(
+            Effect.catchTags({
+              WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              InvalidInputError: () => Effect.fail(new HttpApiError.BadRequest()),
+            }),
+          );
+        }),
+      )
+      .handle("unquarantineFile", ({ params, payload }) =>
+        Effect.gen(function* () {
+          const cfg = yield* TestfafConfig;
+          const req = yield* HttpServerRequest.HttpServerRequest;
+          if (!isAdminAuthorized(cfg, presentedToken(req.headers))) {
+            return yield* Effect.fail(new HttpApiError.Forbidden());
+          }
+          const orchestrator = yield* TestOrchestrator;
+          return yield* orchestrator.unquarantineFile(params.workspaceId, payload).pipe(
+            Effect.catchTags({
+              WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+            }),
+          );
+        }),
       ),
 );
 
@@ -189,16 +232,32 @@ const tokensMatch = (presented: string, expected: string): boolean => {
   return a.length === b.length && Crypto.timingSafeEqual(a, b);
 };
 
+/**
+ * Admin authorization (flake-quarantine D4):
+ * - When `TESTFAF_ADMIN_TOKEN` is set, only requests presenting it are authorized.
+ * - When only `TESTFAF_API_TOKEN` is set, admin mutations are refused so agents cannot quarantine their own red tests.
+ * - When neither token is configured (local dev), admin mutations are allowed.
+ */
+const isAdminAuthorized = (cfg: TestfafConfigData, token: string): boolean => {
+  if (cfg.adminToken) return tokensMatch(token, cfg.adminToken);
+  if (cfg.apiToken) return false;
+  return true;
+};
+
 const makeAuthMiddleware = (cfg: TestfafConfigData) =>
   HttpRouter.middleware(
     (httpApp) =>
       Effect.gen(function* () {
-        if (!cfg.apiToken) return yield* httpApp;
+        if (!cfg.apiToken && !cfg.adminToken) return yield* httpApp;
         const req = yield* HttpServerRequest.HttpServerRequest;
         if (req.method.toUpperCase() === "OPTIONS" || isPublicPath(req.url)) {
           return yield* httpApp;
         }
-        if (!tokensMatch(presentedToken(req.headers), cfg.apiToken)) {
+        const token = presentedToken(req.headers);
+        const ok =
+          (Boolean(cfg.apiToken) && tokensMatch(token, cfg.apiToken)) ||
+          (Boolean(cfg.adminToken) && tokensMatch(token, cfg.adminToken));
+        if (!ok) {
           return HttpServerResponse.jsonUnsafe(
             {
               error:
