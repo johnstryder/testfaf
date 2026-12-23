@@ -1156,8 +1156,9 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       };
     }
     case "vitest": {
+      const workers = Math.max(1, Math.min(files.length || 1, Math.floor(jobs / Math.max(1, shardCount))));
       // The default reporter prints each file's time, even when vitest thinks an agent is reading.
-      const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", "--reporter=default", ...files];
+      const cmd = [localBin(rootDir, "vitest"), "run", `--maxWorkers=${workers}`, "--reporter=default", ...files];
       if (files.length > 0) cmd.push(`--reporter=${VITEST_EXACT_FILES}`);
       if (files.some(isStoryFile)) cmd.push(`--reporter=${STORYBOOK_REPORTER}`);
       if (filter) cmd.push("-t", filter);

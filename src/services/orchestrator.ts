@@ -33,6 +33,7 @@ import type {
   MutatedHunk,
   MutationOperator,
   RunMode,
+  RunnerKind,
   RunTestRequest,
   RunTestResponse,
   Selection,
@@ -160,6 +161,39 @@ export const suitesToRun = (
     picked.push(suite);
   }
   return picked;
+};
+
+/**
+ * How many shards a suite runs in. On local isolation (`process`, `namespace`), all shards share
+ * the same host CPUs; Vitest boots a Vite server and transforms the shared module graph per
+ * process while already parallelizing test files internally via `--maxWorkers`, so when `shards`
+ * is omitted we run one local Vitest process and give its worker pool the full CPU budget.
+ */
+export const desiredShardCount = (opts: {
+  readonly runner: RunnerKind;
+  readonly supportsSharding: boolean;
+  readonly filter: string | undefined;
+  readonly requestedShards: number | undefined;
+  readonly maxConcurrency: number;
+  readonly selectedCount: number;
+  readonly isolation: IsolationMode;
+}): number => {
+  if (!opts.supportsSharding || (opts.filter !== undefined && filterReplacesFiles(opts.runner))) return 1;
+  if (
+    opts.runner === "vitest" &&
+    opts.requestedShards === undefined &&
+    (opts.isolation === "process" || opts.isolation === "namespace")
+  ) {
+    return 1;
+  }
+  return Math.max(
+    1,
+    Math.min(
+      opts.requestedShards ?? opts.maxConcurrency,
+      opts.maxConcurrency,
+      opts.selectedCount,
+    ),
+  );
 };
 
 const DEFAULT_MAX_MUTANTS = 200;
@@ -323,16 +357,15 @@ export const TestOrchestratorLive = Layer.effect(
             return { selected: selectedTests, result };
           }
 
-          const desiredShards = suite.supportsSharding && !(req.filter !== undefined && filterReplacesFiles(runner))
-            ? Math.max(
-                1,
-                Math.min(
-                  req.shards ?? cfg.maxConcurrency,
-                  cfg.maxConcurrency,
-                  selectedTests.length,
-                ),
-              )
-            : 1;
+          const desiredShards = desiredShardCount({
+            runner,
+            supportsSharding: suite.supportsSharding,
+            filter: req.filter,
+            requestedShards: req.shards,
+            maxConcurrency: cfg.maxConcurrency,
+            selectedCount: selectedTests.length,
+            isolation,
+          });
 
           const allFiles = mode !== "files";
           // `null` when a linked folder could not be fully read: run, and remember nothing.
