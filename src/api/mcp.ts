@@ -82,6 +82,7 @@ const MCP_TOOLS = [
             "exunit",
             "mojo",
             "lean",
+            "blood-test",
           ],
         },
       },

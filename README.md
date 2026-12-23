@@ -1,6 +1,6 @@
 # testfaf
 
-Give your coding agent a fast, honest test loop. `testfaf` is an open-source, self-hosted MCP server and HTTP API that snapshots your repo once, then runs only the tests an edit can affect, across parallel shards with content-addressed caching, on **your own hardware** (local processes, Linux namespaces, Firecracker KVM microVM snapshots, or your own Cloudflare account). It auto-detects 34 runners across polyglot monorepos, so your agent never has to guess test flags.
+Give your coding agent a fast, honest test loop. `testfaf` is an open-source, self-hosted MCP server and HTTP API that snapshots your repo once, then runs only the tests an edit can affect, across parallel shards with content-addressed caching, on **your own hardware** (local processes, Linux namespaces, Firecracker KVM microVM snapshots, or your own Cloudflare account). It auto-detects 35 runners across polyglot monorepos, so your agent never has to guess test flags.
 
 ## Quickstart: your agent runs tests through testfaf
 
@@ -225,7 +225,7 @@ TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 
 ## API & MCP Reference
 
-- `POST /v0/upload_test` — snapshot inline `files`, `sourceDir`, or `gitUrl`; auto-detects **all** suites in polyglot monorepos across **34 runners** (`bun`, `vitest`, `playwright`, `cypress`, `maestro` (web flows), `jest`, `node-test`, `rstest`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `tunit`, `rspec`, `minitest`, `phpunit`, `pest`, `mojo`, `dart-test`, `flutter-test`, `gleam`, `odin-test`, `deno`, `exunit`, `roc-test`, `moonbit`, `swift-test`, `lean`).
+- `POST /v0/upload_test` — snapshot inline `files`, `sourceDir`, or `gitUrl`; auto-detects **all** suites in polyglot monorepos across **35 runners** (`bun`, `vitest`, `playwright`, `cypress`, `maestro` (web flows), `jest`, `node-test`, `rstest`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `tunit`, `rspec`, `minitest`, `phpunit`, `pest`, `mojo`, `dart-test`, `flutter-test`, `gleam`, `odin-test`, `deno`, `exunit`, `roc-test`, `moonbit`, `swift-test`, `lean`, `blood-test`).
 - `POST /v0/modify_test` — fork an immutable revision with updated `files`, `deletePaths`, or unified git `patch` (works for both app code and tests).
 - `POST /v0/run_test` — execute `all`, `affected` (reverse import-graph selection, plus boundary tests that reach the code over the network), or explicit `files` across parallel shards with content-addressed SQLite shard caching and pluggable isolation (`process`, `namespace`, `firecracker`).
 - `POST /v0/send_code_diff` — apply a unified git `diff` onto a new revision and run the tests it can affect (`affected` by default, or `all`), in one call. Returns the new `revisionId` plus the full `run` result.

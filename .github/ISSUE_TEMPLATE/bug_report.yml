@@ -68,6 +68,7 @@ body:
         - exunit
         - mojo
         - lean
+        - blood-test
         - other / not runner-specific
     validations:
       required: true

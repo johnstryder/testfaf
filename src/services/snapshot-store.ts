@@ -25,6 +25,7 @@ import type {
 } from "../schema.ts";
 import { RunnerDetector } from "./detector.ts";
 import { WHOLE_PROJECT } from "./rstest.ts";
+import { isBloodRoot } from "./blood.ts";
 import { computeSnapshotHash } from "./fingerprint.ts";
 
 /** One suite's part of a `run_test` call, as kept in the `runs` table. */
@@ -370,6 +371,8 @@ export const cloneDirFast = (
       if (SKIP_COPY_ENTRIES.has(entry.name)) continue;
       // SwiftPM's build folder: it can't be used from another path, and testfaf builds in its own.
       if (entry.name === ".build" && Fs.existsSync(Path.join(srcDir, "Package.swift"))) continue;
+      // Blood's build folder: every local run rewrites it, and testfaf builds in its own.
+      if (entry.name === ".blood" && isBloodRoot(srcDir)) continue;
       const src = Path.join(srcDir, entry.name);
       const dst = Path.join(dstDir, entry.name);
       if (entry.isSymbolicLink()) {
