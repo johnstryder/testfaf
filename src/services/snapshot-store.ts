@@ -15,8 +15,10 @@ import {
   WorkspaceNotFound,
 } from "../errors.ts";
 import type {
+  AttemptOutcome,
   DetectedRunner,
   DetectedSuite,
+  FlakeStatus,
   IsolationMode,
   RunMode,
   RunnerKind,
@@ -31,6 +33,7 @@ import { computeSnapshotHash } from "./fingerprint.ts";
 /** One suite's part of a `run_test` call, as kept in the `runs` table. */
 export interface RunRecord {
   readonly runId: string;
+  readonly repoId: string;
   readonly workspaceId: string;
   readonly revisionId: string;
   readonly snapshotHash: string;
@@ -52,6 +55,37 @@ export interface RunRecord {
   readonly skipped: number;
   readonly startedAt: string;
   readonly finishedAt: string;
+}
+
+/** One shard's part of a `run_test` call, as kept in the append-only `shard_runs` table. */
+export interface ShardRunRecord {
+  readonly runId: string;
+  readonly runner: RunnerKind;
+  readonly shardIndex: number;
+  readonly shardCount: number;
+  readonly repoId: string;
+  readonly workspaceId: string;
+  readonly revisionId: string;
+  readonly snapshotHash: string;
+  readonly isolation: IsolationMode;
+  readonly files: ReadonlyArray<string>;
+  readonly ok: boolean;
+  readonly exitCode: number;
+  readonly cached: boolean;
+  /** Original `durationMs` saved by a cache hit, or 0 when executed. */
+  readonly savedMs: number;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  readonly passed: number;
+  readonly failed: number;
+  readonly skipped: number;
+  readonly flakeStatus: FlakeStatus | null;
+  readonly attempts: ReadonlyArray<AttemptOutcome> | null;
+  readonly dispatchedAt: number;
+  readonly readyAt: number | null;
+  readonly workStartAt: number | null;
+  readonly endAt: number;
+  readonly recordedAt: string;
 }
 
 export interface RevisionRecord {
@@ -214,8 +248,11 @@ export interface SnapshotStoreService {
     files: ReadonlyArray<string>,
   ) => Effect.Effect<void>;
 
-  /** Appends one suite's part of a `run_test` call to the `runs` log. */
-  readonly recordRun: (run: RunRecord) => Effect.Effect<void>;
+  /** Appends one suite's part of a `run_test` call to `runs`, plus its shards to `shard_runs`. */
+  readonly recordRun: (run: RunRecord, shards?: ReadonlyArray<ShardRunRecord>) => Effect.Effect<void>;
+
+  /** Every logged shard row of a run, ordered by runner and shard index. */
+  readonly shardRunsOf: (runId: string) => Effect.Effect<Array<ShardRunRecord>>;
 
   /** The latest green, unfiltered `affected` run of `runner` on this revision, if any. */
   readonly lastGreenAffectedRun: (
@@ -517,6 +554,7 @@ const rowToRevision = (row: RevisionRow): RevisionRecord => ({
 interface RunRow {
   run_id: string;
   runner: string;
+  repo_id: string | null;
   workspace_id: string;
   revision_id: string;
   snapshot_hash: string;
@@ -538,6 +576,7 @@ interface RunRow {
 
 const rowToRun = (row: RunRow): RunRecord => ({
   runId: row.run_id,
+  repoId: row.repo_id ?? "",
   workspaceId: row.workspace_id,
   revisionId: row.revision_id,
   snapshotHash: row.snapshot_hash,
@@ -556,6 +595,64 @@ const rowToRun = (row: RunRow): RunRecord => ({
   startedAt: row.started_at,
   finishedAt: row.finished_at,
   escaped: row.escaped_json ? (JSON.parse(row.escaped_json) as Array<string>) : [],
+});
+
+interface ShardRunRow {
+  run_id: string;
+  runner: string;
+  shard_index: number;
+  shard_count: number;
+  repo_id: string;
+  workspace_id: string;
+  revision_id: string;
+  snapshot_hash: string;
+  isolation: string;
+  files_json: string;
+  ok: number;
+  exit_code: number;
+  cached: number;
+  saved_ms: number;
+  timed_out: number;
+  duration_ms: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  flake_status: string | null;
+  attempts_json: string | null;
+  dispatched_at: number;
+  ready_at: number | null;
+  work_start_at: number | null;
+  end_at: number;
+  recorded_at: string;
+}
+
+const rowToShardRun = (row: ShardRunRow): ShardRunRecord => ({
+  runId: row.run_id,
+  runner: row.runner as RunnerKind,
+  shardIndex: row.shard_index,
+  shardCount: row.shard_count,
+  repoId: row.repo_id,
+  workspaceId: row.workspace_id,
+  revisionId: row.revision_id,
+  snapshotHash: row.snapshot_hash,
+  isolation: row.isolation as IsolationMode,
+  files: JSON.parse(row.files_json) as Array<string>,
+  ok: row.ok === 1,
+  exitCode: row.exit_code,
+  cached: row.cached === 1,
+  savedMs: row.saved_ms,
+  timedOut: row.timed_out === 1,
+  durationMs: row.duration_ms,
+  passed: row.passed,
+  failed: row.failed,
+  skipped: row.skipped,
+  flakeStatus: row.flake_status as FlakeStatus | null,
+  attempts: row.attempts_json ? (JSON.parse(row.attempts_json) as Array<AttemptOutcome>) : null,
+  dispatchedAt: row.dispatched_at,
+  readyAt: row.ready_at,
+  workStartAt: row.work_start_at,
+  endAt: row.end_at,
+  recordedAt: row.recorded_at,
 });
 
 export const openTestfafDb = (cfg: TestfafConfigData): Database => {
@@ -598,6 +695,7 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
     CREATE TABLE IF NOT EXISTS runs (
       run_id TEXT NOT NULL,
       runner TEXT NOT NULL,
+      repo_id TEXT,
       workspace_id TEXT NOT NULL,
       revision_id TEXT NOT NULL,
       snapshot_hash TEXT NOT NULL,
@@ -620,6 +718,43 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
 
     CREATE INDEX IF NOT EXISTS idx_runs_revision
       ON runs(revision_id, runner, mode, finished_at);
+
+    -- Append-only per-shard history, keyed by repo_id so it outlives workspace GC (D3).
+    CREATE TABLE IF NOT EXISTS shard_runs (
+      run_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      shard_index INTEGER NOT NULL,
+      shard_count INTEGER NOT NULL,
+      repo_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      revision_id TEXT NOT NULL,
+      snapshot_hash TEXT NOT NULL,
+      isolation TEXT NOT NULL,
+      files_json TEXT NOT NULL,
+      ok INTEGER NOT NULL,
+      exit_code INTEGER NOT NULL,
+      cached INTEGER NOT NULL,
+      saved_ms INTEGER NOT NULL,
+      timed_out INTEGER NOT NULL,
+      duration_ms INTEGER NOT NULL,
+      passed INTEGER NOT NULL,
+      failed INTEGER NOT NULL,
+      skipped INTEGER NOT NULL,
+      flake_status TEXT,
+      attempts_json TEXT,
+      dispatched_at INTEGER NOT NULL,
+      ready_at INTEGER,
+      work_start_at INTEGER,
+      end_at INTEGER NOT NULL,
+      recorded_at TEXT NOT NULL,
+      PRIMARY KEY (run_id, runner, shard_index)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_shard_runs_repo
+      ON shard_runs(repo_id, runner, recorded_at);
+
+    CREATE INDEX IF NOT EXISTS idx_shard_runs_snapshot
+      ON shard_runs(repo_id, snapshot_hash, runner, isolation);
 
     CREATE TABLE IF NOT EXISTS overlays (
       overlay_revision_id TEXT PRIMARY KEY,
@@ -700,9 +835,20 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       `);
     })();
   }
-  // runs from before escapes were kept have no escaped_json.
+  // runs from before escapes or repo_id were kept need those columns added.
   const runColumns = db.query("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
   if (!runColumns.some((c) => c.name === "escaped_json")) db.exec("ALTER TABLE runs ADD COLUMN escaped_json TEXT");
+  if (!runColumns.some((c) => c.name === "repo_id")) {
+    db.transaction(() => {
+      db.exec(`
+        ALTER TABLE runs ADD COLUMN repo_id TEXT;
+        UPDATE runs SET repo_id = (
+          SELECT COALESCE(w.repo_id, w.name) FROM workspaces w WHERE w.id = runs.workspace_id
+        ) WHERE repo_id IS NULL;
+      `);
+    })();
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_runs_repo ON runs(repo_id, runner, finished_at);");
   // green_revisions had no runner; only the detected runner could write to it.
   const legacy = db
     .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'green_revisions'")
@@ -1243,35 +1389,85 @@ export const LocalSnapshotStoreLive = Layer.effect(
           })();
         }),
 
-      recordRun: (run) =>
+      recordRun: (run, shards = []) =>
         Effect.sync(() => {
-          db.query(
-            `INSERT INTO runs (run_id, runner, workspace_id, revision_id, snapshot_hash, mode, isolation,
+          const insertRun = db.query(
+            `INSERT INTO runs (run_id, runner, repo_id, workspace_id, revision_id, snapshot_hash, mode, isolation,
                filtered, ok, coverage, reason, selected_json, total_tests, passed, failed, skipped,
                started_at, finished_at, escaped_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`,
-          ).run(
-            run.runId,
-            run.runner,
-            run.workspaceId,
-            run.revisionId,
-            run.snapshotHash,
-            run.mode,
-            run.isolation,
-            run.filtered ? 1 : 0,
-            run.ok ? 1 : 0,
-            run.coverage,
-            run.reason,
-            JSON.stringify(run.selected),
-            run.totalTests,
-            run.passed,
-            run.failed,
-            run.skipped,
-            run.startedAt,
-            run.finishedAt,
-            run.escaped.length > 0 ? JSON.stringify(run.escaped) : null,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)`,
           );
+          const insertShard = db.query(
+            `INSERT INTO shard_runs (run_id, runner, shard_index, shard_count, repo_id, workspace_id, revision_id,
+               snapshot_hash, isolation, files_json, ok, exit_code, cached, saved_ms, timed_out, duration_ms,
+               passed, failed, skipped, flake_status, attempts_json, dispatched_at, ready_at, work_start_at,
+               end_at, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)`,
+          );
+          db.transaction(() => {
+            insertRun.run(
+              run.runId,
+              run.runner,
+              run.repoId,
+              run.workspaceId,
+              run.revisionId,
+              run.snapshotHash,
+              run.mode,
+              run.isolation,
+              run.filtered ? 1 : 0,
+              run.ok ? 1 : 0,
+              run.coverage,
+              run.reason,
+              JSON.stringify(run.selected),
+              run.totalTests,
+              run.passed,
+              run.failed,
+              run.skipped,
+              run.startedAt,
+              run.finishedAt,
+              run.escaped.length > 0 ? JSON.stringify(run.escaped) : null,
+            );
+            for (const s of shards) {
+              insertShard.run(
+                s.runId,
+                s.runner,
+                s.shardIndex,
+                s.shardCount,
+                s.repoId,
+                s.workspaceId,
+                s.revisionId,
+                s.snapshotHash,
+                s.isolation,
+                JSON.stringify(s.files),
+                s.ok ? 1 : 0,
+                s.exitCode,
+                s.cached ? 1 : 0,
+                s.savedMs,
+                s.timedOut ? 1 : 0,
+                s.durationMs,
+                s.passed,
+                s.failed,
+                s.skipped,
+                s.flakeStatus,
+                s.attempts ? JSON.stringify(s.attempts) : null,
+                s.dispatchedAt,
+                s.readyAt,
+                s.workStartAt,
+                s.endAt,
+                s.recordedAt,
+              );
+            }
+          })();
         }),
+
+      shardRunsOf: (runId) =>
+        Effect.sync(() =>
+          (
+            db
+              .query("SELECT * FROM shard_runs WHERE run_id = ?1 ORDER BY runner, shard_index")
+              .all(runId) as Array<ShardRunRow>
+          ).map(rowToShardRun),
+        ),
 
       lastGreenAffectedRun: (revisionId, runner) =>
         Effect.sync(() => {
@@ -1375,7 +1571,8 @@ export const LocalSnapshotStoreLive = Layer.effect(
             return yield* new WorkspaceNotFound({ workspaceId });
           }
           db.query("DELETE FROM green_runs WHERE workspace_id = ?1").run(workspaceId);
-          db.query("DELETE FROM runs WHERE workspace_id = ?1").run(workspaceId);
+          // runs and shard_runs (like flaky_files, file_durations and shard_layouts) are keyed by
+          // repo_id and kept so run and flake history outlive garbage-collected workspaces (D3).
           db.query("DELETE FROM overlays WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM fail_before_memo WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM revisions WHERE workspace_id = ?1").run(workspaceId);
