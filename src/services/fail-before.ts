@@ -4,7 +4,7 @@
  * decides `ok`. See docs/explore/fail-before-pass-after.md.
  */
 import * as Path from "node:path";
-import type { FailBeforeConfidence, TestCaseResult, TestVerdict } from "../schema.ts";
+import type { FailBeforeConfidence, RunnerKind, TestCaseResult, TestVerdict } from "../schema.ts";
 
 const TEST_DIRS = new Set(["test", "tests", "__tests__", "spec", "__mocks__", "fixtures", "__fixtures__", "testdata"]);
 const HELPER = /(?:^|[-_.])(?:test|spec)[-_]?(?:utils?|helpers?|setup|support)\.[^/]+$|^setupTests\.[^/]+$|^conftest\.py$/i;
@@ -45,11 +45,50 @@ const firstLine = (text: string | undefined) => (text ?? "").split("\n")[0]!.tri
 export const UNHANDLED_ERROR = "(unhandled error)";
 
 /**
- * Why bun could not load a test file, from its stderr, or undefined when it does not say.
- * Under the file's own "<file>:" header, bun prints "# Unhandled error between tests", a rule,
- * sometimes the source lines and a caret, then "error: …" or "<ErrorName>: …".
+ * Why a test file could not load on before, from the runner's output, or undefined when it
+ * does not say.
  */
-export const loadErrorOf = (file: string, stderr: string): string | undefined => {
+export const loadErrorOf = (
+  file: string,
+  stderr: string,
+  stdout = "",
+  runner: RunnerKind = "bun",
+): string | undefined => {
+  if (runner === "jest") {
+    const lines = Bun.stripANSI(stderr).split("\n");
+    const isHeader = (line: string) => /^(?:FAIL|PASS)\s+\S/.test(line.trimStart());
+    const start = lines.findIndex((l) => l.trimStart().startsWith(`FAIL ${file}`));
+    if (start < 0) return undefined;
+    const next = lines.findIndex((l, i) => i > start && isHeader(l));
+    const section = lines.slice(start + 1, next < 0 ? undefined : next);
+    const title = section.findIndex((l) => l.includes("Test suite failed to run"));
+    if (title < 0) return undefined;
+    const error = section.slice(title + 1).find((l) => l.trim() !== "" && !/^\s*(?:>?\s*\d+\s*\||at\s)/.test(l));
+    return error?.trim() || undefined;
+  }
+
+  if (runner === "pytest") {
+    const lines = Bun.stripANSI(`${stdout}\n${stderr}`).split("\n");
+    const isHeader = (line: string) => /^_+ .* _+$|^=+ .* =+$/.test(line.trim());
+    const start = lines.findIndex((l) => l.includes(`ERROR collecting ${file}`));
+    if (start < 0) return undefined;
+    const next = lines.findIndex((l, i) => i > start && isHeader(l));
+    const section = lines.slice(start + 1, next < 0 ? undefined : next);
+    const eLine = section.find((l) => /^E\s+\S/.test(l));
+    if (eLine) return eLine.replace(/^E\s+/, "").trim();
+    return section.find((l) => /(?:ImportError|ModuleNotFoundError|SyntaxError)/.test(l))?.trim() || undefined;
+  }
+
+  if (runner === "vitest") {
+    const lines = Bun.stripANSI(stderr).split("\n");
+    const start = lines.findIndex((l) => l.includes(`FAIL  ${file} [`) || l.trim() === `FAIL  ${file}`);
+    if (start < 0) return undefined;
+    const error = lines.slice(start + 1).find((l) => l.trim() !== "");
+    return error?.trim() || undefined;
+  }
+
+  // bun: under the file's own "<file>:" header, bun prints "# Unhandled error between tests",
+  // a rule, sometimes the source lines and a caret, then "error: …" or "<ErrorName>: …".
   // Under GITHUB_ACTIONS the header is "::group::<file>:".
   const lines = Bun.stripANSI(stderr).replace(/^::group::/gm, "").split("\n");
   const isHeader = (line: string) => /^\S.*\.[cm]?[jt]sx?:$/.test(line);
@@ -67,7 +106,7 @@ export const loadErrorOf = (file: string, stderr: string): string | undefined =>
 
 /** The test cannot have run its assertions: the code it calls is not there yet. */
 const MISSING_SYMBOL =
-  /Cannot find module|Cannot find package|not found in module|is not exported|does not provide an export|is not a function|is not defined|is not a constructor|ModuleNotFoundError|ImportError/i;
+  /Cannot find module|Cannot find package|not found in module|is not exported|does not provide an export|is not a function|is not defined|is not a constructor|ModuleNotFoundError|ImportError|module ['"][^'"]+['"] has no attribute/i;
 
 /**
  * Judges one test from its result after the change and on before (signals 1 and 3 of the

@@ -29,6 +29,7 @@ import { moonbitCommand, moonbitManifest, moonbitNoneSupported, moonbitPackages,
 import { elixirCommand, elixirSuite, isElixirTestFile, isMixOutput, mixMatchedNoTests, parseExUnit } from "./elixir.ts";
 import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutput } from "./mojo.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
+import { JEST_JSON_MARKER } from "./test-report.ts";
 import { bloodCommand, bloodMatchedNothing, bloodTestFiles, isBloodRoot, parseBlood } from "./blood.ts";
 import { isLeanTestFile, leanCommand, leanSuite, parseLean } from "./lean.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
@@ -1128,6 +1129,17 @@ const withJunitOnStdout = (cmd: ReadonlyArray<string>, reportArgs: string): Arra
   ...cmd,
 ];
 
+/** Like `withJunitOnStdout`, for Jest's JSON report (its normal summary goes to stderr). */
+const withJestJsonOnStdout = (cmd: ReadonlyArray<string>): Array<string> => [
+  "sh",
+  "-c",
+  `command -v "$1" >/dev/null 2>&1 || { echo "[testfaf] $1 not found: install it to run these tests" >&2; exit 127; }; ` +
+    `f=$(mktemp) || exit 1; "$@" --json --testLocationInResults --outputFile="$f"; code=$?; ` +
+    `if [ -s "$f" ]; then printf '\\n${JEST_JSON_MARKER}\\n'; cat "$f"; fi; rm -f "$f"; exit $code`,
+  "sh",
+  ...cmd,
+];
+
 const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
   rootDir,
   runner,
@@ -1176,7 +1188,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "jest": {
       const cmd = [localBin(rootDir, "jest"), "--runInBand", ...files];
       if (filter) cmd.push("-t", filter);
-      return { cmd, env };
+      return { cmd: withJestJsonOnStdout(cmd), env };
     }
     case "node-test": {
       // Before the files: node hands anything after them to the tests instead.
