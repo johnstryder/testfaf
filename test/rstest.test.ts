@@ -168,8 +168,8 @@ test("follows the test script's flags that choose files", () => {
   expect(run(nested)).toMatchObject({ ...whole, flags: ["--include", "checks/*"] });
   expect(run({ test: "npm run a", a: "npm run test" })).toMatchObject({ files: ["src/a.test.ts"] });
   // What cannot be followed is said, not hidden.
-  expect(run({ test: "rstest run -c $CONFIG" }).reason).toContain("some tests may not run");
-  expect(run({ test: "rstest run && rstest run -c config/all.ts" }).reason).toContain("only the first is run");
+  expect(run({ test: "rstest run -c $CONFIG" }).reason).toContain("Runs will not be green: the `test` script gives rstest a flag with a shell variable");
+  expect(run({ test: "rstest run && rstest run -c config/all.ts" }).reason).toContain("testfaf runs only the first");
   expect(run({ test: "rstest run src && rstest run other" }).reason).not.toContain("only the first");
 });
 
@@ -256,18 +256,19 @@ test("affected follows imports, rstest's own mock helpers, and whole-folder impo
   expect(collectShardClosure(rootDir, [".", "src/a.test.ts"])).toContain("src/b.ts");
 });
 
+const serve = (dataDir: string) => {
+  const web = makeWebHandler({ dataDir, maxConcurrency: 2 });
+  const post = async (path: string, body: unknown) =>
+    (await (
+      await web.handler(
+        new Request(`http://localhost${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+      )
+    ).json()) as any;
+  return { post, stop: () => web.dispose() };
+};
+
 test("a revision stored before every test was found runs them all, and is no longer green", async () => {
   const dataDir = project({});
-  const start = () => {
-    const web = makeWebHandler({ dataDir, maxConcurrency: 2 });
-    const post = async (path: string, body: unknown) =>
-      (await (
-        await web.handler(
-          new Request(`http://localhost${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
-        )
-      ).json()) as any;
-    return { post, stop: () => web.dispose() };
-  };
   // Stands in for rstest: the check fails, and runs when it is named or no file is.
   const fake = `#!/bin/sh
 case "$*" in *price.check*) ;; *.test.ts*) echo "      Tests 1 passed (1)"; exit 0;; esac
@@ -280,7 +281,7 @@ echo "      Tests 1 failed | 1 passed (2)"; exit 1
     "node_modules/.bin/rstest": fake,
   });
   Fs.chmodSync(Path.join(sourceDir, "node_modules/.bin/rstest"), 0o755);
-  const first = start();
+  const first = serve(dataDir);
   const { workspaceId, revisionId, detected } = await first.post("/v0/upload_test", { sourceDir });
   expect(detected.testFiles).toEqual(["checks/price.check.ts", "src/a.test.ts"]);
   await first.stop();
@@ -297,11 +298,42 @@ echo "      Tests 1 failed | 1 passed (2)"; exit 1
   db.exec("PRAGMA user_version = 1");
   db.close();
 
-  const second = start();
+  const second = serve(dataDir);
   const run = await second.post("/v0/run_test", { workspaceId, mode: "affected" });
   expect([run.ok, run.passed, run.failed, run.shards.length]).toEqual([false, 1, 1, 1]);
   await second.stop();
   const after = new Database(Path.join(dataDir, "testfaf.db"));
   expect(after.query("SELECT runner FROM green_runs").all()).toEqual([{ runner: "phpunit" }]);
   after.close();
+});
+
+test("a run is not green when the test script runs tests that testfaf cannot", async () => {
+  const server = serve(project({}));
+  const upload = async (script: string) => {
+    const sourceDir = project({
+      "package.json": pkg({ "@rstest/core": "0.12.6" }, script),
+      "src/a.test.ts": "",
+      "node_modules/.bin/rstest": '#!/bin/sh\necho "      Tests 1 passed (1)"\n',
+    });
+    Fs.chmodSync(Path.join(sourceDir, "node_modules/.bin/rstest"), 0o755);
+    return (await server.post("/v0/upload_test", { sourceDir })).workspaceId as string;
+  };
+  const run = (workspaceId: string, more: object) => server.post("/v0/run_test", { workspaceId, ...more });
+  for (const [script, why] of [
+    ["rstest run && rstest run -c other.config.ts", "more than once"],
+    ["rstest run -c $CONFIG", "shell variable"],
+  ] as const) {
+    const id = await upload(script);
+    // Again as `affected`: the first run must not have proven anything.
+    for (const mode of ["all", "affected"]) {
+      const res = await run(id, { mode });
+      expect([script, mode, res.ok, res.passed, res.failed]).toEqual([script, mode, false, 1, 0]);
+      expect(res.message).toContain(why);
+    }
+    expect((await run(id, { mode: "files", files: ["src/a.test.ts"] })).ok).toBe(true);
+  }
+  for (const script of ["rstest run", "rstest run -c '$literal.ts'", "rstest run --bail $N", "rstest run a && rstest run b"]) {
+    expect([script, (await run(await upload(script), { mode: "all" })).ok]).toEqual([script, true]);
+  }
+  await server.stop();
 });

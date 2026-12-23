@@ -103,7 +103,7 @@ interface ScriptFlags {
   readonly config?: string;
   /** Whether a flag other than `-c` is among them. */
   readonly narrows: boolean;
-  /** Why the script may run tests that `args` does not; null when it doesn't. */
+  /** Why the script may run tests that `args` does not, and what to do; null when it doesn't. Such a run is never green. */
   readonly missed: string | null;
 }
 
@@ -163,10 +163,10 @@ export const rstestScriptFlags = (rootDir: string): ScriptFlags => {
   if (!first) return { args: [], narrows: false, missed: null };
   const { computed, ...flags } = first;
   if (computed) {
-    return { args: [], narrows: false, missed: "its rstest flags hold shell variables, so they are not used and some tests may not run" };
+    return { args: [], narrows: false, missed: "the `test` script gives rstest a flag with a shell variable, which testfaf cannot fill in. Write its value out." };
   }
   const differs = runs.some((r) => JSON.stringify(r.args) !== JSON.stringify(first.args));
-  return { ...flags, missed: differs ? "it runs rstest more than once with different flags, and only the first is run" : null };
+  return { ...flags, missed: differs ? "the `test` script runs rstest more than once with different flags, and testfaf runs only the first. Use one command, for example with `projects` in the config." : null };
 };
 
 const DEFAULT_EXCLUDE = ["**/node_modules/**", "**/dist/**", "**/.{idea,git,cache,output,temp}/**"];

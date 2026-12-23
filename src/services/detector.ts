@@ -611,7 +611,7 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     const { missed } = rstestScriptFlags(rootDir);
     const why =
       (exact ? reason : `${reason}; its settings do not show which files are tests, so rstest picks them, in one shard`) +
-      (missed === null ? "" : `. About the test script: ${missed}`);
+      (missed === null ? "" : `. Runs will not be green: ${missed}`);
     push({
       ...makeSuite("rstest", confidence, why, allFiles, own ? files : files.filter((f) => !isPlaywrightTestFile(f))),
       supportsSharding: exact && rstestMatchesExactly(rootDir),

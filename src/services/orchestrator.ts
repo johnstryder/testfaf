@@ -62,6 +62,7 @@ import {
   vetMutants,
 } from "./mutate.ts";
 import { odinPackagesOf } from "./odin.ts";
+import { rstestScriptFlags } from "./rstest.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 import { filterReplacesFiles } from "./jvm.ts";
@@ -544,7 +545,9 @@ export const TestOrchestratorLive = Layer.effect(
           // green run: a run in which none of them ran proves nothing about the change.
           const noneRan = shardResults.every((s) => s.ok) && passed + failed === 0;
           const failedTests = REPORTS_TESTS.has(runner) ? failedTestsOf(shardResults) : undefined;
-          const ok = shardResults.every((s) => s.ok) && !noneRan;
+          // Tests known to be left out may fail. A run of named files does not claim to cover them.
+          const missed = runner === "rstest" && mode !== "files" ? rstestScriptFlags(rev.rootDir).missed : null;
+          const ok = shardResults.every((s) => s.ok) && !noneRan && missed === null;
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
           // A failed full run proves the revision red, whatever an earlier selection said.
           if (!ok && provesGreen && mode === "all") yield* store.unmarkGreen(rev, runner);
@@ -561,7 +564,9 @@ export const TestOrchestratorLive = Layer.effect(
                         ? `No tests ran: no test matches the filter "${req.filter}".`
                         : "No tests ran: the test files contain no tests.",
                 }
-              : {}),
+              : missed !== null
+                ? { message: `Not green, because some tests may not have run: ${missed}` }
+                : {}),
             passed,
             failed,
             skipped,
