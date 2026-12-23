@@ -5,6 +5,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { STORYBOOK_REPORTER, storyTestFiles } from "./storybook.ts";
+import { isVitestTestFile, VITEST_CONFIG, vitestTestFiles } from "./vitest.ts";
 import { cppCommand } from "./cpp.ts";
 import { isRstestTestFile, parseRstestCounts, RSTEST_CONFIG, rstestArgs, rstestMatchesExactly, rstestScriptFlags, rstestTestFiles } from "./rstest.ts";
 import { parsePhpunitCounts, phpunitCommand, phpunitMatchedNothing } from "./phpunit.ts";
@@ -396,11 +397,14 @@ const discoverTestsForRunner = (
       // Only reached without a cypress.config.*; with one, `cypressSpecs` finds the files.
       return allFiles.filter((f) => /\.cy\.[jt]sx?$/.test(f));
     case "bun":
-    case "vitest":
     case "jest":
     case "node-test":
       return allFiles.filter(
         (f) => isJsTestFile(f) && !isPlaywrightTestFile(f),
+      );
+    case "vitest":
+      return allFiles.filter(
+        (f) => isVitestTestFile(f) && !isPlaywrightTestFile(f),
       );
     case "rstest":
       return allFiles.filter((f) => isRstestTestFile(f) && !isPlaywrightTestFile(f));
@@ -627,9 +631,7 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     });
   };
 
-  const hasRootVitestConfig = allFiles.some((f) =>
-    /^vitest\.config\.(ts|js|mts|mjs|cts|cjs)$/.test(f),
-  );
+  const hasRootVitestConfig = allFiles.some((f) => VITEST_CONFIG.test(f));
   const hasRootJestConfig = allFiles.some((f) =>
     /^jest\.config\.(ts|js|mjs|cjs|json)$/.test(f),
   );
@@ -637,9 +639,16 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     /^playwright\.config\.(ts|js|mjs|cjs)$/.test(f),
   );
 
+  const pushVitest = (confidence: number, reason: string) => {
+    const { files, chosen } = vitestTestFiles(rootDir, allFiles);
+    // Files that look like Playwright's are, unless the project includes them and has no Playwright.
+    const own = chosen && !hasRootPlaywrightConfig && !hasDep(pkg, "@playwright/test");
+    push(makeSuite("vitest", confidence, reason, allFiles, own ? files : files.filter((f) => !isPlaywrightTestFile(f))));
+  };
+
   // 1. Explicit JS/TS root `scripts.test`
   if (testScript.includes("vitest")) {
-    push(makeSuite("vitest", 0.99, "Root package.json scripts.test runs vitest", allFiles));
+    pushVitest(0.99, "Root package.json scripts.test runs vitest");
   } else if (testScript.includes("jest")) {
     push(makeSuite("jest", 0.99, "Root package.json scripts.test runs jest", allFiles));
   } else if (testScript.includes("bun test")) {
@@ -652,13 +661,9 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
 
   // 2. Vitest (config or dep)
   if (!seen.has("vitest") && (hasRootVitestConfig || hasDep(pkg, "vitest"))) {
-    push(
-      makeSuite(
-        "vitest",
-        hasRootVitestConfig ? 0.97 : 0.91,
-        hasRootVitestConfig ? "Found root vitest.config.*" : "Found vitest in package.json",
-        allFiles,
-      ),
+    pushVitest(
+      hasRootVitestConfig ? 0.97 : 0.91,
+      hasRootVitestConfig ? "Found root vitest.config.*" : "Found vitest in package.json",
     );
   }
 
@@ -1095,7 +1100,14 @@ const detectRunnerSync = (
       1,
       "Explicit runner override",
       allFiles,
-      override === "deno" ? denoTestFiles(rootDir, allFiles) : undefined,
+      override === "deno"
+        ? denoTestFiles(rootDir, allFiles)
+        : override === "vitest"
+          ? (() => {
+              const { files, chosen } = vitestTestFiles(rootDir, allFiles);
+              return chosen ? files : files.filter((f) => !isPlaywrightTestFile(f));
+            })()
+          : undefined,
     );
     return {
       ...custom,
