@@ -1,6 +1,6 @@
 # `testfaf` Supported Test Suites, Languages & Snapshot Systems
 
-Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **33 runners** and **polyglot monorepos** out of the box.
+Because every language adapter only needs 4 functions (**detect**, **discover**, **shard command**, **parse counts**) plus a pre-warmed Firecracker rootfs snapshot, `testfaf` supports **34 runners** and **polyglot monorepos** out of the box.
 
 ## 1. Languages & Test Runners
 
