@@ -38,6 +38,8 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
 **Shortcut:** **`send_code_diff`** does steps 2 and 3 in one call: send your `git diff` and get back the new `revisionId` and the result of the tests that diff can affect.
 
 4. **`mutate_diff`** *(once green, before finishing)* — Checks that your tests actually guard your change. It mutates only the JS/TS lines your revision changed and runs the whole suite against each mutant. Each **surviving mutant** is a change to your code that no test notices, usually a missing assertion or a mock standing in for the code under test. Add or tighten tests until the survivors that matter are gone.
+5. **`flake_status`** *(read-only)* — Inspects a repo's flake rate, quarantine state (`none`, `proposed`, or `quarantined`), and recent red-to-green flips, for one test or all tests with flake/quarantine history.
+6. **`propose_quarantine`** *(when a test is flaky)* — Creates a pending quarantine proposal for an admin with your `reason`. Never applies quarantine and never changes `ok`.
 
 ## 3. Exact Payloads (MCP `tools/call` or HTTP `POST /v0/<tool>`)
 
@@ -94,6 +96,27 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
 ```
 *(Mutates the latest revision's changed lines against its parent; pass `revisionId` / `againstRevisionId` to pick others, e.g. the revision before your whole fix attempt. Read `score` and `hunks[].survivors[]`: each has `file`, `line`, `operator`, `original → replacement` and the `mutatedLine`. `timeout` mutants (usually infinite loops) count as caught. If the unmodified revision fails its own tests, `ok` is false and nothing is scored. `operators` narrows the groups: `relational`, `equality`, `arithmetic`, `logical`, `literal`, `statement`.)*
 
+### Inspect flake history (read-only)
+```json
+// POST /v0/flake_status  (or MCP tool: flake_status)
+{
+  "workspaceId": "ws_abc123",
+  "test": "test/ws.test.ts"
+}
+```
+*(Omit `test` to list every test in the repo with flake or quarantine history. Returns `tests[]` with `flakeRate`, `flips`, `runs`, `lastFlipAt`, `quarantineState` (`none`, `proposed`, `quarantined`), `quarantineReason`, `proposedAt`, and `recentFlips[]`. Strictly read-only.)*
+
+### Propose a flaky test for quarantine
+```json
+// POST /v0/propose_quarantine  (or MCP tool: propose_quarantine)
+{
+  "workspaceId": "ws_abc123",
+  "test": "test/ws.test.ts",
+  "reason": "Flipped fail -> pass on identical revision (run_abc123)"
+}
+```
+*(Creates or updates a pending quarantine proposal for an admin and returns `proposalId`, `quarantineState: "proposed"`, and `applied: false`. Proposing quarantine never changes `run_test.ok`.)*
+
 ## 4. Agent Rules of Thumb
 - **Upload once, reuse `workspaceId`:** never re-upload the whole repo between edits; always use `modify_test`.
 - **Iterate with `mode: "affected"`:** skips 95–99% of untouched tests via reverse import graph.
@@ -103,7 +126,7 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
 - **Boundary tests:** a test that reaches the code over the network (HTTP, WebSocket, a client such as `supertest` or `axios`, a `localhost` URL), itself or through a helper only tests use, runs under `affected` whenever any non-test file changed, even if the import graph does not link it to the change. Playwright and Cypress tests always count. If a test reaches the app in a way testfaf cannot see (a server started elsewhere, gRPC, a database), put `// @testfaf-boundary` (or `# @testfaf-boundary` in Python) in the test or its helper.
 - **Apps outside the workspace:** a boundary test's pass is never reused from the cache, because the app it drives may have changed. If that app has a version, pass it as `externalRef` (e.g. its commit SHA): passes are then reused for the same `externalRef` only.
 - **Escapes:** when a `mode: "all"` run fails a file that an earlier green `affected` run of the same revision skipped, that suite's `suites[].escape` names the files and the `affectedRunId`. The `affected` green was wrong for those files, so don't trust a `graph` green for that kind of change. A failed unfiltered `all` run also un-marks the revision green, and later `affected` runs select the escaped files again until a run is green.
-- **Trust `flakeStatus`; do not rerun:** every failing shard has `shards[].flakeStatus` and `shards[].attempts`. When in doubt (a file in the shard flipped before, or passed on the green parent revision), testfaf has already rerun the red up to twice. `failed` (e.g. `["fail","fail","fail"]`) is a real red: fix it. `flaky` (`["fail","pass"]`) failed and then passed on the same content: the shard stays `ok: false`, so report it instead of rerunning or adding skips. `timeout` hit `timeoutMs` and is not rerun.
+- **Trust `flakeStatus`; do not rerun:** every failing shard has `shards[].flakeStatus` and `shards[].attempts`. When in doubt (a file in the shard flipped before, or passed on the green parent revision), testfaf has already rerun the red up to twice. `failed` (e.g. `["fail","fail","fail"]`) is a real red: fix it. `flaky` (`["fail","pass"]`) failed and then passed on the same content: the shard stays `ok: false`, so check `flake_status`, call `propose_quarantine` with the evidence, and report it instead of rerunning or adding skips. `timeout` hit `timeoutMs` and is not rerun.
 - **Test-weakening notes:** `modify_test`, `send_code_diff` and `mode: "all"` runs may carry `integrity.notes[]`: a test skipped or no longer found, a test file deleted, fewer tests or assertions, more skipped or fewer run than at the last green revision, a `filter` on the final run, and `red_to_green_test_only` (a run failed, then only test files changed, and now it passes). They never change `ok`. If a note fires, fix the code rather than the test, or say why the test change is intended.
 - **Fail-before (bun):** when a run includes test files you added or changed since the last green revision, and source changed too, those tests also run on the last green revision's source. `failBefore.tests[]` labels each one: `fails_correctly` (an assertion fails without your change, so the test guards it), `passes_on_both` (it would pass without your change too), `fails_wrong_reason`, `errors_on_before`, `fails_after` or `flaky_on_before`, with a `reason`. It is information only: it never changes `ok`.
 - **Read structured failures:** start from `failedTests` (ids like `test/refund.test.ts::refund > caps at the total`; bun, vitest, pytest, rstest and maestro). `shards[].tests` has each test's `kind`, `message` and `line`. Otherwise inspect `shards[].ok`, `shards[].failed`, and `shards[].stderr` to fix failing assertions, then loop `modify_test` → `run_test`. No `failedTests` means the names are not known, not that nothing failed.

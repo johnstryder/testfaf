@@ -15,9 +15,13 @@ import {
   WorkspaceNotFound,
 } from "../errors.ts";
 import type {
+  AttemptOutcome,
   DetectedRunner,
   DetectedSuite,
+  FlakeFlip,
+  FlakeStatusEntry,
   IsolationMode,
+  QuarantineState,
   RunMode,
   RunnerKind,
   SelectionCoverage,
@@ -212,7 +216,41 @@ export interface SnapshotStoreService {
     repoId: string,
     runner: RunnerKind,
     files: ReadonlyArray<string>,
+    meta?: {
+      readonly runId: string;
+      readonly revisionId: string;
+      readonly snapshotHash: string;
+      readonly attempts: ReadonlyArray<AttemptOutcome>;
+    },
   ) => Effect.Effect<void>;
+
+  /** Increments executed run counts for each file in `files` under `(repoId, runner)`. */
+  readonly recordFileRuns: (
+    repoId: string,
+    runner: RunnerKind,
+    files: ReadonlyArray<string>,
+  ) => Effect.Effect<void>;
+
+  /** Read-only flake rate, quarantine state, and recent flips for a repo (optionally one file/runner). */
+  readonly getFlakeStatus: (opts: {
+    readonly repoId: string;
+    readonly file?: string;
+    readonly runner?: RunnerKind;
+    readonly defaultRunner?: RunnerKind;
+  }) => Effect.Effect<Array<FlakeStatusEntry>>;
+
+  /** Creates or updates a pending quarantine proposal for an admin; never applies quarantine. */
+  readonly proposeQuarantine: (opts: {
+    readonly repoId: string;
+    readonly runner: RunnerKind;
+    readonly file: string;
+    readonly reason: string;
+  }) => Effect.Effect<{
+    readonly proposalId: string;
+    readonly quarantineState: QuarantineState;
+    readonly reason: string;
+    readonly createdAt: string;
+  }>;
 
   /** Appends one suite's part of a `run_test` call to the `runs` log. */
   readonly recordRun: (run: RunRecord) => Effect.Effect<void>;
@@ -644,6 +682,44 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       file TEXT NOT NULL,
       flips INTEGER NOT NULL,
       last_flip_at TEXT NOT NULL,
+      PRIMARY KEY (repo_id, runner, file)
+    );
+
+    -- Individual red-to-green flip events, per repoId so recent flips outlive workspaces.
+    CREATE TABLE IF NOT EXISTS flake_flips (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repo_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      revision_id TEXT NOT NULL,
+      snapshot_hash TEXT NOT NULL,
+      attempts_json TEXT NOT NULL,
+      flipped_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_flake_flips_repo
+      ON flake_flips(repo_id, file, flipped_at);
+
+    -- Executed run counts per file, for computing flake rate across uploads.
+    CREATE TABLE IF NOT EXISTS file_run_counts (
+      repo_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      runs INTEGER NOT NULL,
+      PRIMARY KEY (repo_id, runner, file)
+    );
+
+    -- Quarantine proposals and active quarantines, keyed by repoId so they outlive workspaces.
+    CREATE TABLE IF NOT EXISTS quarantine_entries (
+      id TEXT NOT NULL,
+      repo_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      state TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      proposed_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
       PRIMARY KEY (repo_id, runner, file)
     );
 
@@ -1231,16 +1307,179 @@ export const LocalSnapshotStoreLive = Layer.effect(
           return new Set(files.filter((f) => known.get(repoId, runner, f) !== null));
         }),
 
-      recordFlip: (repoId, runner, files) =>
+      recordFlip: (repoId, runner, files, meta) =>
         Effect.sync(() => {
           const at = new Date().toISOString();
           const flip = db.query(
             `INSERT INTO flaky_files (repo_id, runner, file, flips, last_flip_at) VALUES (?1, ?2, ?3, 1, ?4)
              ON CONFLICT (repo_id, runner, file) DO UPDATE SET flips = flips + 1, last_flip_at = ?4`,
           );
+          const event = db.query(
+            `INSERT INTO flake_flips (repo_id, runner, file, run_id, revision_id, snapshot_hash, attempts_json, flipped_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+          );
           db.transaction(() => {
-            for (const file of files) flip.run(repoId, runner, file, at);
+            for (const file of files) {
+              flip.run(repoId, runner, file, at);
+              if (meta) {
+                event.run(
+                  repoId,
+                  runner,
+                  file,
+                  meta.runId,
+                  meta.revisionId,
+                  meta.snapshotHash,
+                  JSON.stringify(meta.attempts),
+                  at,
+                );
+              }
+            }
           })();
+        }),
+
+      recordFileRuns: (repoId, runner, files) =>
+        Effect.sync(() => {
+          const inc = db.query(
+            `INSERT INTO file_run_counts (repo_id, runner, file, runs) VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT (repo_id, runner, file) DO UPDATE SET runs = runs + 1`,
+          );
+          db.transaction(() => {
+            for (const file of files) inc.run(repoId, runner, file);
+          })();
+        }),
+
+      getFlakeStatus: ({ repoId, file, runner, defaultRunner }) =>
+        Effect.sync(() => {
+          const flakyRows = (
+            file !== undefined
+              ? runner !== undefined
+                ? db.query("SELECT runner, file, flips, last_flip_at FROM flaky_files WHERE repo_id = ?1 AND file = ?2 AND runner = ?3").all(repoId, file, runner)
+                : db.query("SELECT runner, file, flips, last_flip_at FROM flaky_files WHERE repo_id = ?1 AND file = ?2").all(repoId, file)
+              : runner !== undefined
+                ? db.query("SELECT runner, file, flips, last_flip_at FROM flaky_files WHERE repo_id = ?1 AND runner = ?2").all(repoId, runner)
+                : db.query("SELECT runner, file, flips, last_flip_at FROM flaky_files WHERE repo_id = ?1").all(repoId)
+          ) as Array<{ runner: RunnerKind; file: string; flips: number; last_flip_at: string }>;
+
+          const quarantineRows = (
+            file !== undefined
+              ? runner !== undefined
+                ? db.query("SELECT runner, file, state, reason, proposed_at FROM quarantine_entries WHERE repo_id = ?1 AND file = ?2 AND runner = ?3").all(repoId, file, runner)
+                : db.query("SELECT runner, file, state, reason, proposed_at FROM quarantine_entries WHERE repo_id = ?1 AND file = ?2").all(repoId, file)
+              : runner !== undefined
+                ? db.query("SELECT runner, file, state, reason, proposed_at FROM quarantine_entries WHERE repo_id = ?1 AND runner = ?2").all(repoId, runner)
+                : db.query("SELECT runner, file, state, reason, proposed_at FROM quarantine_entries WHERE repo_id = ?1").all(repoId)
+          ) as Array<{ runner: RunnerKind; file: string; state: QuarantineState; reason: string; proposed_at: string }>;
+
+          const runCountQuery = db.query(
+            "SELECT runs FROM file_run_counts WHERE repo_id = ?1 AND runner = ?2 AND file = ?3",
+          );
+          const recentFlipsQuery = db.query(
+            `SELECT run_id, revision_id, snapshot_hash, runner, attempts_json, flipped_at
+             FROM flake_flips
+             WHERE repo_id = ?1 AND runner = ?2 AND file = ?3
+             ORDER BY flipped_at DESC, id DESC
+             LIMIT 20`,
+          );
+
+          const keyOf = (r: RunnerKind, f: string) => `${r}\0${f}`;
+          const flakyByKey = new Map(flakyRows.map((r) => [keyOf(r.runner, r.file), r]));
+          const quarantineByKey = new Map(quarantineRows.map((r) => [keyOf(r.runner, r.file), r]));
+          const keys = new Map<string, { runner: RunnerKind; file: string }>();
+          for (const r of flakyRows) keys.set(keyOf(r.runner, r.file), { runner: r.runner, file: r.file });
+          for (const r of quarantineRows) keys.set(keyOf(r.runner, r.file), { runner: r.runner, file: r.file });
+
+          if (file !== undefined && keys.size === 0) {
+            const resolvedRunner = runner ?? defaultRunner;
+            if (resolvedRunner !== undefined) {
+              keys.set(keyOf(resolvedRunner, file), { runner: resolvedRunner, file });
+            }
+          }
+
+          const entries: Array<FlakeStatusEntry> = [];
+          for (const [k, { runner: r, file: f }] of keys) {
+            const flaky = flakyByKey.get(k);
+            const q = quarantineByKey.get(k);
+            const countRow = runCountQuery.get(repoId, r, f) as { runs: number } | null;
+            const flips = flaky?.flips ?? 0;
+            const runs = Math.max(countRow?.runs ?? 0, flips);
+            const flakeRate = flips === 0 || runs === 0 ? 0 : flips / runs;
+            const flipRows = recentFlipsQuery.all(repoId, r, f) as Array<{
+              run_id: string;
+              revision_id: string;
+              snapshot_hash: string;
+              runner: RunnerKind;
+              attempts_json: string;
+              flipped_at: string;
+            }>;
+            const recentFlips: Array<FlakeFlip> = flipRows.map((row) => ({
+              runId: row.run_id,
+              revisionId: row.revision_id,
+              snapshotHash: row.snapshot_hash,
+              runner: row.runner,
+              attempts: JSON.parse(row.attempts_json) as Array<AttemptOutcome>,
+              flippedAt: row.flipped_at,
+            }));
+            entries.push({
+              test: f,
+              runner: r,
+              flakeRate,
+              flips,
+              runs,
+              ...(flaky ? { lastFlipAt: flaky.last_flip_at } : {}),
+              quarantineState: q?.state ?? "none",
+              ...(q ? { quarantineReason: q.reason, proposedAt: q.proposed_at } : {}),
+              recentFlips,
+            });
+          }
+
+          entries.sort((a, b) => b.flips - a.flips || a.test.localeCompare(b.test) || a.runner.localeCompare(b.runner));
+          return entries;
+        }),
+
+      proposeQuarantine: ({ repoId, runner, file, reason }) =>
+        Effect.sync(() => {
+          const now = new Date().toISOString();
+          const existing = db
+            .query("SELECT id, state, reason, proposed_at FROM quarantine_entries WHERE repo_id = ?1 AND runner = ?2 AND file = ?3")
+            .get(repoId, runner, file) as {
+            id: string;
+            state: QuarantineState;
+            reason: string;
+            proposed_at: string;
+          } | null;
+
+          if (existing?.state === "quarantined") {
+            return {
+              proposalId: existing.id,
+              quarantineState: "quarantined" as const,
+              reason: existing.reason,
+              createdAt: existing.proposed_at,
+            };
+          }
+
+          if (existing) {
+            db.query(
+              "UPDATE quarantine_entries SET reason = ?1, updated_at = ?2 WHERE repo_id = ?3 AND runner = ?4 AND file = ?5",
+            ).run(reason, now, repoId, runner, file);
+            return {
+              proposalId: existing.id,
+              quarantineState: "proposed" as const,
+              reason,
+              createdAt: existing.proposed_at,
+            };
+          }
+
+          const id = `qp_${Crypto.randomBytes(6).toString("hex")}`;
+          db.query(
+            `INSERT INTO quarantine_entries (id, repo_id, runner, file, state, reason, proposed_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'proposed', ?5, ?6, ?6)`,
+          ).run(id, repoId, runner, file, reason, now);
+          return {
+            proposalId: id,
+            quarantineState: "proposed" as const,
+            reason,
+            createdAt: now,
+          };
         }),
 
       recordRun: (run) =>
