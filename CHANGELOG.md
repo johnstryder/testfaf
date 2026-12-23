@@ -14,7 +14,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Immutable revisions: every edit forks a new revision as a hardlink/reflink clone, and the base is never touched.
 - Sharded runs in `all`, `affected` (reverse import-graph selection) and explicit `files` modes, with a content-addressed SQLite shard cache.
 - Pluggable isolation backends: `process`, `namespace` (Linux PID/mount namespaces) and `firecracker` (KVM microVM RAM snapshots).
-- Language adapters for 33 runners: `bun`, `vitest`, `jest`, `node-test`, `playwright`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`, `cypress`, `minitest`, `deno`, `odin-test`, `gleam`, `roc-test`, `dart-test`, `flutter-test`, `moonbit`, `swift-test`, `exunit`, `mojo`, `maestro`, `pest`, `rstest` and `tunit`.
+- Language adapters for 33 runners: `bun`, `vitest`, `jest`, `node-test`, `playwright`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`, `cypress`, `minitest`, `deno`, `odin-test`, `gleam`, `roc-test`, `dart-test`, `flutter-test`, `moonbit`, `swift-test`, `exunit`, `mojo`, `maestro`, `pest`, `rstest`, `tunit` and `lean`.
 - `minitest` runner for Ruby: `bin/rails test` in Rails apps (system tests left out, one shard because the tests share a database), and file-level sharding everywhere else.
 - Dart (`dart-test`) and Flutter (`flutter-test`) adapters for the package in the top folder. Packages are resolved once per revision. Dart shards by file; Flutter runs as one shard with `-j`.
 - `moonbit` runner (`moon test`): sharded by package, for single modules and `moon.work` workspaces.
@@ -41,6 +41,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Storybook stories run as tests under the `vitest` runner when the project uses `@storybook/addon-vitest`: discovery from the Storybook config, sharding, `affected` and per-test results.
 - `run_test` reports `failedTests`, the ids of the tests that failed, on the run and on each suite. vitest and pytest now write per-test results to `shards[].tests` too, as bun already did, so they show up there as well.
 - `rstest` runner ([Rstest](https://rstest.rs), `@rstest/core` 0.9 or later): detection, per-test results and `affected` selection. Sharded by test file from Rstest 0.12, which can match a file exactly; older versions run as one shard.
+- `lean` runner for Lean 4 projects built with Lake. `lake test` runs once when the lakefile names a test driver; otherwise each test file is checked with `lake lean`, sharded by file, and its `main` is run if it has one. A file that uses `sorry` counts as skipped. Each revision has its own `.lake/build`, and links the packages in `.lake/packages`.
 - `mojo` runner: `test_*.mojo` and `*_test.mojo` files, each run with `mojo run`, sharded by file. It uses the Mojo in the project's `.pixi` or `.venv` before one on `PATH`, and the import folders its pixi tasks pass with `-I`. A `.pixi` folder is now linked into revisions, as `.venv` is.
 - `cypress` runner: end-to-end and component tests from `cypress.config.*`, sharded by spec file, without Cypress Cloud.
 - `deno` runner: Deno's built-in `deno test`, sharded by test file, with the flags and permissions of the project's own `test` task or `test.permissions`.
@@ -61,6 +62,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 
 - **PHPUnit before 10.4, and Pest 2 before 2.21,** ran only the first file of each shard and still passed, so failures in the other files went unseen. Every file now runs once. `phpunit` and `pest` passes cached before this fix, and revisions they marked green, are not reused. `phpunit` counts now include errors, skipped and incomplete tests.
 - On PHPUnit 12 and later, a name filter that matches nothing in one shard no longer fails the run.
+- vitest runs each test file in one shard only. It matches the files on its command line as substrings, so the shard given `a.test.ts` also ran `src/a.test.ts`, which inflated counts and could put a failure on the wrong shard. Naming a file in `files` mode now runs just that file too.
 - Kotest projects run under `gradle` and `maven`: every spec class in a file is run once, and no shard fails because its files hold only helpers. For every Gradle and Maven project, shards now build in separate copies instead of one shared folder, counts are exact without any test logging set up, and a run with a name filter uses one shard, so no test runs twice. Kotlin Multiplatform projects (`jvmTest`, `commonTest`) are not supported yet.
 - A filtered `bun` run is no longer red when `FORCE_COLOR` makes bun color its output.
 - Fail-before says why a test file did not load when the error is not a plain `error:` line (such as the `SyntaxError` for a missing export), when bun colors its output, and on bun 1.5.

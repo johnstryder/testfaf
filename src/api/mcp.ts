@@ -81,6 +81,7 @@ const MCP_TOOLS = [
             "moonbit",
             "exunit",
             "mojo",
+            "lean",
           ],
         },
       },

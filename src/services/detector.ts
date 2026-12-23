@@ -29,6 +29,7 @@ import { moonbitCommand, moonbitManifest, moonbitNoneSupported, moonbitPackages,
 import { elixirCommand, elixirSuite, isElixirTestFile, isMixOutput, mixMatchedNoTests, parseExUnit } from "./elixir.ts";
 import { declaresMojo, isMojoTestFile, mojoCommand, mojoTestFiles, parseMojoOutput } from "./mojo.ts";
 import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
+import { isLeanTestFile, leanCommand, leanSuite, parseLean } from "./lean.ts";
 import { gradleTestPatterns, jvmCommand, mavenTestPatterns, parseJvmCounts } from "./jvm.ts";
 
 export interface ShardCommand {
@@ -165,6 +166,7 @@ const IGNORED_DIRS = new Set([
   "target",
   ".gradle",
   ".build",
+  ".lake",
   "bin",
   "obj",
   "vendor",
@@ -455,6 +457,8 @@ const discoverTestsForRunner = (
       return allFiles.filter((f) => /^test\/.*_test\.dart$/.test(f));
     case "exunit":
       return allFiles.filter((f) => isElixirTestFile(f) && !isMixOutput(f));
+    case "lean":
+      return allFiles.filter(isLeanTestFile);
   }
 };
 
@@ -462,6 +466,14 @@ const localBin = (rootDir: string, bin: string): string => {
   const candidate = Path.join(rootDir, "node_modules", ".bin", bin);
   return Fs.existsSync(candidate) ? candidate : bin;
 };
+
+/**
+ * Makes vitest run only the files named, not every path that contains one. Passed inline rather
+ * than by path, so it also loads where testfaf's own files are not, as in a remote sandbox.
+ */
+const VITEST_EXACT_FILES = `data:text/javascript,${encodeURIComponent(
+  Fs.readFileSync(Path.join(import.meta.dir, "vitest-exact-files.mjs"), "utf-8"),
+)}`;
 
 const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>): boolean =>
   kind !== "cargo-test" &&
@@ -547,6 +559,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "moon test <shard-pkgs>";
     case "exunit":
       return "mix test <shard-files>";
+    case "lean":
+      return "lake lean <each-shard-file>";
   }
 };
 
@@ -989,6 +1003,10 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
     );
   }
 
+  // Lean 4 / Lake
+  const lean = leanSuite(rootDir, allFiles);
+  if (lean) push({ ...makeSuite("lean", lean.testFiles.length > 0 ? 0.95 : 0.8, lean.reason, allFiles), ...lean });
+
   // Sort by highest confidence first, breaking ties by more discovered test files
   suites.sort((a, b) => {
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -1114,6 +1132,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "vitest": {
       // The default reporter prints each file's time, even when vitest thinks an agent is reading.
       const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", "--reporter=default", ...files];
+      if (files.length > 0) cmd.push(`--reporter=${VITEST_EXACT_FILES}`);
       if (files.some(isStoryFile)) cmd.push(`--reporter=${STORYBOOK_REPORTER}`);
       if (filter) cmd.push("-t", filter);
       // A second reporter: the default one still prints the per-file times.
@@ -1281,6 +1300,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       const { supportsSharding } = elixirSuite([], (f) => readText(Path.join(rootDir, f)));
       return { cmd: elixirCommand(supportsSharding ? files : [], filter), env };
     }
+    case "lean":
+      return { cmd: leanCommand({ rootDir, files, allFiles, filter }), env };
   }
 };
 
@@ -1291,6 +1312,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   exitCode,
 ) => {
   if (runner === "mojo") return parseMojoOutput(Bun.stripANSI(stdout), Bun.stripANSI(stderr), exitCode);
+  if (runner === "lean") return parseLean(Bun.stripANSI(stdout), Bun.stripANSI(stderr), exitCode);
 
   const combined = Bun.stripANSI(`${stdout}\n${stderr}`);
 

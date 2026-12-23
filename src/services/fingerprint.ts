@@ -55,6 +55,8 @@ export const computeSnapshotHash = (
     for (const entry of sorted(dir)) {
       const abs = Path.join(dir, entry.name);
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      // Lake checks these against the sources by hash, and a run adds to them.
+      if (relDir.split("/").pop() === ".lake" && (entry.name === "build" || entry.name === "config")) continue;
       if (entry.isDirectory()) {
         add(hasher, "dir");
         add(hasher, rel);

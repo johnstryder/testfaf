@@ -170,4 +170,66 @@ describe("a run tests your edit", () => {
     await post("/v0/modify_test", { workspaceId, files: { "src/pkg/__init__.py": "v = 2\n" } });
     expect((await post("/v0/run_test", { workspaceId })).ok).toBe(false);
   });
+
+  test("a patch that deletes or renames a file records the removed path in deletedFiles", async () => {
+    const root = tempDir();
+    write(root, {
+      "a.test.ts": `import { expect, test } from "bun:test"; test("t", () => expect(1).toBe(1));\n`,
+      "obsolete.test.ts": `import { expect, test } from "bun:test"; test("old", () => expect(1).toBe(1));\n`,
+      "old-name.ts": "export const value = 1;\n",
+    });
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", { sourceDir: root });
+
+    const deletePatch = [
+      "diff --git a/obsolete.test.ts b/obsolete.test.ts",
+      "deleted file mode 100644",
+      "--- a/obsolete.test.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      `-import { expect, test } from "bun:test"; test("old", () => expect(1).toBe(1));`,
+      "",
+    ].join("\n");
+    const afterDelete = await post("/v0/modify_test", { workspaceId, patch: deletePatch });
+    expect(afterDelete.deletedFiles).toEqual(["obsolete.test.ts"]);
+    expect(afterDelete.changedFiles).toContain("obsolete.test.ts");
+
+    const renamePatch = [
+      "diff --git a/old-name.ts b/new-name.ts",
+      "similarity index 100%",
+      "rename from old-name.ts",
+      "rename to new-name.ts",
+      "",
+    ].join("\n");
+    const afterRename = await post("/v0/modify_test", { workspaceId, patch: renamePatch });
+    expect(afterRename.deletedFiles).toEqual(["old-name.ts"]);
+    expect(afterRename.changedFiles).toEqual(["new-name.ts", "old-name.ts"]);
+  });
+
+  test("a file deleted by the patch and written again by files is not in deletedFiles", async () => {
+    const root = tempDir();
+    write(root, {
+      "a.test.ts": `import { expect, test } from "bun:test"; test("t", () => expect(1).toBe(1));\n`,
+      "value.ts": "export const value = 1;\n",
+    });
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", { sourceDir: root });
+
+    const patch = [
+      "diff --git a/value.ts b/value.ts",
+      "deleted file mode 100644",
+      "--- a/value.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-export const value = 1;",
+      "",
+    ].join("\n");
+    const res = await post("/v0/modify_test", {
+      workspaceId,
+      patch,
+      files: { "value.ts": "export const value = 2;\n" },
+    });
+    expect(res.deletedFiles).toEqual([]);
+    expect(res.changedFiles).toEqual(["value.ts"]);
+  });
 });
