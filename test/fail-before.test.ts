@@ -2,7 +2,14 @@ import { afterAll, describe, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { classifyTest, loadErrorOf, splitDelta } from "../src/services/fail-before.ts";
+import {
+  classifyTest,
+  diffHunks,
+  filterTouchedTests,
+  loadErrorOf,
+  parseJsTestRanges,
+  splitDelta,
+} from "../src/services/fail-before.ts";
 import { extractJunit, parseJunit } from "../src/services/test-report.ts";
 import { makeWebHandler } from "../src/server.ts";
 
@@ -373,5 +380,195 @@ describe("fail-before on run_test", () => {
     });
     const r = await post("/v0/run_test", { workspaceId });
     expect(verdicts(r)).toEqual({ "test/ready.test.ts::is ready": "flaky_on_before" });
+  });
+
+  test("judges only the edited test in a changed file and leaves untouched tests out", async () => {
+    const initialTest = [
+      `import { expect, test } from "bun:test";`,
+      `import { label, refund } from "../src/refund";`,
+      ``,
+      `test("keeps the label", () => {`,
+      `  expect(label()).toBe("Refund");`,
+      `});`,
+      ``,
+      `test("refunds the amount", () => {`,
+      `  expect(refund(10, 4)).toBe(4);`,
+      `});`,
+      ``,
+    ].join("\n");
+    const { workspaceId } = await uploadGreen({ "test/refund.test.ts": initialTest });
+    const editedTest = [
+      `import { expect, test } from "bun:test";`,
+      `import { label, refund } from "../src/refund";`,
+      ``,
+      `test("keeps the label", () => {`,
+      `  expect(label()).toBe("Refund");`,
+      `});`,
+      ``,
+      `test("refunds the amount", () => {`,
+      `  expect(refund(10, 4)).toBe(4);`,
+      `  expect(refund(10, 40)).toBe(10);`,
+      `});`,
+      ``,
+    ].join("\n");
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/refund.ts": FIXED, "test/refund.test.ts": editedTest },
+    });
+    const r = await post("/v0/run_test", { workspaceId });
+    expect(r.ok).toBe(true);
+    expect(verdicts(r)).toEqual({
+      "test/refund.test.ts::refunds the amount": "fails_correctly",
+    });
+  });
+
+  test("leaves untouched tests out even when a new test shifts their line numbers", async () => {
+    const { workspaceId } = await uploadGreen();
+    const withNewTestAbove = [
+      `import { expect, test } from "bun:test";`,
+      `import { refund } from "../src/refund";`,
+      `test("caps the refund at the total", () => {`,
+      `  expect(refund(10, 40)).toBe(10);`,
+      `});`,
+      `test("refunds the amount", () => expect(refund(10, 4)).toBe(4));`,
+      ``,
+    ].join("\n");
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/refund.ts": FIXED, "test/refund.test.ts": withNewTestAbove },
+    });
+    const r = await post("/v0/run_test", { workspaceId });
+    expect(r.ok).toBe(true);
+    expect(verdicts(r)).toEqual({
+      "test/refund.test.ts::caps the refund at the total": "fails_correctly",
+    });
+  });
+
+  test("skips running before when a changed test file only edited outside test bodies", async () => {
+    const { workspaceId } = await uploadGreen();
+    const commentOnly = `// unrelated comment\n${OLD_TEST}`;
+    await post("/v0/modify_test", {
+      workspaceId,
+      files: { "src/refund.ts": FIXED, "test/refund.test.ts": commentOnly },
+    });
+    const r = await post("/v0/run_test", { workspaceId });
+    expect(r.ok).toBe(true);
+    expect(r.failBefore.tests).toEqual([]);
+  });
+});
+
+describe("diff-hunk scoping for changed test files", () => {
+  const tc = (file: string, name: string, line?: number) => ({
+    id: `${file}::${name}`,
+    file,
+    name,
+    status: "passed" as const,
+    ...(line !== undefined ? { line } : {}),
+  });
+
+  test("parses JS/TS test ranges across describe blocks, modifiers and test.each", () => {
+    const src = [
+      `import { describe, expect, it, test } from "bun:test";`, // 1
+      `test("single", () => expect(1).toBe(1));`, // 2
+      `describe("outer", () => {`, // 3
+      `  it.only("multi", () => {`, // 4
+      `    expect(2).toBe(2);`, // 5
+      `  });`, // 6
+      `  test.each([1, 2])("case %i", (n) => {`, // 7
+      `    expect(n).toBeGreaterThan(0);`, // 8
+      `  });`, // 9
+      `});`, // 10
+    ].join("\n");
+    expect(parseJsTestRanges(src)).toEqual([
+      { name: "single", startLine: 2, endLine: 2 },
+      { name: "outer > multi", startLine: 4, endLine: 6 },
+      { name: "outer > case %i", startLine: 7, endLine: 9 },
+    ]);
+  });
+
+  test("detects pure deletions inside a test body without flagging adjacent untouched tests", () => {
+    const before = [
+      `test("first", () => {`, // 1
+      `  expect(1).toBe(1);`, // 2
+      `});`, // 3
+      `test("edited", () => {`, // 4
+      `  const unused = 1;`, // 5 (deleted)
+      `  expect(2).toBe(2);`, // 6
+      `});`, // 7
+      `test("last", () => {`, // 8
+      `  expect(3).toBe(3);`, // 9
+      `});`, // 10
+    ].join("\n");
+    const after = [
+      `test("first", () => {`, // 1
+      `  expect(1).toBe(1);`, // 2
+      `});`, // 3
+      `test("edited", () => {`, // 4
+      `  expect(2).toBe(2);`, // 5
+      `});`, // 6
+      `test("last", () => {`, // 7
+      `  expect(3).toBe(3);`, // 8
+      `});`, // 9
+    ].join("\n");
+    expect(diffHunks(before, after)).toEqual({ hunks: [], deletions: [4] });
+    const kept = filterTouchedTests({
+      file: "test/a.test.ts",
+      before,
+      after,
+      tests: [
+        tc("test/a.test.ts", "first", 1),
+        tc("test/a.test.ts", "edited", 4),
+        tc("test/a.test.ts", "last", 7),
+      ],
+    });
+    expect(kept.map((t) => t.name)).toEqual(["edited"]);
+  });
+
+  test("does not flag neighbours when a test between them is deleted", () => {
+    const before = [
+      `test("first", () => {`,
+      `  expect(1).toBe(1);`,
+      `});`,
+      `test("removed", () => {`,
+      `  expect(2).toBe(2);`,
+      `});`,
+      `test("last", () => {`,
+      `  expect(3).toBe(3);`,
+      `});`,
+    ].join("\n");
+    const after = [
+      `test("first", () => {`,
+      `  expect(1).toBe(1);`,
+      `});`,
+      `test("last", () => {`,
+      `  expect(3).toBe(3);`,
+      `});`,
+    ].join("\n");
+    const kept = filterTouchedTests({
+      file: "test/a.test.ts",
+      before,
+      after,
+      tests: [tc("test/a.test.ts", "first", 1), tc("test/a.test.ts", "last", 4)],
+    });
+    expect(kept).toEqual([]);
+  });
+
+  test("matches failing frames inside a test body and falls back to name or keep-all", () => {
+    const before = `test("a", () => {\n  expect(1).toBe(1);\n});\ntest("b", () => {\n  expect(2).toBe(2);\n});\n`;
+    const after = `test("a", () => {\n  expect(1).toBe(2);\n});\ntest("b", () => {\n  expect(2).toBe(2);\n});\n`;
+    const kept = filterTouchedTests({
+      file: "test/a.test.ts",
+      before,
+      after,
+      tests: [
+        // Line 2 is inside test "a" (lines 1-3), as when a failure frame replaces the start line.
+        tc("test/a.test.ts", "a", 2),
+        // No line reported: falls back to matching by static name.
+        tc("test/a.test.ts", "b"),
+        // Dynamic test with no matching range: kept rather than dropped.
+        tc("test/a.test.ts", "dynamic"),
+      ],
+    });
+    expect(kept.map((t) => t.name)).toEqual(["a", "dynamic"]);
   });
 });
