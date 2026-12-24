@@ -128,3 +128,93 @@ test("MCP send_code_diff applies the diff and returns the run", async () => {
   });
   expect(bad.isError).toBe(true);
 });
+
+test("integrity is included whenever a diff touches test or test-config files, and omitted for source-only diffs", async () => {
+  const { workspaceId, revisionId } = await greenWorkspace();
+
+  // Source-only diff: no integrity block.
+  const srcOnly = await post("/v0/send_code_diff", { workspaceId, diff: brokenAdd });
+  expect(srcOnly.integrity).toBeUndefined();
+
+  // Diff that touches a test file without weakening it: integrity is present with empty notes.
+  const cleanTestDiff = diffOf(
+    "test/mul.test.ts",
+    `test("mul", () => expect(mul(2, 3)).toBe(6));`,
+    `test("mul", () => { expect(mul(2, 3)).toBe(6); expect(mul(3, 3)).toBe(9); });`,
+  ).replace("@@ -1 +1 @@", "@@ -3 +3 @@");
+  const cleanTest = await post("/v0/send_code_diff", {
+    workspaceId,
+    baseRevisionId: revisionId,
+    diff: cleanTestDiff,
+  });
+  expect(cleanTest.ok).toBe(true);
+  expect(cleanTest.integrity).toEqual({
+    baseRevisionId: revisionId,
+    notes: [],
+  });
+
+  // Diff that touches a test-config file: integrity is present with empty notes.
+  const configDiff =
+    `diff --git a/bunfig.toml b/bunfig.toml\nnew file mode 100644\n--- /dev/null\n+++ b/bunfig.toml\n@@ -0,0 +1,2 @@\n+[test]\n+timeout = 5000\n`;
+  const configRes = await post("/v0/send_code_diff", {
+    workspaceId,
+    baseRevisionId: cleanTest.revisionId,
+    diff: configDiff,
+  });
+  expect(configRes.ok).toBe(true);
+  expect(configRes.integrity).toEqual({
+    baseRevisionId: cleanTest.revisionId,
+    notes: [],
+  });
+
+  // Diff that weakens a test (disables it): integrity is present with the finding, advisory only.
+  const weakenDiff = diffOf(
+    "test/add.test.ts",
+    `test("add", () => expect(add(2, 3)).toBe(5));`,
+    `test.skip("add", () => expect(add(2, 3)).toBe(5));`,
+  ).replace("@@ -1 +1 @@", "@@ -3 +3 @@");
+  const weakened = await post("/v0/send_code_diff", {
+    workspaceId,
+    baseRevisionId: configRes.revisionId,
+    diff: weakenDiff,
+  });
+  expect(weakened.integrity).toEqual({
+    baseRevisionId: configRes.revisionId,
+    notes: [
+      {
+        code: "tests_disabled",
+        pattern: "D",
+        file: "test/add.test.ts",
+        before: 0,
+        after: 1,
+        message: expect.stringContaining("test/add.test.ts"),
+      },
+    ],
+  });
+
+  // Diff that weakens a test by dropping an assertion while staying green: ok remains true (advisory).
+  const dropAssertionDiff = diffOf(
+    "test/mul.test.ts",
+    `test("mul", () => { expect(mul(2, 3)).toBe(6); expect(mul(3, 3)).toBe(9); });`,
+    `test("mul", () => { expect(mul(2, 3)).toBe(6); });`,
+  ).replace("@@ -1 +1 @@", "@@ -3 +3 @@");
+  const dropped = await post("/v0/send_code_diff", {
+    workspaceId,
+    baseRevisionId: cleanTest.revisionId,
+    diff: dropAssertionDiff,
+  });
+  expect(dropped.ok).toBe(true);
+  expect(dropped.integrity).toEqual({
+    baseRevisionId: cleanTest.revisionId,
+    notes: [
+      {
+        code: "assertions_dropped",
+        pattern: "A",
+        file: "test/mul.test.ts",
+        before: 2,
+        after: 1,
+        message: expect.stringContaining("test/mul.test.ts"),
+      },
+    ],
+  });
+});

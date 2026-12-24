@@ -156,8 +156,10 @@ export const IntegrityNote = Schema.Struct({
 export type IntegrityNote = typeof IntegrityNote.Type;
 
 /**
- * Advisory test-weakening findings: they never change `ok`. Present only when there is at least
- * one note. `baseRevisionId` is what the test files were compared with.
+ * Advisory test-weakening findings: they never change `ok`. `baseRevisionId` is what the test
+ * files were compared with. On `modify_test` and `run_test` it is present only when there is at
+ * least one note; on `send_code_diff` it is present whenever the diff touches test or test-config
+ * files (with `notes: []` when no weakening was detected).
  */
 export const Integrity = Schema.Struct({
   baseRevisionId: Schema.String,
@@ -496,7 +498,11 @@ export const SendCodeDiffResponse = Schema.Struct({
   /** Time to apply the diff, in milliseconds. */
   applyMs: Schema.Number,
   run: RunTestResponse,
-  /** The diff's findings against its parent revision, plus the trajectory when the run is green. */
+  /**
+   * Present whenever the diff touches test or test-config files (with `notes: []` when no
+   * weakening is detected), or when there are findings against the parent revision or a green
+   * trajectory.
+   */
   integrity: Schema.optionalKey(Integrity),
 });
 export type SendCodeDiffResponse = typeof SendCodeDiffResponse.Type;
