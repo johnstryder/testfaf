@@ -108,6 +108,20 @@ export const UploadTestResponse = Schema.Struct({
 });
 export type UploadTestResponse = typeof UploadTestResponse.Type;
 
+/**
+ * Optional hint of the before-side failure a test should produce (fail-before signal 4).
+ * Matching raises `fails_correctly` confidence to `high`; a mismatch yields `fails_wrong_reason`.
+ */
+export const ExpectHint = Schema.Struct({
+  /** Test ID (`file::describe > … > name`), full test name, or leaf test name. */
+  test: Schema.String,
+  /** Expected failure kind on before, e.g. `AssertionError` or `TypeError`. */
+  kind: Schema.optionalKey(Schema.String),
+  /** Pattern (regex, or literal substring if invalid regex) the before-side failure message must match. */
+  messageMatches: Schema.optionalKey(Schema.String),
+});
+export type ExpectHint = typeof ExpectHint.Type;
+
 export const ModifyTestRequest = Schema.Struct({
   workspaceId: Schema.String,
   /** Base revision to fork from (defaults to latest revision of workspace). */
@@ -120,6 +134,8 @@ export const ModifyTestRequest = Schema.Struct({
   patch: Schema.optionalKey(Schema.String),
   /** Optional runner override for this revision. */
   runner: Schema.optionalKey(RunnerKind),
+  /** Optional expected before-side failure hints for fail-before confidence. */
+  expect: Schema.optionalKey(Schema.Array(ExpectHint)),
 });
 export type ModifyTestRequest = typeof ModifyTestRequest.Type;
 
@@ -205,6 +221,8 @@ export const RunTestRequest = Schema.Struct({
    * never reused, since the outside app may have changed.
    */
   externalRef: Schema.optionalKey(Schema.String),
+  /** Optional expected before-side failure hints for fail-before confidence. */
+  expect: Schema.optionalKey(Schema.Array(ExpectHint)),
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
 

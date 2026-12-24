@@ -4,7 +4,7 @@
  * decides `ok`. See docs/explore/fail-before-pass-after.md.
  */
 import * as Path from "node:path";
-import type { FailBeforeConfidence, TestCaseResult, TestVerdict } from "../schema.ts";
+import type { ExpectHint, FailBeforeConfidence, TestCaseResult, TestVerdict } from "../schema.ts";
 
 const TEST_DIRS = new Set(["test", "tests", "__tests__", "spec", "__mocks__", "fixtures", "__fixtures__", "testdata"]);
 const HELPER = /(?:^|[-_.])(?:test|spec)[-_]?(?:utils?|helpers?|setup|support)\.[^/]+$|^setupTests\.[^/]+$|^conftest\.py$/i;
@@ -70,11 +70,47 @@ const MISSING_SYMBOL =
   /Cannot find module|Cannot find package|not found in module|is not exported|does not provide an export|is not a function|is not defined|is not a constructor|ModuleNotFoundError|ImportError/i;
 
 /**
- * Judges one test from its result after the change and on before (signals 1 and 3 of the
- * doc: the kind of failure, and whether the test's imports reach the changed source).
- * `before` is null when the test did not run there; `loadError` then says why, if known.
- * `rerun` is the second try of a test that failed on before. `reaches` lists the changed
- * source files in the test's import closure, or is null when imports are not traced.
+ * Picks the best matching `expect` hint for `test`, if any. Exact `id` match beats exact `name`
+ * match, which beats a leaf-name match after ` > `; among equal specificity, the later hint wins.
+ */
+export const findExpectHint = (
+  test: Pick<TestCaseResult, "id" | "name">,
+  hints: ReadonlyArray<ExpectHint>,
+): ExpectHint | undefined => {
+  let best: ExpectHint | undefined;
+  let bestRank = 0;
+  for (const hint of hints) {
+    const rank =
+      hint.test === test.id
+        ? 3
+        : hint.test === test.name
+          ? 2
+          : test.name.endsWith(` > ${hint.test}`)
+            ? 1
+            : 0;
+    if (rank > 0 && rank >= bestRank) {
+      best = hint;
+      bestRank = rank;
+    }
+  }
+  return best;
+};
+
+const matchesMessage = (message: string, pattern: string): boolean => {
+  try {
+    return new RegExp(pattern).test(message);
+  } catch {
+    return message.includes(pattern);
+  }
+};
+
+/**
+ * Judges one test from its result after the change and on before (signals 1, 3 and 4 of the
+ * doc: the kind of failure, whether the test's imports reach the changed source, and an
+ * optional `expect` hint). `before` is null when the test did not run there; `loadError` then
+ * says why, if known. `rerun` is the second try of a test that failed on before. `reaches`
+ * lists the changed source files in the test's import closure, or is null when imports are not
+ * traced.
  */
 export const classifyTest = (input: {
   readonly after: TestCaseResult;
@@ -82,8 +118,9 @@ export const classifyTest = (input: {
   readonly loadError?: string;
   readonly rerun: TestCaseResult | null;
   readonly reaches: ReadonlyArray<string> | null;
+  readonly expect?: ExpectHint;
 }): Verdict => {
-  const { after, before, rerun, reaches } = input;
+  const { after, before, rerun, reaches, expect: hint } = input;
   if (after.status === "failed") return { verdict: "fails_after", confidence: "high", reason: "Fails after the change" };
   if (!before) {
     return {
@@ -108,6 +145,25 @@ export const classifyTest = (input: {
   }
   if (kind === "SyntaxError" || MISSING_SYMBOL.test(message)) {
     return { verdict: "errors_on_before", confidence: "high", reason: `Code the test needs is missing on before: ${what}` };
+  }
+  if (hint && (hint.kind !== undefined || hint.messageMatches !== undefined)) {
+    const kindOk = hint.kind === undefined || kind.toLowerCase() === hint.kind.trim().toLowerCase();
+    const messageOk = hint.messageMatches === undefined || matchesMessage(message, hint.messageMatches);
+    if (kindOk && messageOk) {
+      return {
+        verdict: "fails_correctly",
+        confidence: "high",
+        reason: `Before-side failure matches the expect hint: ${what}`,
+      };
+    }
+    const expected: Array<string> = [];
+    if (hint.kind !== undefined) expected.push(`kind "${hint.kind}"`);
+    if (hint.messageMatches !== undefined) expected.push(`message matching /${hint.messageMatches}/`);
+    return {
+      verdict: "fails_wrong_reason",
+      confidence: "high",
+      reason: `Before-side failure does not match the expect hint (expected ${expected.join(", ")}, got ${what})`,
+    };
   }
   if (/assert/i.test(kind) || /^expect\(/.test(message) || /^assert/i.test(message)) {
     if (reaches && reaches.length > 0) {

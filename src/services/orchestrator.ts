@@ -48,7 +48,7 @@ import { ResultCache } from "./cache.ts";
 import { matchedNoTests, parseFileTimings, RunnerDetector } from "./detector.ts";
 import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
-import { classifyTest, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
+import { classifyTest, findExpectHint, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
 import { collectShardClosure, DependencyGraph, GRAPH_RUNNERS } from "./graph.ts";
 import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
 import {
@@ -730,18 +730,21 @@ export const TestOrchestratorLive = Layer.effect(
             return reachesByFile.get(file)!;
           };
 
+          const hints = [...found.expect, ...(req.expect ?? [])];
           const tests: Array<FailBeforeTest> = run.shards
             .flatMap((s) => s.tests ?? [])
             .filter((t) => judgedFiles.has(t.file) && t.status !== "skipped")
             .map((after) => {
               const before = beforeById.get(after.id) ?? null;
               const loadError = side.loadErrors[after.file];
+              const expectHint = findExpectHint(after, hints);
               const { verdict, confidence, reason } = classifyTest({
                 after,
                 before,
                 rerun: rerunById.get(after.id) ?? null,
                 reaches: reachesOf(after.file),
                 ...(loadError !== undefined ? { loadError } : {}),
+                ...(expectHint !== undefined ? { expect: expectHint } : {}),
               });
               return {
                 id: after.id,
@@ -1217,6 +1220,7 @@ export const TestOrchestratorLive = Layer.effect(
               : {}),
             ...(req.patch !== undefined ? { patch: req.patch } : {}),
             ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
+            ...(req.expect !== undefined ? { expect: req.expect } : {}),
           });
           const parent = yield* store.getRevision(req.workspaceId, modified.parentRevisionId);
           const integrity = integrityOf(
