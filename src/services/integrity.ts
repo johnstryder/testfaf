@@ -6,6 +6,7 @@
 import * as Fs from "node:fs";
 import * as Path from "node:path";
 import type { DetectedRunner, IntegrityNote } from "../schema.ts";
+import { classifyInlineTestChange, hasInlineTests, isInlineTestFile } from "./detector.ts";
 import type { RunRecord } from "./snapshot-store.ts";
 
 const JS_TEST = /\.(?:[cm]?[jt]sx?)$/;
@@ -107,6 +108,7 @@ export const compareTestFiles = (opts: {
         });
       } else {
         const content = read(opts.baseDir, file);
+        if (content !== null && isInlineTestFile(file) && !hasInlineTests(file, content)) continue;
         if (content !== null && addedContent.has(content)) continue;
         notes.push({ code: "test_file_deleted", pattern: "H", file, message: `${file} was deleted ${since}.` });
       }
@@ -186,7 +188,19 @@ export interface ChainLink {
   readonly changedFiles: ReadonlyArray<string>;
   readonly testFiles: ReadonlySet<string>;
   readonly runs: ReadonlyArray<RunRecord>;
+  readonly rootDir?: string;
 }
+
+const isTestOnlyEdit = (cur: ChainLink, parent: ChainLink, tests: ReadonlySet<string>): boolean => {
+  if (cur.changedFiles.length === 0) return false;
+  return cur.changedFiles.every((f) => {
+    if (isInlineTestFile(f) && cur.rootDir !== undefined && parent.rootDir !== undefined) {
+      const cls = classifyInlineTestChange(f, read(parent.rootDir, f), read(cur.rootDir, f));
+      return cls.hasTestChanges && !cls.hasSourceChanges;
+    }
+    return isTestSupport(f, tests);
+  });
+};
 
 /**
  * The trajectory: a run failed, then only test files changed, and now the tests pass. `chain`
@@ -200,7 +214,7 @@ export const trajectoryNote = (chain: ReadonlyArray<ChainLink>): IntegrityNote |
     const cur = chain[i]!;
     const parent = chain[i + 1]!;
     const tests = new Set([...cur.testFiles, ...parent.testFiles]);
-    if (cur.changedFiles.length === 0 || !cur.changedFiles.every((f) => isTestSupport(f, tests))) return null;
+    if (!isTestOnlyEdit(cur, parent, tests)) return null;
     const latest = parent.runs[0];
     if (!latest) continue;
     const run = parent.runs.filter((r) => r.runId === latest.runId);
