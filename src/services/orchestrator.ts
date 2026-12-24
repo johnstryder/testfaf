@@ -48,7 +48,7 @@ import { ResultCache } from "./cache.ts";
 import { matchedNoTests, parseFileTimings, RunnerDetector } from "./detector.ts";
 import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
-import { classifyTest, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
+import { classifyTest, filterTouchedTests, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
 import { collectShardClosure, DependencyGraph, GRAPH_RUNNERS } from "./graph.ts";
 import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
 import {
@@ -689,6 +689,37 @@ export const TestOrchestratorLive = Layer.effect(
         if (srcDelta.length === 0) return { ...base, skipped: "no_source_change" as const, tests: [] };
         if (!FAIL_BEFORE_RUNNERS.has(runner)) return { ...base, skipped: "unsupported_runner" as const, tests: [] };
 
+        const judgedFiles = new Set(judged);
+        const afterByFile = new Map<string, Array<TestCaseResult>>();
+        for (const shard of run.shards) {
+          for (const t of shard.tests ?? []) {
+            if (!judgedFiles.has(t.file) || t.status === "skipped") continue;
+            const list = afterByFile.get(t.file);
+            if (list) list.push(t);
+            else afterByFile.set(t.file, [t]);
+          }
+        }
+        const readOrNull = (dir: string, rel: string): string | null => {
+          try {
+            return Fs.readFileSync(Path.join(dir, rel), "utf-8");
+          } catch {
+            return null;
+          }
+        };
+        const touchedAfter: Array<TestCaseResult> = [];
+        for (const [file, fileTests] of afterByFile) {
+          touchedAfter.push(
+            ...filterTouchedTests({
+              file,
+              before: readOrNull(found.before.rootDir, file),
+              after: readOrNull(rev.rootDir, file),
+              tests: fileTests,
+            }),
+          );
+        }
+        const filesToRun = [...new Set(touchedAfter.map((t) => t.file))];
+        if (filesToRun.length === 0) return { ...base, tests: [] } satisfies FailBefore;
+
         return yield* Effect.gen(function* () {
           const overlay = yield* store.forkOverlay({ before: found.before, after: rev, paths: testDelta, key: runner });
           const linked = yield* Effect.tryPromise(() => linkedFingerprint(overlay.rootDir)).pipe(
@@ -703,17 +734,16 @@ export const TestOrchestratorLive = Layer.effect(
                 runner,
                 linked,
                 filter: req.filter ?? "",
-                files: [...judged].sort(),
+                files: [...filesToRun].sort(),
               }),
             )
             .digest("hex");
           const remembered =
             linked !== null && !req.noCache ? ((yield* store.getFailBeforeMemo(memoKey)) as BeforeSide | null) : null;
           const side =
-            remembered ?? (yield* runBefore(runStart, repoId, overlay, suite, judged, req, isolation, timeoutMs));
+            remembered ?? (yield* runBefore(runStart, repoId, overlay, suite, filesToRun, req, isolation, timeoutMs));
           if (!remembered && linked !== null) yield* store.putFailBeforeMemo(memoKey, rev.workspaceId, side);
 
-          const judgedFiles = new Set(judged);
           const sources = new Set(srcDelta);
           const beforeById = new Map(side.tests.map((t) => [t.id, t]));
           const rerunById = new Map(side.rerun.map((t) => [t.id, t]));
@@ -730,10 +760,7 @@ export const TestOrchestratorLive = Layer.effect(
             return reachesByFile.get(file)!;
           };
 
-          const tests: Array<FailBeforeTest> = run.shards
-            .flatMap((s) => s.tests ?? [])
-            .filter((t) => judgedFiles.has(t.file) && t.status !== "skipped")
-            .map((after) => {
+          const tests: Array<FailBeforeTest> = touchedAfter.map((after) => {
               const before = beforeById.get(after.id) ?? null;
               const loadError = side.loadErrors[after.file];
               const { verdict, confidence, reason } = classifyTest({
