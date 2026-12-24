@@ -125,8 +125,9 @@ export type ModifyTestRequest = typeof ModifyTestRequest.Type;
 
 /**
  * One test-weakening finding (docs/explore/test-weakening.md). `pattern` is the weakening class:
- * A assertion removed, D tests disabled, H tests deleted, I gate narrowing. The trajectory note
- * (`red_to_green_test_only`) has no class: it says why a test changed, not how.
+ * A assertion removed, B assertion loosened, C new test doubles, D tests disabled, E flake
+ * masking, H tests deleted, I gate narrowing. The trajectory note (`red_to_green_test_only`) has
+ * no class: it says why a test changed, not how.
  */
 export const IntegrityNoteCode = Schema.Literals([
   "red_to_green_test_only",
@@ -134,7 +135,10 @@ export const IntegrityNoteCode = Schema.Literals([
   "more_skipped",
   "fewer_ran",
   "assertions_dropped",
+  "assertions_loosened",
+  "test_doubles_added",
   "tests_disabled",
+  "flake_masking",
   "tests_removed",
   "test_file_deleted",
   "test_file_undetected",
@@ -143,7 +147,7 @@ export type IntegrityNoteCode = typeof IntegrityNoteCode.Type;
 
 export const IntegrityNote = Schema.Struct({
   code: IntegrityNoteCode,
-  pattern: Schema.optionalKey(Schema.Literals(["A", "D", "H", "I"])),
+  pattern: Schema.optionalKey(Schema.Literals(["A", "B", "C", "D", "E", "H", "I"])),
   /** The test file the note is about, for per-file notes. */
   file: Schema.optionalKey(Schema.String),
   /** The count at the base revision and now: assertions, markers, tests, skipped or ran. */

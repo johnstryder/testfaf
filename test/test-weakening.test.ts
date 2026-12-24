@@ -174,3 +174,32 @@ test("send_code_diff carries the edit's findings and the trajectory", async () =
   expect(codes(loosened.integrity)).toEqual(["red_to_green_test_only"]);
   expect(loosened.integrity.notes[0].redRunId).toBe(broken.run.runId);
 });
+
+test("modify_test flags pytest weakening heuristics in test files and pytest config", async () => {
+  const { workspaceId, revisionId } = await post("/v0/upload_test", {
+    runner: "pytest",
+    files: {
+      "pytest.ini": "[pytest]\naddopts = -q\n",
+      "tests/test_calc.py":
+        'import pytest\n\ndef test_div():\n    with pytest.raises(ZeroDivisionError, match="zero"):\n        1 / 0\n\ndef test_val():\n    assert 1.0 == pytest.approx(1.0, rel=1e-6)\n',
+    },
+  });
+  const res = await post("/v0/modify_test", {
+    workspaceId,
+    files: {
+      "pytest.ini": '[pytest]\naddopts = -q -k "not slow" --reruns 2\n',
+      "tests/test_calc.py":
+        'import pytest\nfrom unittest import mock\n\n@pytest.mark.xfail\ndef test_div():\n    with mock.patch("app.div"):\n        with pytest.raises(Exception):\n            1 / 0\n\ndef test_val():\n    assert 1.0 == pytest.approx(1.0, rel=0.5)\n',
+    },
+  });
+  expect(res.integrity.baseRevisionId).toBe(revisionId);
+  expect(res.integrity.notes.map((n: any) => [n.code, n.pattern, n.file])).toEqual([
+    ["tests_disabled", "D", "pytest.ini"],
+    ["flake_masking", "E", "pytest.ini"],
+    ["tests_disabled", "D", "tests/test_calc.py"],
+    ["test_doubles_added", "C", "tests/test_calc.py"],
+    ["assertions_loosened", "B", "tests/test_calc.py"],
+    ["assertions_loosened", "B", "tests/test_calc.py"],
+    ["assertions_loosened", "B", "tests/test_calc.py"],
+  ]);
+});
