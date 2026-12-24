@@ -62,6 +62,7 @@ export interface RevisionRecord {
   readonly snapshotHash: string;
   readonly changedFiles: ReadonlyArray<string>;
   readonly detected: DetectedRunner;
+  readonly intent?: string;
   readonly createdAt: string;
 }
 
@@ -123,6 +124,7 @@ export interface SnapshotStoreService {
     readonly deletePaths?: ReadonlyArray<string>;
     readonly patch?: string;
     readonly runnerOverride?: RunnerKind;
+    readonly intent?: string;
   }) => Effect.Effect<
     {
       readonly revision: RevisionRecord;
@@ -500,6 +502,7 @@ interface RevisionRow {
   snapshot_hash: string;
   changed_files_json: string;
   detected_json: string;
+  intent: string | null;
   created_at: string;
 }
 
@@ -511,6 +514,7 @@ const rowToRevision = (row: RevisionRow): RevisionRecord => ({
   snapshotHash: row.snapshot_hash,
   changedFiles: JSON.parse(row.changed_files_json) as Array<string>,
   detected: JSON.parse(row.detected_json) as DetectedRunner,
+  ...(row.intent !== null ? { intent: row.intent } : {}),
   createdAt: row.created_at,
 });
 
@@ -582,6 +586,7 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       snapshot_hash TEXT NOT NULL,
       changed_files_json TEXT NOT NULL,
       detected_json TEXT NOT NULL,
+      intent TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -703,6 +708,9 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   // runs from before escapes were kept have no escaped_json.
   const runColumns = db.query("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
   if (!runColumns.some((c) => c.name === "escaped_json")) db.exec("ALTER TABLE runs ADD COLUMN escaped_json TEXT");
+  // revisions from before intent was stored have no intent column.
+  const revColumns = db.query("PRAGMA table_info(revisions)").all() as Array<{ name: string }>;
+  if (!revColumns.some((c) => c.name === "intent")) db.exec("ALTER TABLE revisions ADD COLUMN intent TEXT");
   // green_revisions had no runner; only the detected runner could write to it.
   const legacy = db
     .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'green_revisions'")
@@ -992,9 +1000,11 @@ export const LocalSnapshotStoreLive = Layer.effect(
             );
             const now = new Date().toISOString();
 
+            const intent = opts.intent !== undefined ? opts.intent : null;
+
             db.query(
-              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, intent, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
             ).run(
               revisionId,
               opts.workspaceId,
@@ -1003,6 +1013,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
               snapshotHash,
               JSON.stringify(changedFiles),
               JSON.stringify(detected),
+              intent,
               now,
             );
 
@@ -1019,6 +1030,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 snapshotHash,
                 changedFiles,
                 detected,
+                ...(intent !== null ? { intent } : {}),
                 createdAt: now,
               },
               parentRevisionId: base.revisionId,

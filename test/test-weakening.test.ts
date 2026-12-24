@@ -119,7 +119,8 @@ test("the all run compares with the last green revision: skips, deletions and co
   const all = await post("/v0/run_test", { workspaceId });
   // No test ran, so the run is red, and the findings say why that happened.
   expect(all.ok).toBe(false);
-  expect(codes(all.integrity)).toEqual(["more_skipped", "fewer_ran", "tests_disabled", "test_file_deleted"]);
+  expect(codes(all.integrity)).toEqual(["test_file_deleted", "tests_disabled", "more_skipped", "fewer_ran"]);
+  expect(all.integrity.riskScore).toBe(85);
   const fewer = all.integrity.notes.find((n: any) => n.code === "fewer_ran");
   expect([fewer.pattern, fewer.before, fewer.after]).toEqual(["H", 2, 0]);
 });
@@ -173,4 +174,124 @@ test("send_code_diff carries the edit's findings and the trajectory", async () =
   expect(loosened.ok).toBe(true);
   expect(codes(loosened.integrity)).toEqual(["red_to_green_test_only"]);
   expect(loosened.integrity.notes[0].redRunId).toBe(broken.run.runId);
+});
+
+test("trajectory outranks other findings and feeds riskScore", async () => {
+  const { workspaceId } = await greenWorkspace();
+  await post("/v0/modify_test", { workspaceId, files: { "src/add.ts": brokenAdd } });
+  const red = await post("/v0/run_test", { workspaceId, mode: "affected" });
+  expect(red.ok).toBe(false);
+
+  // Edit both test files: rewrite add.test.ts to pass AND drop an assertion in mul.test.ts.
+  await post("/v0/modify_test", {
+    workspaceId,
+    files: {
+      "test/add.test.ts": addTest("-1"),
+      "test/mul.test.ts": files["test/mul.test.ts"].replace(" expect(mul(0, 3)).toBe(0);", ""),
+    },
+  });
+  const all = await post("/v0/run_test", { workspaceId });
+  expect(all.ok).toBe(true);
+  expect(codes(all.integrity)).toEqual(["red_to_green_test_only", "assertions_dropped"]);
+  expect(all.integrity.riskScore).toBe(80);
+});
+
+test("strict: true fails ok only for an unjustified red-to-green test-only edit", async () => {
+  const { workspaceId } = await greenWorkspace();
+  await post("/v0/modify_test", { workspaceId, files: { "src/add.ts": brokenAdd } });
+  const red = await post("/v0/run_test", { workspaceId, mode: "affected" });
+  expect(red.ok).toBe(false);
+
+  // Unjustified test-only edit turns red to green.
+  await post("/v0/modify_test", { workspaceId, files: { "test/add.test.ts": addTest("-1") } });
+
+  // Strict fails both `affected` and `all` runs.
+  const strictAffected = await post("/v0/run_test", { workspaceId, mode: "affected", strict: true });
+  expect(strictAffected.ok).toBe(false);
+  expect(strictAffected.message).toContain("strict");
+  expect(codes(strictAffected.integrity)).toEqual(["red_to_green_test_only"]);
+
+  const strictAll = await post("/v0/run_test", { workspaceId, strict: true });
+  expect(strictAll.ok).toBe(false);
+  expect(strictAll.message).toContain("strict");
+  expect(strictAll.integrity.notes[0].code).toBe("red_to_green_test_only");
+  expect(strictAll.integrity.notes[0].redRunId).toBe(red.runId);
+  expect(strictAll.integrity.riskScore).toBe(60);
+
+  // A follow-up unjustified test-only edit cannot bypass strict.
+  await post("/v0/modify_test", { workspaceId, files: { "test/add.test.ts": `${addTest("-1")}\n` } });
+  const stillStrict = await post("/v0/run_test", { workspaceId, strict: true });
+  expect(stillStrict.ok).toBe(false);
+  expect(stillStrict.integrity.notes[0].code).toBe("red_to_green_test_only");
+
+  // Advisory default still reports ok: true.
+  const advisory = await post("/v0/run_test", { workspaceId });
+  expect(advisory.ok).toBe(true);
+  expect(advisory.integrity.notes[0].code).toBe("red_to_green_test_only");
+});
+
+test("strict: true allows a justified red-to-green test-only edit and non-trajectory findings", async () => {
+  const { workspaceId } = await greenWorkspace();
+
+  // Weakening without a red->green trajectory (drop an assertion while green) stays ok under strict: true.
+  await post("/v0/modify_test", {
+    workspaceId,
+    files: { "test/mul.test.ts": files["test/mul.test.ts"].replace(" expect(mul(0, 3)).toBe(0);", "") },
+  });
+  const nonTrajectory = await post("/v0/run_test", { workspaceId, strict: true });
+  expect(nonTrajectory.ok).toBe(true);
+  expect(codes(nonTrajectory.integrity)).toEqual(["assertions_dropped"]);
+
+  // Now break source, fail, then make a justified test-only edit.
+  await post("/v0/modify_test", { workspaceId, files: { "src/add.ts": brokenAdd } });
+  expect((await post("/v0/run_test", { workspaceId, mode: "affected" })).ok).toBe(false);
+
+  // Whitespace-only intent does not justify.
+  await post("/v0/modify_test", { workspaceId, files: { "test/add.test.ts": addTest("-1") }, intent: "   " });
+  expect((await post("/v0/run_test", { workspaceId, strict: true })).ok).toBe(false);
+
+  // A real intent justifies the edit: strict keeps ok: true, while still reporting the trajectory and intent.
+  await post("/v0/modify_test", {
+    workspaceId,
+    files: { "test/add.test.ts": `${addTest("-1")}\n` },
+    intent: "spec changed: add now returns a - b",
+  });
+  const justified = await post("/v0/run_test", { workspaceId, strict: true });
+  expect(justified.ok).toBe(true);
+  expect(justified.integrity.notes[0].code).toBe("red_to_green_test_only");
+  expect(justified.integrity.notes[0].intent).toBe("spec changed: add now returns a - b");
+});
+
+test("strict: true works on send_code_diff for unjustified vs justified edits", async () => {
+  const { workspaceId } = await greenWorkspace();
+  const broken = await post("/v0/send_code_diff", {
+    workspaceId,
+    diff: `diff --git a/src/add.ts b/src/add.ts\n--- a/src/add.ts\n+++ b/src/add.ts\n@@ -1 +1 @@\n-${files["src/add.ts"].trimEnd()}\n+${brokenAdd.trimEnd()}\n`,
+  });
+  expect(broken.ok).toBe(false);
+
+  const before = addTest().split("\n")[2];
+  const after = addTest("-1").split("\n")[2];
+  const diff = `diff --git a/test/add.test.ts b/test/add.test.ts\n--- a/test/add.test.ts\n+++ b/test/add.test.ts\n@@ -3 +3 @@\n-${before}\n+${after}\n`;
+
+  const strictUnjustified = await post("/v0/send_code_diff", {
+    workspaceId,
+    baseRevisionId: broken.revisionId,
+    diff,
+    strict: true,
+  });
+  expect(strictUnjustified.ok).toBe(false);
+  expect(strictUnjustified.run.ok).toBe(false);
+  expect(codes(strictUnjustified.integrity)).toEqual(["red_to_green_test_only"]);
+
+  const strictJustified = await post("/v0/send_code_diff", {
+    workspaceId,
+    baseRevisionId: broken.revisionId,
+    diff,
+    intent: "intentional spec update",
+    strict: true,
+  });
+  expect(strictJustified.ok).toBe(true);
+  expect(strictJustified.integrity.notes[0].code).toBe("red_to_green_test_only");
+  expect(strictJustified.integrity.notes[0].intent).toBe("intentional spec update");
 });

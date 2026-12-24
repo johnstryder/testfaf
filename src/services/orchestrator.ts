@@ -50,7 +50,14 @@ import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { classifyTest, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
 import { collectShardClosure, DependencyGraph, GRAPH_RUNNERS } from "./graph.ts";
-import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
+import {
+  buildIntegrity,
+  compareTestFiles,
+  countNotes,
+  isUnjustifiedTrajectory,
+  testFilesOf,
+  trajectoryNote,
+} from "./integrity.ts";
 import {
   applyMutant,
   candidateMutants,
@@ -231,6 +238,7 @@ export const TestOrchestratorLive = Layer.effect(
       mode: RunMode,
       isolation: IsolationMode,
       timeoutMs: number,
+      suppressGreen = false,
     ): Effect.Effect<{ result: SuiteRunResult; selected: Array<string> }, SandboxError> =>
       Effect.gen(function* () {
           const runner = suite.kind;
@@ -295,7 +303,7 @@ export const TestOrchestratorLive = Layer.effect(
             // Nothing needed to run, so what was proven before still holds.
             // A filtered run, or one with another runner, would not have proven it, so it proves nothing now.
             const stillGreen = provenBefore && provesGreen;
-            if (stillGreen) yield* store.markGreen(rev, runner);
+            if (stillGreen && !suppressGreen) yield* store.markGreen(rev, runner);
             const result: SuiteRunResult = {
               runner,
               ok: stillGreen,
@@ -548,7 +556,7 @@ export const TestOrchestratorLive = Layer.effect(
           // Tests known to be left out may fail. A run of named files does not claim to cover them.
           const missed = runner === "rstest" && mode !== "files" ? rstestScriptFlags(rev.rootDir).missed : null;
           const ok = shardResults.every((s) => s.ok) && !noneRan && missed === null;
-          if (ok && provesGreen) yield* store.markGreen(rev, runner);
+          if (ok && provesGreen && !suppressGreen) yield* store.markGreen(rev, runner);
           // A failed full run proves the revision red, whatever an earlier selection said.
           if (!ok && provesGreen && mode === "all") yield* store.unmarkGreen(rev, runner);
 
@@ -785,10 +793,21 @@ export const TestOrchestratorLive = Layer.effect(
       mode: RunMode,
       isolation: IsolationMode,
       timeoutMs: number,
+      suppressGreen = false,
     ): Effect.Effect<SuiteRunResult, SandboxError> =>
       Effect.gen(function* () {
         const startedAt = new Date().toISOString();
-        const { result: run, selected } = yield* pickAndRun(runStart, repoId, rev, suite, req, mode, isolation, timeoutMs);
+        const { result: run, selected } = yield* pickAndRun(
+          runStart,
+          repoId,
+          rev,
+          suite,
+          req,
+          mode,
+          isolation,
+          timeoutMs,
+          suppressGreen,
+        );
         const filtered = req.filter !== undefined;
 
         let result: SuiteRunResult = run;
@@ -814,7 +833,7 @@ export const TestOrchestratorLive = Layer.effect(
           mode,
           isolation,
           filtered,
-          ok: result.ok,
+          ok: result.ok && !suppressGreen,
           coverage: result.selection.coverage,
           reason: result.selection.reason,
           selected,
@@ -1104,7 +1123,7 @@ export const TestOrchestratorLive = Layer.effect(
       });
 
     const integrityOf = (baseRevisionId: string, notes: Array<IntegrityNote>): Integrity | undefined =>
-      notes.length > 0 ? { baseRevisionId, notes } : undefined;
+      buildIntegrity(baseRevisionId, notes);
 
     /** The red -> test-only edit -> green trajectory ending at `rev`, which just went green. */
     const trajectory = (rev: RevisionRecord): Effect.Effect<IntegrityNote | null> =>
@@ -1116,6 +1135,7 @@ export const TestOrchestratorLive = Layer.effect(
             revisionId: r.revisionId,
             changedFiles: r.changedFiles,
             testFiles: testFilesOf(r.detected),
+            ...(r.intent !== undefined ? { intent: r.intent } : {}),
             runs: yield* store.runsOf(r.revisionId),
           });
         }
@@ -1217,6 +1237,7 @@ export const TestOrchestratorLive = Layer.effect(
               : {}),
             ...(req.patch !== undefined ? { patch: req.patch } : {}),
             ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
+            ...(req.intent !== undefined ? { intent: req.intent } : {}),
           });
           const parent = yield* store.getRevision(req.workspaceId, modified.parentRevisionId);
           const integrity = integrityOf(
@@ -1261,12 +1282,28 @@ export const TestOrchestratorLive = Layer.effect(
           const mode: RunMode = req.mode ?? "all";
           const timeoutMs = req.timeoutMs ?? cfg.defaultTimeoutMs;
 
+          const preStrictNote =
+            req.strict === true && req.filter === undefined ? yield* trajectory(rev) : null;
+          const suppressGreen = preStrictNote !== null && isUnjustifiedTrajectory(preStrictNote);
+
           const results: Array<SuiteRunResult> = [];
           for (const suite of suitesToRun(detected, mode, req.runner !== undefined)) {
-            results.push(yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs));
+            results.push(
+              yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs, suppressGreen),
+            );
           }
 
-          const integrity = mode === "all" ? yield* runIntegrity(rev, req, results) : undefined;
+          const allPassed = results.every((r) => r.ok);
+          const integrity =
+            mode === "all"
+              ? yield* runIntegrity(rev, req, results)
+              : suppressGreen && allPassed
+                ? integrityOf(rev.parentRevisionId ?? rev.revisionId, [preStrictNote])
+                : undefined;
+          const strictViolation =
+            req.strict === true && allPassed
+              ? (integrity?.notes.find(isUnjustifiedTrajectory) ?? null)
+              : null;
           const primary = results[0]!;
           const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
           const failing = results.filter((r) => !r.ok && r.message !== undefined);
@@ -1276,12 +1313,16 @@ export const TestOrchestratorLive = Layer.effect(
             results.every((r) => r.failedTests !== undefined || (r.failed === 0 && r.shards.every((s) => s.ok)))
               ? results.flatMap((r) => r.failedTests ?? []).slice(0, MAX_FAILED_TESTS)
               : undefined;
-          const message =
+          const baseMessage =
             results.length === 1
               ? primary.message
               : failing.length > 0
                 ? failing.map((r) => `${r.runner}: ${r.message}`).join(" ")
                 : undefined;
+          const message =
+            strictViolation !== null
+              ? `strict: true rejected an unjustified red-to-green test-only edit. ${strictViolation.message}`
+              : baseMessage;
 
           return {
             runId,
@@ -1290,7 +1331,7 @@ export const TestOrchestratorLive = Layer.effect(
             runner: primary.runner,
             isolation,
             mode,
-            ok: results.every((r) => r.ok),
+            ok: allPassed && strictViolation === null,
             ...(message !== undefined ? { message } : {}),
             passed: sum((r) => r.passed),
             failed: sum((r) => r.failed),
@@ -1324,6 +1365,7 @@ export const TestOrchestratorLive = Layer.effect(
             patch: req.diff,
             ...(req.baseRevisionId !== undefined ? { baseRevisionId: req.baseRevisionId } : {}),
             ...(req.runner !== undefined ? { runner: req.runner } : {}),
+            ...(req.intent !== undefined ? { intent: req.intent } : {}),
           });
 
           // The new revision already carries the runner, so the run does not pass it again.
@@ -1337,10 +1379,14 @@ export const TestOrchestratorLive = Layer.effect(
             ...(req.noCache !== undefined ? { noCache: req.noCache } : {}),
             ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
             ...(req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
+            ...(req.strict !== undefined ? { strict: req.strict } : {}),
           });
 
           const notes = [...(applied.integrity?.notes ?? [])];
-          if (run.ok && req.filter === undefined) {
+          const trajNote = run.integrity?.notes.find((n) => n.code === "red_to_green_test_only");
+          if (trajNote) {
+            notes.unshift(trajNote);
+          } else if (run.ok && req.filter === undefined) {
             const rev = yield* store.getRevision(req.workspaceId, applied.revisionId);
             const note = yield* trajectory(rev);
             if (note) notes.unshift(note);

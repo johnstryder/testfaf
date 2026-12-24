@@ -91,7 +91,7 @@ const MCP_TOOLS = [
   {
     name: "modify_test",
     description:
-      "Apply file updates, deletions, or a unified git diff onto a workspace snapshot without mutating its parent. `integrity.notes[]`, when present, flags edits that may weaken tests (skipped, deleted or loosened tests; a failure turned green by editing only tests); it never changes `ok`.",
+      "Apply file updates, deletions, or a unified git diff onto a workspace snapshot without mutating its parent. `integrity.notes[]` (ranked, with deterministic `riskScore`), when present, flags edits that may weaken tests (skipped, deleted or loosened tests; a failure turned green by editing only tests).",
     inputSchema: {
       type: "object",
       required: ["workspaceId"],
@@ -105,13 +105,18 @@ const MCP_TOOLS = [
         deletePaths: { type: "array", items: { type: "string" } },
         patch: { type: "string", description: "Unified git diff" },
         runner: { type: "string" },
+        intent: {
+          type: "string",
+          description:
+            "Optional reason for changing tests; stored on the revision and exempts a red-to-green test-only edit from `strict: true`.",
+        },
       },
     },
   },
   {
     name: "run_test",
     description:
-      "Run tests in parallel shards with content-addressed caching and optional affected-test selection. Every failing shard has `flakeStatus` (`failed`, `flaky` or `timeout`) and `attempts`: testfaf already reruns doubtful reds, so do not rerun to get green. `integrity.notes[]`, when present, flags edits that may weaken tests (skipped, deleted or loosened tests; a failure turned green by editing only tests); it never changes `ok`.",
+      "Run tests in parallel shards with content-addressed caching and optional affected-test selection. Every failing shard has `flakeStatus` (`failed`, `flaky` or `timeout`) and `attempts`: testfaf already reruns doubtful reds, so do not rerun to get green. `integrity.notes[]` (ranked, with deterministic `riskScore`), when present, flags edits that may weaken tests; advisory by default, or pass `strict: true` to fail `ok` on an unjustified test-only edit that turned red to green.",
     inputSchema: {
       type: "object",
       required: ["workspaceId"],
@@ -134,13 +139,18 @@ const MCP_TOOLS = [
           description:
             "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
         },
+        strict: {
+          type: "boolean",
+          description:
+            "When true, makes `ok` false only for an unjustified test-only edit that turned a failing run green. Advisory (false) by default.",
+        },
       },
     },
   },
   {
     name: "send_code_diff",
     description:
-      "Apply a unified git diff (app code and/or tests) onto a new workspace revision, then run the tests it can affect, in one call. Returns the new revisionId and the run result. `integrity.notes[]`, when present, flags edits that may weaken tests (skipped, deleted or loosened tests; a failure turned green by editing only tests); it never changes `ok`.",
+      "Apply a unified git diff (app code and/or tests) onto a new workspace revision, then run the tests it can affect, in one call. Returns the new revisionId and the run result. `integrity.notes[]` (ranked, with deterministic `riskScore`), when present, flags edits that may weaken tests; advisory by default, or pass `strict: true` to fail `ok` on an unjustified test-only edit that turned red to green.",
     inputSchema: {
       type: "object",
       required: ["workspaceId", "diff"],
@@ -170,6 +180,16 @@ const MCP_TOOLS = [
           type: "string",
           description:
             "Version of the app outside the workspace that boundary tests (E2E, live-server) reach, e.g. its commit SHA. Their passes are cached only under it; without it they are never reused.",
+        },
+        intent: {
+          type: "string",
+          description:
+            "Optional reason for changing tests; stored on the revision and exempts a red-to-green test-only edit from `strict: true`.",
+        },
+        strict: {
+          type: "boolean",
+          description:
+            "When true, makes `ok` false only for an unjustified test-only edit that turned a failing run green. Advisory (false) by default.",
         },
       },
     },

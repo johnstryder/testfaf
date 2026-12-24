@@ -120,6 +120,8 @@ export const ModifyTestRequest = Schema.Struct({
   patch: Schema.optionalKey(Schema.String),
   /** Optional runner override for this revision. */
   runner: Schema.optionalKey(RunnerKind),
+  /** Optional stated reason for changing tests; stored on the revision and exempts a red-to-green test-only edit from `strict: true`. */
+  intent: Schema.optionalKey(Schema.String),
 });
 export type ModifyTestRequest = typeof ModifyTestRequest.Type;
 
@@ -151,16 +153,27 @@ export const IntegrityNote = Schema.Struct({
   after: Schema.optionalKey(Schema.Number),
   /** For `red_to_green_test_only`: the failing run before the test-only edits. */
   redRunId: Schema.optionalKey(Schema.String),
+  /** Stated justification from the edit's `intent`, when present. */
+  intent: Schema.optionalKey(Schema.String),
   message: Schema.String,
 });
 export type IntegrityNote = typeof IntegrityNote.Type;
 
 /**
- * Advisory test-weakening findings: they never change `ok`. Present only when there is at least
- * one note. `baseRevisionId` is what the test files were compared with.
+ * Test-weakening findings. Advisory by default; opt-in `strict: true` makes `ok` false only for
+ * an unjustified `red_to_green_test_only` trajectory. Present only when there is at least one
+ * note. `notes` are ranked by risk weight descending (`red_to_green_test_only` always first),
+ * and `riskScore` is their deterministic sum capped at 100.
  */
 export const Integrity = Schema.Struct({
   baseRevisionId: Schema.String,
+  /**
+   * Deterministic risk score in 0–100: sum of fixed weights per finding, capped at 100.
+   * `red_to_green_test_only` (60) outweighs every other finding (`test_file_deleted` /
+   * `test_file_undetected` 30, `tests_disabled` / `tests_removed` 25, `gate_narrowed` /
+   * `assertions_dropped` 20, `more_skipped` / `fewer_ran` 15).
+   */
+  riskScore: Schema.Number,
   notes: Schema.Array(IntegrityNote),
 });
 export type Integrity = typeof Integrity.Type;
@@ -205,6 +218,11 @@ export const RunTestRequest = Schema.Struct({
    * never reused, since the outside app may have changed.
    */
   externalRef: Schema.optionalKey(Schema.String),
+  /**
+   * When true, makes `ok` false if an unjustified test-only edit turned a failing run green.
+   * Advisory (false) by default.
+   */
+  strict: Schema.optionalKey(Schema.Boolean),
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
 
@@ -481,6 +499,10 @@ export const SendCodeDiffRequest = Schema.Struct({
   timeoutMs: Schema.optionalKey(Schema.Number),
   /** See `RunTestRequest.externalRef`. */
   externalRef: Schema.optionalKey(Schema.String),
+  /** Optional stated reason for changing tests; stored on the revision and exempts a red-to-green test-only edit from `strict: true`. */
+  intent: Schema.optionalKey(Schema.String),
+  /** When true, makes `ok` false if an unjustified test-only edit turned a failing run green. */
+  strict: Schema.optionalKey(Schema.Boolean),
 });
 export type SendCodeDiffRequest = typeof SendCodeDiffRequest.Type;
 
