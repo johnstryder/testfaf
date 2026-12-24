@@ -106,6 +106,124 @@ describe("affected selection", () => {
     expect(select(files, ["src/a.ts"])).toEqual(ALL);
   });
 
+  test("resolves workspace packages through package.json exports, main, and subpaths", () => {
+    const files = {
+      "package.json": `{"dependencies":{"@ws/a":"workspace:*","@ws/b":"workspace:*","@ws/c":"workspace:*"}}`,
+      "packages/a/package.json": `{"name":"@ws/a","exports":{".":{"import":"./src/index.ts"},"./util":"./src/util.ts","./*":"./src/*.ts"}}`,
+      "packages/a/src/index.ts": `export { a } from "./impl";`,
+      "packages/a/src/impl.ts": `export const a = () => 1;`,
+      "packages/a/src/util.ts": `export const u = () => 2;`,
+      "packages/b/package.json": `{"name":"@ws/b","main":"./src/index.ts"}`,
+      "packages/b/src/index.ts": `export const b = () => 3;`,
+      "packages/c/package.json": `{"name":"@ws/c","exports":{"types":"./src/index.ts","import":"./dist/index.js"}}`,
+      "packages/c/src/index.ts": `export const c = () => 4;`,
+      "a.test.ts": `import { a } from "@ws/a"; import { u } from "@ws/a/util"; a(); u();`,
+      "z.test.ts": `import { b } from "@ws/b"; import { c } from "@ws/c"; b(); c();`,
+    };
+    expect(select(files, ["packages/a/src/impl.ts"])).toEqual(["a.test.ts"]);
+    expect(select(files, ["packages/a/src/util.ts"])).toEqual(["a.test.ts"]);
+    expect(select(files, ["packages/b/src/index.ts"])).toEqual(["z.test.ts"]);
+    expect(select(files, ["packages/c/src/index.ts"])).toEqual(["z.test.ts"]);
+  });
+
+  test("does not resolve workspace package to a declaration-only .d.ts file", () => {
+    const files = {
+      "package.json": `{"dependencies":{"@ws/lib":"workspace:*"}}`,
+      "packages/lib/package.json": `{"name":"@ws/lib","main":"./dist/index.js","types":"./types/index.d.ts"}`,
+      "packages/lib/types/index.d.ts": `export declare const x: number;`,
+      "packages/lib/src/index.ts": `export const x = 1;`,
+      "a.test.ts": direct,
+      "z.test.ts": `import { x } from "@ws/lib"; x;`,
+    };
+    expect(select(files, ["src/a.ts"])).toEqual(ALL);
+  });
+
+  test("resolves workspace packages and aliases through tsconfig paths (including JSONC and extends)", () => {
+    const files = {
+      "package.json": `{"dependencies":{"@vue/reactivity":"workspace:*","@vue/compiler-sfc":"workspace:*","vue":"workspace:*"}}`,
+      "tsconfig.base.json": `{
+        // base paths with trailing comma
+        "compilerOptions": {
+          "baseUrl": ".",
+          "paths": {
+            "@vue/*": ["packages/*/src"],
+            "vue": ["packages/vue/src"],
+          },
+        },
+      }`,
+      "tsconfig.json": `{"extends":"./tsconfig.base.json"}`,
+      // Package main points to dist/ (not in source), like vuejs/core
+      "packages/reactivity/package.json": `{"name":"@vue/reactivity","main":"./dist/reactivity.cjs.js"}`,
+      "packages/reactivity/src/index.ts": `export { reactive } from "./reactive";`,
+      "packages/reactivity/src/reactive.ts": `export const reactive = () => ({});`,
+      "packages/compiler-sfc/package.json": `{"name":"@vue/compiler-sfc","main":"./dist/compiler-sfc.cjs.js"}`,
+      "packages/compiler-sfc/src/index.ts": `export { compile } from "./template";`,
+      "packages/compiler-sfc/src/template.ts": `export const compile = () => "";`,
+      "packages/vue/package.json": `{"name":"vue","main":"./dist/vue.cjs.js"}`,
+      "packages/vue/src/index.ts": `export { reactive } from "@vue/reactivity";`,
+      "a.test.ts": `import { compile } from "@vue/compiler-sfc"; compile();`,
+      "z.test.ts": `import { reactive } from "vue"; reactive();`,
+    };
+    expect(select(files, ["packages/compiler-sfc/src/template.ts"])).toEqual(["a.test.ts"]);
+    expect(select(files, ["packages/reactivity/src/reactive.ts"])).toEqual(["z.test.ts"]);
+  });
+
+  test("resolves workspace packages and aliases through vitest resolve.alias (object and array forms)", () => {
+    const baseFiles = {
+      "package.json": `{"dependencies":{"@vue/reactivity":"workspace:*","@vue/compiler-sfc":"workspace:*"}}`,
+      "packages/reactivity/package.json": `{"name":"@vue/reactivity","main":"./dist/reactivity.cjs.js"}`,
+      "packages/reactivity/src/index.ts": `export { reactive } from "./reactive";`,
+      "packages/reactivity/src/reactive.ts": `export const reactive = () => ({});`,
+      "packages/compiler-sfc/package.json": `{"name":"@vue/compiler-sfc","main":"./dist/compiler-sfc.cjs.js"}`,
+      "packages/compiler-sfc/src/index.ts": `export { compile } from "./template";`,
+      "packages/compiler-sfc/src/template.ts": `export const compile = () => "";`,
+      "a.test.ts": `import { compile } from "@vue/compiler-sfc"; compile();`,
+      "z.test.ts": `import { reactive } from "@vue/reactivity"; reactive();`,
+    };
+    // Object form with path.resolve(__dirname, ...) and fileURLToPath(new URL(..., import.meta.url))
+    const objConfig = `
+      import path from "node:path";
+      import { fileURLToPath } from "node:url";
+      export default {
+        resolve: {
+          alias: {
+            "@vue/reactivity": path.resolve(__dirname, "packages/reactivity/src"),
+            "@vue/compiler-sfc": fileURLToPath(new URL("./packages/compiler-sfc/src", import.meta.url)),
+          },
+        },
+      };
+    `;
+    expect(select({ ...baseFiles, "vitest.config.ts": objConfig }, ["packages/compiler-sfc/src/template.ts"])).toEqual([
+      "a.test.ts",
+    ]);
+    // Array form with RegExp find
+    const arrConfig = `
+      export default {
+        resolve: {
+          alias: [
+            { find: /^@vue\\/(.+)$/, replacement: "./packages/$1/src" },
+          ],
+        },
+      };
+    `;
+    expect(select({ ...baseFiles, "vitest.config.ts": arrConfig }, ["packages/compiler-sfc/src/template.ts"])).toEqual([
+      "a.test.ts",
+    ]);
+    expect(select({ ...baseFiles, "vitest.config.ts": arrConfig }, ["packages/reactivity/src/reactive.ts"])).toEqual([
+      "z.test.ts",
+    ]);
+  });
+
+  test("an aliased import of an unreadable file still marks the importer unclear", () => {
+    const files = {
+      "tsconfig.json": `{"compilerOptions":{"paths":{"@/*":["./*"]}}}`,
+      "Comp.vue": `<script setup>import { a } from "./src/a"</script>`,
+      "a.test.ts": direct,
+      "z.test.ts": `import C from "@/Comp.vue"; C;`,
+    };
+    expect(select(files, ["src/a.ts"])).toEqual(ALL);
+  });
+
   test("runs everything for languages whose imports are not traced", () => {
     expect(select({ "a.test.ts": direct }, ["src/a.ts"], "pytest")).toEqual(ALL);
   });
