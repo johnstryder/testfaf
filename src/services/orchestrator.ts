@@ -340,13 +340,14 @@ export const TestOrchestratorLive = Layer.effect(
             Effect.orElseSucceed(() => null),
           );
           const useCache = !req.noCache && linked !== null;
+          const externalRef = req.externalRef?.trim() || undefined;
           // A boundary test may reach an app outside the workspace, which the snapshot hash does
           // not cover: its pass is reused only for the same `externalRef`.
           const boundary = new Set(
             useCache ? yield* graph.boundaryTests({ rootDir: rev.rootDir, runner, allTests }) : [],
           );
           const isCacheable = (files: ReadonlyArray<string>) =>
-            useCache && (req.externalRef !== undefined || !files.some((f) => boundary.has(f)));
+            useCache && (externalRef !== undefined || !files.some((f) => boundary.has(f)));
           const keyOf = (files: ReadonlyArray<string>, partition?: string) => {
             const crosses = files.some((f) => boundary.has(f));
             return cache.computeKey({
@@ -358,7 +359,7 @@ export const TestOrchestratorLive = Layer.effect(
               isolation,
               allFiles,
               ...(partition !== undefined ? { partition } : {}),
-              ...(crosses && req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
+              ...(crosses && externalRef !== undefined ? { externalRef } : {}),
             });
           };
 

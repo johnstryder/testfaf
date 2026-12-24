@@ -161,4 +161,37 @@ describe("cached results", () => {
     expect(res.status).toBe(400);
     expect(revisions()).toBe(before);
   });
+
+  test("externalRef keys boundary shards without affecting non-boundary shard cache keys", async () => {
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "bun",
+      files: {
+        "unit.test.ts": `import { expect, test } from "bun:test"; test("u", () => expect(1).toBe(1));`,
+        "boundary.test.ts": `// @testfaf-boundary\nimport { expect, test } from "bun:test"; test("b", () => expect(1).toBe(1));`,
+      },
+    });
+    const shardByFile = (run: any, file: string) => run.shards.find((s: any) => s.files.includes(file));
+
+    // Without externalRef (or with blank externalRef), only the non-boundary shard is cached.
+    const r1 = await post("/v0/run_test", { workspaceId, shards: 2 });
+    const r2 = await post("/v0/run_test", { workspaceId, shards: 2 });
+    const rBlank1 = await post("/v0/run_test", { workspaceId, shards: 2, externalRef: "   " });
+    const rBlank2 = await post("/v0/run_test", { workspaceId, shards: 2, externalRef: "   " });
+    expect([shardByFile(r1, "unit.test.ts").cached, shardByFile(r1, "boundary.test.ts").cached]).toEqual([false, false]);
+    expect([shardByFile(r2, "unit.test.ts").cached, shardByFile(r2, "boundary.test.ts").cached]).toEqual([true, false]);
+    expect([shardByFile(rBlank1, "unit.test.ts").cached, shardByFile(rBlank1, "boundary.test.ts").cached]).toEqual([true, false]);
+    expect([shardByFile(rBlank2, "unit.test.ts").cached, shardByFile(rBlank2, "boundary.test.ts").cached]).toEqual([true, false]);
+
+    // With externalRef, the boundary shard gets a ref-specific cache key; the unit shard keeps its key.
+    const rRef1a = await post("/v0/run_test", { workspaceId, shards: 2, externalRef: "sha-1" });
+    const rRef1b = await post("/v0/run_test", { workspaceId, shards: 2, externalRef: "sha-1" });
+    const rRef2 = await post("/v0/run_test", { workspaceId, shards: 2, externalRef: "sha-2" });
+    expect(shardByFile(rRef1a, "boundary.test.ts").cached).toBe(false);
+    expect(shardByFile(rRef1b, "boundary.test.ts").cached).toBe(true);
+    expect(shardByFile(rRef2, "boundary.test.ts").cached).toBe(false);
+    expect(shardByFile(rRef1a, "boundary.test.ts").cacheKey).not.toBe(shardByFile(rRef2, "boundary.test.ts").cacheKey);
+    expect(shardByFile(rRef1a, "unit.test.ts").cacheKey).toBe(shardByFile(rRef2, "unit.test.ts").cacheKey);
+    expect(shardByFile(rRef2, "unit.test.ts").cached).toBe(true);
+  });
 });

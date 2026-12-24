@@ -76,3 +76,91 @@ test("a boundary test's pass is not reused unless the run names the outside vers
   const next = await post("/v0/run_test", { workspaceId, shards: 2, externalRef: "app@2" });
   expect([next.ok, cachedFiles(next)]).toEqual([false, ["a.test.ts"]]);
 });
+
+const outside = [
+  {
+    runner: "playwright",
+    file: "e2e/app.spec.ts",
+    files: (url: string) => ({
+      "package.json": "{}",
+      "e2e/app.spec.ts": `import { expect, test } from "@playwright/test";\ntest("app", async ({ page }) => { await page.goto("${url}"); await expect(page.locator("body")).toHaveText("ok"); });\n`,
+    }),
+  },
+  {
+    runner: "pytest",
+    file: "test_live.py",
+    files: (url: string) => ({
+      "test_live.py": `import requests\n\ndef test_app():\n    assert requests.get("${url}").text == "ok"\n`,
+    }),
+  },
+];
+
+test.each(outside)("a $runner boundary suite skips cache without a non-empty externalRef and keys on it when given", async ({ runner, file, files }) => {
+  const bin = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-boundary-bin-"));
+  const url = `http://127.0.0.1:${app.port}/`;
+  Fs.writeFileSync(
+    Path.join(bin, runner),
+    `#!${process.execPath}\nconst ok = (await (await fetch("${url}")).text()) === "ok";\nconsole.log(ok ? "  1 passed (0.1s)" : "  1 failed");\nprocess.exit(ok ? 0 : 1);\n`,
+    { mode: 0o755 },
+  );
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    answer = "ok";
+    const { workspaceId, detected } = await post("/v0/upload_test", { runner, files: files(url) });
+    expect([detected.kind, detected.testFiles]).toEqual([runner, [file]]);
+    const run = async (externalRef?: string) => {
+      const r = await post("/v0/run_test", { workspaceId, ...(externalRef !== undefined ? { externalRef } : {}) });
+      return [r.ok, r.failed, r.executedShards, r.cachedShards];
+    };
+    const passedNow = [true, 0, 1, 0];
+    const passedFromCache = [true, 0, 0, 1];
+    const failedNow = [false, 1, 1, 0];
+
+    // Without externalRef (or with a blank one), every run executes live.
+    expect(await run()).toEqual(passedNow);
+    expect(await run()).toEqual(passedNow);
+    expect(await run("")).toEqual(passedNow);
+    expect(await run("")).toEqual(passedNow);
+    expect(await run("   ")).toEqual(passedNow);
+    expect(await run("   ")).toEqual(passedNow);
+
+    // With a non-empty externalRef, the pass is cached and reused for the same ref.
+    expect(await run("app@1")).toEqual(passedNow);
+    expect(await run("app@1")).toEqual(passedFromCache);
+
+    // A new externalRef (or omitting it) runs fresh against the external app.
+    answer = "broken";
+    expect(await run("app@2")).toEqual(failedNow);
+    expect(await run()).toEqual(failedNow);
+  } finally {
+    process.env.PATH = path;
+    Fs.rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test("a non-boundary pytest suite is cached normally and unaffected by externalRef", async () => {
+  const bin = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-pytest-unit-bin-"));
+  Fs.writeFileSync(
+    Path.join(bin, "pytest"),
+    `#!${process.execPath}\nconsole.log("1 passed in 0.01s");\nprocess.exit(0);\n`,
+    { mode: 0o755 },
+  );
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "pytest",
+      files: { "test_unit.py": "def test_math():\n    assert 1 + 1 == 2\n" },
+    });
+    const first = await post("/v0/run_test", { workspaceId });
+    expect([first.ok, first.executedShards, first.cachedShards]).toEqual([true, 1, 0]);
+    const second = await post("/v0/run_test", { workspaceId });
+    expect([second.ok, second.executedShards, second.cachedShards]).toEqual([true, 0, 1]);
+    const withRef = await post("/v0/run_test", { workspaceId, externalRef: "app@2" });
+    expect([withRef.ok, withRef.executedShards, withRef.cachedShards]).toEqual([true, 0, 1]);
+  } finally {
+    process.env.PATH = path;
+    Fs.rmSync(bin, { recursive: true, force: true });
+  }
+});
