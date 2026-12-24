@@ -228,14 +228,22 @@ export const TestCaseResult = Schema.Struct({
 export type TestCaseResult = typeof TestCaseResult.Type;
 
 /**
- * How a failing shard was classified, file-level (no per-test parsing yet). `failed`: red on
- * every attempt. `flaky`: red, then green on a rerun of the same files on the same content.
- * `timeout`: the first attempt timed out; timeouts are not rerun.
+ * How a failing shard was classified, file-level. `failed`: red on every attempt (including
+ * when rerun alone). `flaky`: red, then green on a rerun of the same files on the same content.
+ * `order_dependent`: confirmed red with its shard-mates, then green when the failing file(s)
+ * ran alone (a shard of 1). `timeout`: the first attempt timed out; timeouts are not rerun.
  */
-export const FlakeStatus = Schema.Literals(["failed", "flaky", "timeout"]);
+export const FlakeStatus = Schema.Literals(["failed", "flaky", "order_dependent", "timeout"]);
 export type FlakeStatus = typeof FlakeStatus.Type;
 
-export const AttemptOutcome = Schema.Literals(["pass", "fail", "timeout"]);
+export const AttemptOutcome = Schema.Literals([
+  "pass",
+  "fail",
+  "timeout",
+  "pass(alone)",
+  "fail(alone)",
+  "timeout(alone)",
+]);
 export type AttemptOutcome = typeof AttemptOutcome.Type;
 
 export const ShardResult = Schema.Struct({
@@ -257,12 +265,19 @@ export const ShardResult = Schema.Struct({
   tests: Schema.optionalKey(Schema.Array(TestCaseResult)),
   /**
    * Set on every shard that is not ok. A red is rerun (up to twice, same files, fresh sandbox)
-   * only when in doubt: a file has flake history, or passed on the green parent revision. A
-   * `flaky` shard stays `ok: false`; testfaf already reran it, so the caller should not.
+   * only when in doubt: a file has flake history, or passed on the green parent revision. On a
+   * confirmed failure in a multi-file shard, each failing file is rerun alone (a shard of 1);
+   * passing alone reports `order_dependent`. A `flaky` or `order_dependent` shard stays
+   * `ok: false`; testfaf already reran it, so the caller should not.
    */
   flakeStatus: Schema.optionalKey(FlakeStatus),
-  /** Each execution of the shard in order, e.g. `["fail", "pass"]`. `durationMs` sums them all. */
+  /** Each execution of the shard in order, e.g. `["fail", "pass"]` or `["fail", "pass(alone)"]`. `durationMs` sums them all. */
   attempts: Schema.optionalKey(Schema.Array(AttemptOutcome)),
+  /**
+   * SHA-256 of the shard's sorted file list, recorded with the outcome so a later bisection
+   * can identify which peer set caused an `order_dependent` failure.
+   */
+  shardPeersHash: Schema.optionalKey(Schema.String),
   /**
    * Phase timestamps, in ms since the `run_test` call began. `dispatchedAt`: handed to the
    * backend (or looked up in the cache). `readyAt`: the isolation is up (process spawned,
