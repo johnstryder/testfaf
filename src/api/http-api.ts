@@ -14,6 +14,7 @@ import {
   RunTestResponse,
   SendCodeDiffRequest,
   SendCodeDiffResponse,
+  TestChangesResponse,
   UploadTestRequest,
   UploadTestResponse,
   WorkspaceListResponse,
@@ -108,6 +109,21 @@ export const GetWorkspaceEndpoint = HttpApiEndpoint.get(
   },
 );
 
+export const GetWorkspaceTestChangesEndpoint = HttpApiEndpoint.get(
+  "getWorkspaceTestChanges",
+  "/v0/workspaces/:workspaceId/test-changes",
+  {
+    params: Schema.Struct({ workspaceId: Schema.String }),
+    query: Schema.Struct({
+      from: Schema.optionalKey(Schema.String),
+      to: Schema.optionalKey(Schema.String),
+      format: Schema.optionalKey(Schema.Literals(["json", "md", "markdown"])),
+    }),
+    success: TestChangesResponse,
+    error: [HttpApiError.BadRequest, HttpApiError.NotFound],
+  },
+);
+
 export const DeleteWorkspaceEndpoint = HttpApiEndpoint.delete(
   "deleteWorkspace",
   "/v0/workspaces/:workspaceId",
@@ -127,6 +143,7 @@ export class TestfafGroup extends HttpApiGroup.make("Testfaf")
   .add(MutateDiffEndpoint)
   .add(ListWorkspacesEndpoint)
   .add(GetWorkspaceEndpoint)
+  .add(GetWorkspaceTestChangesEndpoint)
   .add(DeleteWorkspaceEndpoint) {}
 
 export class TestfafApi extends HttpApi.make("TestfafApi").add(

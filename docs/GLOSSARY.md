@@ -221,5 +221,5 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 | **`strict: true`** | Opt-in. Makes `ok` false only for an unjustified test-only edit that turned red to green. |
 | **`differential: true`** | Opt-in flag: run old tests on new code. |
 | **`baseRef`** | Optional on `upload_test`. The base becomes the git merge-base, so weakening from before the upload shows up. |
-| **`/v0/workspaces/:id/test-changes`** | Proposed reviewer endpoint (JSON + Markdown). |
+| **`/v0/workspaces/:id/test-changes`** | **Shipped.** Reviewer endpoint returning ranked findings with before/after hunks and trajectory (JSON by default; Markdown via `Accept: text/markdown` or `?format=md`). Every finding is listed whatever its score. |
 | **patch deletions in `deletedFiles`** | **Shipped (first slice).** A file a `patch` removes (a deletion, or a rename's old name) is now listed in `deletedFiles`, not only in `changedFiles`. |

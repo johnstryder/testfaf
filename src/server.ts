@@ -22,6 +22,7 @@ import { ResultCache, SqliteResultCacheLive } from "./services/cache.ts";
 import { RunnerDetectorLive } from "./services/detector.ts";
 import { SqliteFileDurationsLive } from "./services/durations.ts";
 import { DependencyGraphLive } from "./services/graph.ts";
+import { formatTestChangesMarkdown, wantsMarkdown } from "./services/integrity.ts";
 import {
   TestOrchestrator,
   TestOrchestratorLive,
@@ -157,6 +158,29 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
               Effect.fail(new HttpApiError.NotFound()),
             ),
           );
+        }),
+      )
+      .handle("getWorkspaceTestChanges", ({ params, query, request }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* TestOrchestrator;
+          const report = yield* orchestrator
+            .getTestChanges({
+              workspaceId: params.workspaceId,
+              ...(query.from !== undefined ? { from: query.from } : {}),
+              ...(query.to !== undefined ? { to: query.to } : {}),
+            })
+            .pipe(
+              Effect.catchTags({
+                WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+                RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              }),
+            );
+          if (wantsMarkdown(request.headers.accept, query.format)) {
+            return HttpServerResponse.text(formatTestChangesMarkdown(report), {
+              contentType: "text/markdown; charset=utf-8",
+            });
+          }
+          return report;
         }),
       )
       .handle("deleteWorkspace", ({ params }) =>

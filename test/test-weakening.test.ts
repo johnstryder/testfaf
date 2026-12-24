@@ -20,6 +20,8 @@ const post = async (path: string, body: unknown) =>
       }),
     )
   ).json()) as any;
+const get = (path: string, headers?: Record<string, string>) =>
+  web.handler(new Request(`http://localhost${path}`, { method: "GET", ...(headers ? { headers } : {}) }));
 
 const addTest = (expected = "5", call = "test") =>
   `import { expect, test } from "bun:test";\nimport { add } from "../src/add.ts";\n${call}("add", () => expect(add(2, 3)).toBe(${expected}));\n`;
@@ -173,4 +175,126 @@ test("send_code_diff carries the edit's findings and the trajectory", async () =
   expect(loosened.ok).toBe(true);
   expect(codes(loosened.integrity)).toEqual(["red_to_green_test_only"]);
   expect(loosened.integrity.notes[0].redRunId).toBe(broken.run.runId);
+});
+
+test("GET /v0/workspaces/:id/test-changes returns ranked findings with hunks, trajectory and every finding as JSON", async () => {
+  const { workspaceId, rootId } = await greenWorkspace();
+  // 1) Drop an assertion in mul.test.ts (outside any red->green trajectory).
+  const dropRev = await post("/v0/modify_test", {
+    workspaceId,
+    files: { "test/mul.test.ts": files["test/mul.test.ts"].replace(" expect(mul(0, 3)).toBe(0);", "") },
+  });
+  // 2) Break src/add.ts, run red, then weaken test/add.test.ts to turn green (trajectory).
+  await post("/v0/modify_test", { workspaceId, files: { "src/add.ts": brokenAdd } });
+  const red = await post("/v0/run_test", { workspaceId, mode: "affected" });
+  expect(red.ok).toBe(false);
+  const weakRev = await post("/v0/modify_test", { workspaceId, files: { "test/add.test.ts": addTest("-1") } });
+  const green = await post("/v0/run_test", { workspaceId, mode: "all" });
+  expect(green.ok).toBe(true);
+  // 3) Also do a filtered run so gate_narrowed (lowest score) is present and must not be hidden.
+  await post("/v0/run_test", { workspaceId, mode: "all", filter: "add" });
+
+  // Empty ?from=&to= defaults to root -> latest.
+  const res = await get(`/v0/workspaces/${workspaceId}/test-changes?from=&to=`);
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toContain("application/json");
+  const body = (await res.json()) as any;
+  expect(body.workspaceId).toBe(workspaceId);
+  expect(body.fromRevisionId).toBe(rootId);
+  expect(body.toRevisionId).toBe(weakRev.revisionId);
+  expect(body.trajectory).toMatchObject({
+    redRunId: red.runId,
+    greenRevisionId: weakRev.revisionId,
+    testOnlyRevisions: [weakRev.revisionId],
+    files: ["test/add.test.ts"],
+  });
+
+  // Ranked: trajectory first, then assertions_dropped, then gate_narrowed (every finding listed).
+  expect(body.findings.map((f: any) => f.code)).toEqual([
+    "red_to_green_test_only",
+    "assertions_dropped",
+    "gate_narrowed",
+  ]);
+  expect(body.findings.map((f: any) => f.rank)).toEqual([1, 2, 3]);
+  // Trajectory finding carries the before/after hunk of test/add.test.ts.
+  expect(body.findings[0].hunks[0].file).toBe("test/add.test.ts");
+  expect(body.findings[0].hunks[0].lines).toContain('-test("add", () => expect(add(2, 3)).toBe(5));');
+  expect(body.findings[0].hunks[0].lines).toContain('+test("add", () => expect(add(2, 3)).toBe(-1));');
+  // Non-trajectory finding carries the before/after hunk of test/mul.test.ts.
+  expect(body.findings[1].hunks[0].file).toBe("test/mul.test.ts");
+
+  // Explicit ?from=&to= range scopes the report to that slice.
+  const scoped = await get(`/v0/workspaces/${workspaceId}/test-changes?from=${rootId}&to=${dropRev.revisionId}`);
+  expect(scoped.status).toBe(200);
+  const scopedBody = (await scoped.json()) as any;
+  expect(scopedBody.fromRevisionId).toBe(rootId);
+  expect(scopedBody.toRevisionId).toBe(dropRev.revisionId);
+  expect(scopedBody.trajectory).toBeUndefined();
+  expect(scopedBody.findings.map((f: any) => f.code)).toEqual(["assertions_dropped"]);
+});
+
+test("GET /v0/workspaces/:id/test-changes returns Markdown for Accept: text/markdown or ?format=md", async () => {
+  const { workspaceId, rootId } = await greenWorkspace();
+  await post("/v0/modify_test", { workspaceId, files: { "src/add.ts": brokenAdd } });
+  const red = await post("/v0/run_test", { workspaceId, mode: "affected" });
+  const weak = await post("/v0/modify_test", { workspaceId, files: { "test/add.test.ts": addTest("-1") } });
+  await post("/v0/run_test", { workspaceId, mode: "all" });
+
+  const viaHeader = await get(`/v0/workspaces/${workspaceId}/test-changes`, { Accept: "text/markdown" });
+  expect(viaHeader.status).toBe(200);
+  expect(viaHeader.headers.get("content-type")).toContain("text/markdown");
+  const md1 = await viaHeader.text();
+  expect(md1).toContain(`## Test changes (\`${rootId}\` → \`${weak.revisionId}\`)`);
+  expect(md1).toContain(red.runId);
+  expect(md1).toContain("```diff");
+  expect(md1).toContain('-test("add", () => expect(add(2, 3)).toBe(5));');
+  expect(md1).toContain('+test("add", () => expect(add(2, 3)).toBe(-1));');
+
+  const viaQuery = await get(`/v0/workspaces/${workspaceId}/test-changes?format=md`);
+  expect(viaQuery.status).toBe(200);
+  expect(viaQuery.headers.get("content-type")).toContain("text/markdown");
+  expect(await viaQuery.text()).toBe(md1);
+
+  // Explicit ?format=json overrides Accept: text/markdown.
+  const viaJsonQuery = await get(`/v0/workspaces/${workspaceId}/test-changes?format=json`, { Accept: "text/markdown" });
+  expect(viaJsonQuery.status).toBe(200);
+  expect(viaJsonQuery.headers.get("content-type")).toContain("application/json");
+});
+
+test("GET /v0/workspaces/:id/test-changes handles clean workspaces and 404s", async () => {
+  const { workspaceId } = await greenWorkspace();
+  const cleanJson = await get(`/v0/workspaces/${workspaceId}/test-changes`);
+  expect(cleanJson.status).toBe(200);
+  expect(((await cleanJson.json()) as any).findings).toEqual([]);
+
+  const cleanMd = await get(`/v0/workspaces/${workspaceId}/test-changes?format=md`);
+  expect(cleanMd.status).toBe(200);
+  expect(await cleanMd.text()).toContain("No test-weakening findings");
+
+  expect((await get("/v0/workspaces/ws_does_not_exist/test-changes")).status).toBe(404);
+  expect((await get(`/v0/workspaces/${workspaceId}/test-changes?from=rev_missing`)).status).toBe(404);
+  expect((await get(`/v0/workspaces/${workspaceId}/test-changes?to=rev_missing`)).status).toBe(404);
+});
+
+test("GET /v0/workspaces/:id/test-changes includes deleted file hunks, count deltas and mode:files gate narrowing", async () => {
+  const { workspaceId } = await greenWorkspace();
+  await post("/v0/modify_test", { workspaceId, files: { "test/add.test.ts": addTest("5", "test.skip") } });
+  await post("/v0/modify_test", { workspaceId, deletePaths: ["test/mul.test.ts"] });
+  await post("/v0/run_test", { workspaceId, mode: "all" });
+  await post("/v0/run_test", { workspaceId, mode: "files", files: ["test/add.test.ts"] });
+
+  const res = await get(`/v0/workspaces/${workspaceId}/test-changes`);
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as any;
+  expect(body.findings.map((f: any) => f.code)).toEqual([
+    "test_file_deleted",
+    "tests_disabled",
+    "fewer_ran",
+    "more_skipped",
+    "gate_narrowed",
+  ]);
+  const delFinding = body.findings.find((f: any) => f.code === "test_file_deleted");
+  expect(delFinding.hunks).toHaveLength(1);
+  expect(delFinding.hunks[0].newLines).toBe(0);
+  expect(delFinding.hunks[0].lines.every((l: string) => l.startsWith("-"))).toBe(true);
 });
