@@ -174,8 +174,10 @@ export interface SnapshotStoreService {
     readonly before: RevisionRecord;
     readonly after: RevisionRecord;
     readonly paths: ReadonlyArray<string>;
-    /** What else decided `paths`, such as the runner. */
+    /** What else decided `paths`, such as the runner or `"differential"`. */
     readonly key: string;
+    /** Optional runner override for the overlay; defaults to `after`'s or `before`'s chosen runner. */
+    readonly runnerOverride?: RunnerKind;
   }) => Effect.Effect<RevisionRecord, SnapshotStoreError>;
 
   /** A remembered fail-before result for `key`, if any. */
@@ -1098,7 +1100,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           return { before: current, delta: [...delta].sort() };
         }),
 
-      forkOverlay: ({ before, after, paths, key }) =>
+      forkOverlay: ({ before, after, paths, key, runnerOverride }) =>
         Effect.gen(function* () {
           const known = db
             .query(
@@ -1135,7 +1137,11 @@ export const LocalSnapshotStoreLive = Layer.effect(
               });
             },
           });
-          const detected = yield* detector.detect(revDir, after.detected.chosen ? after.detected.kind : undefined);
+          const detected = yield* detector.detect(
+            revDir,
+            runnerOverride ??
+              (after.detected.chosen ? after.detected.kind : before.detected.chosen ? before.detected.kind : undefined),
+          );
           const now = new Date().toISOString();
           db.transaction(() => {
             if (known) db.query("DELETE FROM overlays WHERE overlay_revision_id = ?1").run(known.id);
