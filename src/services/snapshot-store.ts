@@ -15,9 +15,12 @@ import {
   WorkspaceNotFound,
 } from "../errors.ts";
 import type {
+  AttemptOutcome,
   DetectedRunner,
   DetectedSuite,
   IsolationMode,
+  QuarantineEntry,
+  QuarantineStatus,
   RunMode,
   RunnerKind,
   SelectionCoverage,
@@ -27,6 +30,13 @@ import { RunnerDetector } from "./detector.ts";
 import { WHOLE_PROJECT } from "./rstest.ts";
 import { isBloodRoot } from "./blood.ts";
 import { computeSnapshotHash } from "./fingerprint.ts";
+import {
+  addDaysIso,
+  ageDaysSince,
+  exitBarFor,
+  isExpired,
+  withinReentryWindow,
+} from "./quarantine.ts";
 
 /** One suite's part of a `run_test` call, as kept in the `runs` table. */
 export interface RunRecord {
@@ -213,6 +223,45 @@ export interface SnapshotStoreService {
     runner: RunnerKind,
     files: ReadonlyArray<string>,
   ) => Effect.Effect<void>;
+
+  /** Lists quarantine entries for `repoId` (optionally filtered by `runner`), expiring past-TTL rows. */
+  readonly listQuarantined: (
+    repoId: string,
+    runner?: RunnerKind,
+  ) => Effect.Effect<Array<QuarantineEntry>>;
+
+  /** Quarantines (or re-quarantines) a test file for `repoId` and `runner`. */
+  readonly quarantineFile: (opts: {
+    readonly repoId: string;
+    readonly runner: RunnerKind;
+    readonly file: string;
+    readonly reason: string;
+    readonly owner: string;
+  }) => Effect.Effect<QuarantineEntry, InvalidInputError>;
+
+  /** Removes a file from quarantine; returns true if an entry existed. */
+  readonly unquarantineFile: (
+    repoId: string,
+    runner: RunnerKind,
+    file: string,
+  ) => Effect.Effect<boolean>;
+
+  /**
+   * Advances a file's quarantine lifecycle after an unfiltered run outcome:
+   * TTL expiry, auto-exit after M passes across >= D distinct hashes, 14-day re-entry with higher bar,
+   * or ejection to failing after N straight failures. Returns null when the file has no relevant entry.
+   */
+  readonly recordQuarantineOutcome: (opts: {
+    readonly repoId: string;
+    readonly runner: RunnerKind;
+    readonly file: string;
+    readonly snapshotHash: string;
+    readonly outcome: AttemptOutcome;
+    readonly flipped: boolean;
+  }) => Effect.Effect<{
+    readonly entry: QuarantineEntry;
+    readonly transitioned?: "exited" | "expired" | "ejected" | "reentered";
+  } | null>;
 
   /** Appends one suite's part of a `run_test` call to the `runs` log. */
   readonly recordRun: (run: RunRecord) => Effect.Effect<void>;
@@ -536,6 +585,47 @@ interface RunRow {
   escaped_json: string | null;
 }
 
+interface QuarantineRow {
+  repo_id: string;
+  runner: string;
+  file: string;
+  status: string;
+  owner: string;
+  reason: string;
+  quarantined_at: string;
+  expires_at: string;
+  exited_at: string | null;
+  consecutive_passes: number;
+  pass_hashes_json: string;
+  consecutive_failures: number;
+  required_passes: number;
+  required_hashes: number;
+  reentry_count: number;
+  updated_at: string;
+}
+
+const rowToQuarantineEntry = (row: QuarantineRow, now: Date): QuarantineEntry => {
+  const hashes = JSON.parse(row.pass_hashes_json) as Array<string>;
+  return {
+    repoId: row.repo_id,
+    runner: row.runner as RunnerKind,
+    file: row.file,
+    status: row.status as QuarantineStatus,
+    owner: row.owner,
+    reason: row.reason,
+    quarantinedAt: row.quarantined_at,
+    expiresAt: row.expires_at,
+    ...(row.exited_at !== null ? { exitedAt: row.exited_at } : {}),
+    ageDays: ageDaysSince(row.quarantined_at, now),
+    consecutivePasses: row.consecutive_passes,
+    distinctPassHashes: hashes.length,
+    requiredPasses: row.required_passes,
+    requiredHashes: row.required_hashes,
+    consecutiveFailures: row.consecutive_failures,
+    reentryCount: row.reentry_count,
+  };
+};
+
 const rowToRun = (row: RunRow): RunRecord => ({
   runId: row.run_id,
   workspaceId: row.workspace_id,
@@ -644,6 +734,27 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       file TEXT NOT NULL,
       flips INTEGER NOT NULL,
       last_flip_at TEXT NOT NULL,
+      PRIMARY KEY (repo_id, runner, file)
+    );
+
+    -- File-level quarantine lifecycle, per repoId so it outlives workspaces (D1, D3).
+    CREATE TABLE IF NOT EXISTS quarantined_files (
+      repo_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      status TEXT NOT NULL,
+      owner TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      quarantined_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      exited_at TEXT,
+      consecutive_passes INTEGER NOT NULL DEFAULT 0,
+      pass_hashes_json TEXT NOT NULL DEFAULT '[]',
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      required_passes INTEGER NOT NULL,
+      required_hashes INTEGER NOT NULL,
+      reentry_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
       PRIMARY KEY (repo_id, runner, file)
     );
 
@@ -1233,7 +1344,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
 
       recordFlip: (repoId, runner, files) =>
         Effect.sync(() => {
-          const at = new Date().toISOString();
+          const at = (cfg.now ?? (() => new Date()))().toISOString();
           const flip = db.query(
             `INSERT INTO flaky_files (repo_id, runner, file, flips, last_flip_at) VALUES (?1, ?2, ?3, 1, ?4)
              ON CONFLICT (repo_id, runner, file) DO UPDATE SET flips = flips + 1, last_flip_at = ?4`,
@@ -1241,6 +1352,282 @@ export const LocalSnapshotStoreLive = Layer.effect(
           db.transaction(() => {
             for (const file of files) flip.run(repoId, runner, file, at);
           })();
+        }),
+
+      listQuarantined: (repoId, runner) =>
+        Effect.sync(() => {
+          const now = (cfg.now ?? (() => new Date()))();
+          const nowIso = now.toISOString();
+          const rows = (
+            runner !== undefined
+              ? db
+                  .query("SELECT * FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 ORDER BY file")
+                  .all(repoId, runner)
+              : db
+                  .query("SELECT * FROM quarantined_files WHERE repo_id = ?1 ORDER BY runner, file")
+                  .all(repoId)
+          ) as Array<QuarantineRow>;
+
+          const expireStmt = db.query(
+            "UPDATE quarantined_files SET status = 'expired', updated_at = ?4 WHERE repo_id = ?1 AND runner = ?2 AND file = ?3",
+          );
+          const out: Array<QuarantineEntry> = [];
+          for (const row of rows) {
+            let current = row;
+            if (current.status === "active" && isExpired(current.expires_at, now)) {
+              expireStmt.run(current.repo_id, current.runner, current.file, nowIso);
+              current = { ...current, status: "expired", updated_at: nowIso };
+            }
+            out.push(rowToQuarantineEntry(current, now));
+          }
+          return out;
+        }),
+
+      quarantineFile: (opts) =>
+        Effect.gen(function* () {
+          const reason = opts.reason.trim();
+          if (!reason) {
+            return yield* new InvalidInputError({
+              message: "Quarantining a file requires a non-empty `reason`",
+            });
+          }
+          const now = (cfg.now ?? (() => new Date()))();
+          const nowIso = now.toISOString();
+          const existing = db
+            .query("SELECT * FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3")
+            .get(opts.repoId, opts.runner, opts.file) as QuarantineRow | null;
+
+          const existingExpired =
+            existing !== null &&
+            (existing.status === "expired" ||
+              (existing.status === "active" && isExpired(existing.expires_at, now)));
+
+          if (existingExpired && existing!.reason.trim() === reason) {
+            return yield* new InvalidInputError({
+              message:
+                "Quarantine TTL expired: re-quarantining requires a new reason different from the previous one",
+            });
+          }
+
+          const reentryCount = existing?.reentry_count ?? 0;
+          const { requiredPasses, requiredHashes } = exitBarFor(
+            cfg.quarantineExitPasses,
+            cfg.quarantineExitHashes,
+            reentryCount,
+          );
+          const expiresAt = addDaysIso(now, cfg.quarantineTtlDays);
+          const owner = opts.owner.trim() || existing?.owner || "unassigned";
+
+          const next: QuarantineRow = {
+            repo_id: opts.repoId,
+            runner: opts.runner,
+            file: opts.file,
+            status: "active",
+            owner,
+            reason,
+            quarantined_at: nowIso,
+            expires_at: expiresAt,
+            exited_at: null,
+            consecutive_passes: 0,
+            pass_hashes_json: "[]",
+            consecutive_failures: 0,
+            required_passes: requiredPasses,
+            required_hashes: requiredHashes,
+            reentry_count: reentryCount,
+            updated_at: nowIso,
+          };
+
+          db.query(
+            `INSERT INTO quarantined_files (
+               repo_id, runner, file, status, owner, reason, quarantined_at, expires_at, exited_at,
+               consecutive_passes, pass_hashes_json, consecutive_failures, required_passes,
+               required_hashes, reentry_count, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT (repo_id, runner, file) DO UPDATE SET
+               status = excluded.status,
+               owner = excluded.owner,
+               reason = excluded.reason,
+               quarantined_at = excluded.quarantined_at,
+               expires_at = excluded.expires_at,
+               exited_at = excluded.exited_at,
+               consecutive_passes = excluded.consecutive_passes,
+               pass_hashes_json = excluded.pass_hashes_json,
+               consecutive_failures = excluded.consecutive_failures,
+               required_passes = excluded.required_passes,
+               required_hashes = excluded.required_hashes,
+               reentry_count = excluded.reentry_count,
+               updated_at = excluded.updated_at`,
+          ).run(
+            next.repo_id,
+            next.runner,
+            next.file,
+            next.status,
+            next.owner,
+            next.reason,
+            next.quarantined_at,
+            next.expires_at,
+            next.exited_at,
+            next.consecutive_passes,
+            next.pass_hashes_json,
+            next.consecutive_failures,
+            next.required_passes,
+            next.required_hashes,
+            next.reentry_count,
+            next.updated_at,
+          );
+
+          return rowToQuarantineEntry(next, now);
+        }),
+
+      unquarantineFile: (repoId, runner, file) =>
+        Effect.sync(() => {
+          const res = db
+            .query("DELETE FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3")
+            .run(repoId, runner, file);
+          return res.changes > 0;
+        }),
+
+      recordQuarantineOutcome: (opts) =>
+        Effect.sync(() => {
+          const row = db
+            .query("SELECT * FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3")
+            .get(opts.repoId, opts.runner, opts.file) as QuarantineRow | null;
+          if (!row) return null;
+
+          const now = (cfg.now ?? (() => new Date()))();
+          const nowIso = now.toISOString();
+
+          const save = (next: QuarantineRow) => {
+            db.query(
+              `UPDATE quarantined_files SET
+                 status = ?4, owner = ?5, reason = ?6, quarantined_at = ?7, expires_at = ?8,
+                 exited_at = ?9, consecutive_passes = ?10, pass_hashes_json = ?11,
+                 consecutive_failures = ?12, required_passes = ?13, required_hashes = ?14,
+                 reentry_count = ?15, updated_at = ?16
+               WHERE repo_id = ?1 AND runner = ?2 AND file = ?3`,
+            ).run(
+              next.repo_id,
+              next.runner,
+              next.file,
+              next.status,
+              next.owner,
+              next.reason,
+              next.quarantined_at,
+              next.expires_at,
+              next.exited_at,
+              next.consecutive_passes,
+              next.pass_hashes_json,
+              next.consecutive_failures,
+              next.required_passes,
+              next.required_hashes,
+              next.reentry_count,
+              next.updated_at,
+            );
+          };
+
+          if (row.status === "active") {
+            if (isExpired(row.expires_at, now)) {
+              const next: QuarantineRow = { ...row, status: "expired", updated_at: nowIso };
+              save(next);
+              return { entry: rowToQuarantineEntry(next, now), transitioned: "expired" as const };
+            }
+
+            if (opts.outcome === "pass") {
+              const hashes = new Set<string>(JSON.parse(row.pass_hashes_json) as Array<string>);
+              hashes.add(opts.snapshotHash);
+              const consecutivePasses = row.consecutive_passes + 1;
+              if (consecutivePasses >= row.required_passes && hashes.size >= row.required_hashes) {
+                const next: QuarantineRow = {
+                  ...row,
+                  status: "exited",
+                  exited_at: nowIso,
+                  consecutive_passes: consecutivePasses,
+                  pass_hashes_json: JSON.stringify([...hashes]),
+                  consecutive_failures: 0,
+                  updated_at: nowIso,
+                };
+                save(next);
+                return { entry: rowToQuarantineEntry(next, now), transitioned: "exited" as const };
+              }
+              const next: QuarantineRow = {
+                ...row,
+                consecutive_passes: consecutivePasses,
+                pass_hashes_json: JSON.stringify([...hashes]),
+                consecutive_failures: 0,
+                updated_at: nowIso,
+              };
+              save(next);
+              return { entry: rowToQuarantineEntry(next, now) };
+            }
+
+            if (opts.flipped) {
+              // Still flaky (failed then passed on rerun): breaks pass streak, not straight-fail streak.
+              const next: QuarantineRow = {
+                ...row,
+                consecutive_passes: 0,
+                pass_hashes_json: "[]",
+                consecutive_failures: 0,
+                updated_at: nowIso,
+              };
+              save(next);
+              return { entry: rowToQuarantineEntry(next, now) };
+            }
+
+            const consecutiveFailures = row.consecutive_failures + 1;
+            if (consecutiveFailures >= cfg.quarantineEjectFailures) {
+              const next: QuarantineRow = {
+                ...row,
+                status: "ejected",
+                consecutive_passes: 0,
+                pass_hashes_json: "[]",
+                consecutive_failures: consecutiveFailures,
+                updated_at: nowIso,
+              };
+              save(next);
+              return { entry: rowToQuarantineEntry(next, now), transitioned: "ejected" as const };
+            }
+            const next: QuarantineRow = {
+              ...row,
+              consecutive_passes: 0,
+              pass_hashes_json: "[]",
+              consecutive_failures: consecutiveFailures,
+              updated_at: nowIso,
+            };
+            save(next);
+            return { entry: rowToQuarantineEntry(next, now) };
+          }
+
+          if (row.status === "exited") {
+            if (opts.flipped && withinReentryWindow(row.exited_at, cfg.quarantineReentryWindowDays, now)) {
+              const nextReentry = row.reentry_count + 1;
+              const { requiredPasses, requiredHashes } = exitBarFor(
+                cfg.quarantineExitPasses,
+                cfg.quarantineExitHashes,
+                nextReentry,
+              );
+              const next: QuarantineRow = {
+                ...row,
+                status: "active",
+                reason: `Re-quarantined after flipping within ${cfg.quarantineReentryWindowDays} days of exiting quarantine`,
+                quarantined_at: nowIso,
+                expires_at: addDaysIso(now, cfg.quarantineTtlDays),
+                exited_at: null,
+                consecutive_passes: 0,
+                pass_hashes_json: "[]",
+                consecutive_failures: 0,
+                required_passes: requiredPasses,
+                required_hashes: requiredHashes,
+                reentry_count: nextReentry,
+                updated_at: nowIso,
+              };
+              save(next);
+              return { entry: rowToQuarantineEntry(next, now), transitioned: "reentered" as const };
+            }
+            return null;
+          }
+
+          // `expired` or `ejected`: stays until an admin fixes, deletes, or re-quarantines with a new reason.
+          return { entry: rowToQuarantineEntry(row, now) };
         }),
 
       recordRun: (run) =>

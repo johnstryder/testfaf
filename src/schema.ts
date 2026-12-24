@@ -238,6 +238,78 @@ export type FlakeStatus = typeof FlakeStatus.Type;
 export const AttemptOutcome = Schema.Literals(["pass", "fail", "timeout"]);
 export type AttemptOutcome = typeof AttemptOutcome.Type;
 
+export const QuarantineStatus = Schema.Literals(["active", "exited", "expired", "ejected"]);
+export type QuarantineStatus = typeof QuarantineStatus.Type;
+
+/** One quarantined test file's metadata and lifecycle state. */
+export const QuarantineEntry = Schema.Struct({
+  repoId: Schema.String,
+  runner: RunnerKind,
+  file: Schema.String,
+  status: QuarantineStatus,
+  owner: Schema.String,
+  reason: Schema.String,
+  quarantinedAt: Schema.String,
+  expiresAt: Schema.String,
+  exitedAt: Schema.optionalKey(Schema.String),
+  ageDays: Schema.Number,
+  consecutivePasses: Schema.Number,
+  distinctPassHashes: Schema.Number,
+  requiredPasses: Schema.Number,
+  requiredHashes: Schema.Number,
+  consecutiveFailures: Schema.Number,
+  reentryCount: Schema.Number,
+});
+export type QuarantineEntry = typeof QuarantineEntry.Type;
+
+/** Outcome of a quarantined (or just-transitioned) file in a `run_test` call. */
+export const QuarantinedFileOutcome = Schema.Struct({
+  file: Schema.String,
+  runner: RunnerKind,
+  status: QuarantineStatus,
+  owner: Schema.String,
+  reason: Schema.String,
+  quarantinedAt: Schema.String,
+  expiresAt: Schema.String,
+  ageDays: Schema.Number,
+  outcome: AttemptOutcome,
+  blocking: Schema.Boolean,
+  consecutivePasses: Schema.Number,
+  distinctPassHashes: Schema.Number,
+  requiredPasses: Schema.Number,
+  requiredHashes: Schema.Number,
+  consecutiveFailures: Schema.Number,
+  note: Schema.optionalKey(Schema.String),
+});
+export type QuarantinedFileOutcome = typeof QuarantinedFileOutcome.Type;
+
+export const QuarantineFileRequest = Schema.Struct({
+  file: Schema.String,
+  runner: Schema.optionalKey(RunnerKind),
+  reason: Schema.String,
+  owner: Schema.optionalKey(Schema.String),
+});
+export type QuarantineFileRequest = typeof QuarantineFileRequest.Type;
+
+export const UnquarantineFileRequest = Schema.Struct({
+  file: Schema.String,
+  runner: Schema.optionalKey(RunnerKind),
+});
+export type UnquarantineFileRequest = typeof UnquarantineFileRequest.Type;
+
+export const UnquarantineFileResponse = Schema.Struct({
+  removed: Schema.Boolean,
+  file: Schema.String,
+  runner: RunnerKind,
+});
+export type UnquarantineFileResponse = typeof UnquarantineFileResponse.Type;
+
+export const QuarantineListResponse = Schema.Struct({
+  repoId: Schema.String,
+  entries: Schema.Array(QuarantineEntry),
+});
+export type QuarantineListResponse = typeof QuarantineListResponse.Type;
+
 export const ShardResult = Schema.Struct({
   shardIndex: Schema.Number,
   shardCount: Schema.Number,
@@ -404,6 +476,8 @@ export const SuiteRunResult = Schema.Struct({
   escape: Schema.optionalKey(
     Schema.Struct({ affectedRunId: Schema.String, files: Schema.Array(Schema.String) }),
   ),
+  /** Outcomes of quarantined files (or entries that exited, expired, or were ejected on this run). */
+  quarantined: Schema.optionalKey(Schema.Array(QuarantinedFileOutcome)),
   failBefore: Schema.optionalKey(FailBefore),
 });
 export type SuiteRunResult = typeof SuiteRunResult.Type;
@@ -447,6 +521,10 @@ export const RunTestResponse = Schema.Struct({
   suites: Schema.Array(SuiteRunResult),
   /** The primary suite's `failBefore`. Analytics only: it never affects `ok`. */
   failBefore: Schema.optionalKey(FailBefore),
+  /** Outcomes of quarantined files across all suites in this run. */
+  quarantined: Schema.optionalKey(Schema.Array(QuarantinedFileOutcome)),
+  /** Top-level warnings (e.g. quarantine budget exceeded). */
+  warnings: Schema.optionalKey(Schema.Array(Schema.String)),
   /**
    * On `mode: "all"`: findings since the last green revision before this one (else the upload),
    * the red -> test-only edit -> green trajectory, count drops against that revision's last full

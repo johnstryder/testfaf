@@ -32,6 +32,10 @@ import type {
   MutateDiffResponse,
   MutatedHunk,
   MutationOperator,
+  QuarantineEntry,
+  QuarantineFileRequest,
+  QuarantineListResponse,
+  QuarantinedFileOutcome,
   RunMode,
   RunTestRequest,
   RunTestResponse,
@@ -41,6 +45,8 @@ import type {
   ShardResult,
   SuiteRunResult,
   TestCaseResult,
+  UnquarantineFileRequest,
+  UnquarantineFileResponse,
   UploadTestRequest,
   UploadTestResponse,
 } from "../schema.ts";
@@ -62,6 +68,7 @@ import {
   vetMutants,
 } from "./mutate.ts";
 import { odinPackagesOf } from "./odin.ts";
+import { quarantineBudgetWarning, resolveCodeowner } from "./quarantine.ts";
 import { rstestScriptFlags } from "./rstest.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
@@ -119,6 +126,20 @@ export interface TestOrchestratorService {
     MutateDiffResponse,
     WorkspaceNotFound | RevisionNotFound | InvalidInputError | SandboxError
   >;
+
+  readonly listQuarantined: (
+    workspaceId: string,
+  ) => Effect.Effect<QuarantineListResponse, WorkspaceNotFound>;
+
+  readonly quarantineFile: (
+    workspaceId: string,
+    req: QuarantineFileRequest,
+  ) => Effect.Effect<QuarantineEntry, WorkspaceNotFound | RevisionNotFound | InvalidInputError>;
+
+  readonly unquarantineFile: (
+    workspaceId: string,
+    req: UnquarantineFileRequest,
+  ) => Effect.Effect<UnquarantineFileResponse, WorkspaceNotFound | RevisionNotFound>;
 }
 
 /** What the tests did on before, as remembered in `fail_before_memo`. */
@@ -231,6 +252,7 @@ export const TestOrchestratorLive = Layer.effect(
       mode: RunMode,
       isolation: IsolationMode,
       timeoutMs: number,
+      quiet = false,
     ): Effect.Effect<{ result: SuiteRunResult; selected: Array<string> }, SandboxError> =>
       Effect.gen(function* () {
           const runner = suite.kind;
@@ -541,13 +563,111 @@ export const TestOrchestratorLive = Layer.effect(
             (a, s) => a + s.durationMs,
             0,
           );
+
+          // Evaluate quarantine lifecycle for every executed/cached file on unfiltered non-quiet runs.
+          const quarantinedOutcomes: Array<QuarantinedFileOutcome> = [];
+          const nonBlockingQuarantined = new Set<string>();
+          if (!quiet && req.filter === undefined) {
+            const isTouchedByRevision = (file: string): boolean => {
+              if (changedHere.has(file)) return true;
+              if (changedHere.size === 0 || !GRAPH_RUNNERS.has(runner)) return false;
+              return collectShardClosure(rev.rootDir, [file]).some(
+                (dep) => changedHere.has(dep) && !LOADED_BY_EVERY_CLOSURE.has(dep),
+              );
+            };
+
+            for (const shard of shardResults) {
+              const failedTestFiles = shard.tests
+                ? new Set(shard.tests.filter((t) => t.status === "failed").map((t) => t.file))
+                : null;
+
+              for (const file of shard.files) {
+                const fileFailed = shard.ok
+                  ? false
+                  : failedTestFiles !== null && failedTestFiles.size > 0
+                    ? failedTestFiles.has(file)
+                    : true;
+                const outcome: AttemptOutcome = !fileFailed
+                  ? "pass"
+                  : shard.flakeStatus === "timeout"
+                    ? "timeout"
+                    : "fail";
+                const flipped = fileFailed && shard.flakeStatus === "flaky";
+
+                const updated = yield* store.recordQuarantineOutcome({
+                  repoId,
+                  runner,
+                  file,
+                  snapshotHash: rev.snapshotHash,
+                  outcome,
+                  flipped,
+                });
+                if (!updated) continue;
+
+                const { entry, transitioned } = updated;
+                const touched = isTouchedByRevision(file);
+                const blocking =
+                  entry.status === "active" && transitioned !== "reentered"
+                    ? touched
+                    : true;
+                if (!blocking) nonBlockingQuarantined.add(file);
+
+                let note: string | undefined;
+                if (transitioned === "exited") {
+                  note = `Auto-exited quarantine after ${entry.consecutivePasses} consecutive passes across ${entry.distinctPassHashes} distinct hashes`;
+                } else if (transitioned === "expired") {
+                  note = `Quarantine TTL expired after ${entry.ageDays} days; admin must fix, delete, or re-quarantine with a new reason`;
+                } else if (transitioned === "ejected") {
+                  note = `Ejected to failing after ${entry.consecutiveFailures} straight failures; now blocking`;
+                } else if (transitioned === "reentered") {
+                  note = `Re-quarantined with higher bar (${entry.requiredPasses} passes across >= ${entry.requiredHashes} hashes) after flipping within ${cfg.quarantineReentryWindowDays} days of exit`;
+                } else if (entry.status === "active" && touched) {
+                  note = "Blocking because revision changes touch this file or its import closure";
+                } else if (entry.status === "expired") {
+                  note = "Quarantine TTL expired; admin must fix, delete, or re-quarantine with a new reason";
+                } else if (entry.status === "ejected") {
+                  note = "Ejected to failing; now blocking";
+                }
+
+                quarantinedOutcomes.push({
+                  file: entry.file,
+                  runner: entry.runner,
+                  status: entry.status,
+                  owner: entry.owner,
+                  reason: entry.reason,
+                  quarantinedAt: entry.quarantinedAt,
+                  expiresAt: entry.expiresAt,
+                  ageDays: entry.ageDays,
+                  outcome,
+                  blocking,
+                  consecutivePasses: entry.consecutivePasses,
+                  distinctPassHashes: entry.distinctPassHashes,
+                  requiredPasses: entry.requiredPasses,
+                  requiredHashes: entry.requiredHashes,
+                  consecutiveFailures: entry.consecutiveFailures,
+                  ...(note !== undefined ? { note } : {}),
+                });
+              }
+            }
+          }
+
+          const shardBlockingOk = (s: ShardResult): boolean => {
+            if (s.ok) return true;
+            if (s.tests && s.tests.some((t) => t.status === "failed")) {
+              return s.tests
+                .filter((t) => t.status === "failed")
+                .every((t) => nonBlockingQuarantined.has(t.file));
+            }
+            return s.files.length > 0 && s.files.every((f) => nonBlockingQuarantined.has(f));
+          };
+
           // Skipped tests did not run. Tests were selected, so something changed since the last
           // green run: a run in which none of them ran proves nothing about the change.
-          const noneRan = shardResults.every((s) => s.ok) && passed + failed === 0;
+          const noneRan = shardResults.every(shardBlockingOk) && passed + failed === 0;
           const failedTests = REPORTS_TESTS.has(runner) ? failedTestsOf(shardResults) : undefined;
           // Tests known to be left out may fail. A run of named files does not claim to cover them.
           const missed = runner === "rstest" && mode !== "files" ? rstestScriptFlags(rev.rootDir).missed : null;
-          const ok = shardResults.every((s) => s.ok) && !noneRan && missed === null;
+          const ok = shardResults.every(shardBlockingOk) && !noneRan && missed === null;
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
           // A failed full run proves the revision red, whatever an earlier selection said.
           if (!ok && provesGreen && mode === "all") yield* store.unmarkGreen(rev, runner);
@@ -579,6 +699,7 @@ export const TestOrchestratorLive = Layer.effect(
             shards: shardResults,
             ...(failedTests !== undefined ? { failedTests } : {}),
             ...(imbalance !== undefined ? { imbalance } : {}),
+            ...(quarantinedOutcomes.length > 0 ? { quarantined: quarantinedOutcomes } : {}),
           };
           return { selected: selectedTests, result };
       });
@@ -612,6 +733,7 @@ export const TestOrchestratorLive = Layer.effect(
         "files",
         isolation,
         timeoutMs,
+        true,
       ).pipe(Effect.map(({ result }) => result.shards));
 
     /**
@@ -1261,14 +1383,34 @@ export const TestOrchestratorLive = Layer.effect(
           const mode: RunMode = req.mode ?? "all";
           const timeoutMs = req.timeoutMs ?? cfg.defaultTimeoutMs;
 
+          const suites = suitesToRun(detected, mode, req.runner !== undefined);
           const results: Array<SuiteRunResult> = [];
-          for (const suite of suitesToRun(detected, mode, req.runner !== undefined)) {
+          for (const suite of suites) {
             results.push(yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs));
           }
 
           const integrity = mode === "all" ? yield* runIntegrity(rev, req, results) : undefined;
           const primary = results[0]!;
           const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
+          const totalTestsInRepo = sum((r) => r.totalTestsInRepo);
+          const allQuarantined = results.flatMap((r) => r.quarantined ?? []);
+
+          // Top-level warning when active quarantined files exceed the repo's budget (default 5%).
+          const warnings: Array<string> = [];
+          const repoQuarantined = yield* store.listQuarantined(repoId);
+          const repoTestKeys = new Set(
+            suites.flatMap((s) => s.testFiles.map((f) => `${s.kind}:${f}`)),
+          );
+          const activeQuarantinedCount = repoQuarantined.filter(
+            (e) => e.status === "active" && repoTestKeys.has(`${e.runner}:${e.file}`),
+          ).length;
+          const budgetWarning = quarantineBudgetWarning(
+            activeQuarantinedCount,
+            totalTestsInRepo,
+            cfg.quarantineBudgetRatio,
+          );
+          if (budgetWarning !== null) warnings.push(budgetWarning);
+
           const failing = results.filter((r) => !r.ok && r.message !== undefined);
           // Known only if every suite with a failure listed its failed tests, and one listed any.
           const failedTests =
@@ -1296,7 +1438,7 @@ export const TestOrchestratorLive = Layer.effect(
             failed: sum((r) => r.failed),
             skipped: sum((r) => r.skipped),
             totalTestsSelected: sum((r) => r.totalTestsSelected),
-            totalTestsInRepo: sum((r) => r.totalTestsInRepo),
+            totalTestsInRepo,
             selection: primary.selection,
             cachedShards: sum((r) => r.cachedShards),
             executedShards: sum((r) => r.executedShards),
@@ -1307,6 +1449,8 @@ export const TestOrchestratorLive = Layer.effect(
             ...(primary.imbalance !== undefined ? { imbalance: primary.imbalance } : {}),
             suites: results,
             ...(primary.failBefore !== undefined ? { failBefore: primary.failBefore } : {}),
+            ...(allQuarantined.length > 0 ? { quarantined: allQuarantined } : {}),
+            ...(warnings.length > 0 ? { warnings } : {}),
             ...(integrity ? { integrity } : {}),
           };
         }),
@@ -1358,6 +1502,40 @@ export const TestOrchestratorLive = Layer.effect(
             run,
             ...(integrity ? { integrity } : {}),
           };
+        }),
+
+      listQuarantined: (workspaceId) =>
+        Effect.gen(function* () {
+          const repoId = yield* store.repoIdOf(workspaceId);
+          const entries = yield* store.listQuarantined(repoId);
+          return { repoId, entries };
+        }),
+
+      quarantineFile: (workspaceId, req) =>
+        Effect.gen(function* () {
+          const rev = yield* store.getRevision(workspaceId);
+          const repoId = yield* store.repoIdOf(workspaceId);
+          const runner = req.runner ?? rev.detected.kind;
+          const owner =
+            req.owner?.trim() ||
+            resolveCodeowner(rev.rootDir, req.file) ||
+            "unassigned";
+          return yield* store.quarantineFile({
+            repoId,
+            runner,
+            file: req.file,
+            reason: req.reason,
+            owner,
+          });
+        }),
+
+      unquarantineFile: (workspaceId, req) =>
+        Effect.gen(function* () {
+          const rev = yield* store.getRevision(workspaceId);
+          const repoId = yield* store.repoIdOf(workspaceId);
+          const runner = req.runner ?? rev.detected.kind;
+          const removed = yield* store.unquarantineFile(repoId, runner, req.file);
+          return { removed, file: req.file, runner };
         }),
     };
 
