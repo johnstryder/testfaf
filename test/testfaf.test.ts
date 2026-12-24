@@ -341,6 +341,89 @@ describe("RunnerDetector auto-detection", () => {
         expect(
           d.buildShardCommand({ rootDir: "/tmp", runner: "node-test", files: ["a.test.mjs"], filter: "one", shardIndex: 0, shardCount: 1 }).cmd,
         ).toEqual(["node", "--test", "--test-name-pattern=one", "a.test.mjs"]);
+
+        // Nested worker fan-out caps per shard: playwright, go-test, cargo-nextest.
+        const pwCmd = d.buildShardCommand({
+          rootDir: "/tmp",
+          runner: "playwright",
+          files: ["e2e/a.spec.ts", "e2e/b.spec.ts"],
+          filter: "login",
+          shardIndex: 0,
+          shardCount: 4,
+        }).cmd;
+        expect(pwCmd.slice(1)).toEqual(["test", "--workers=1", "e2e/a.spec.ts", "e2e/b.spec.ts", "-g", "login"]);
+
+        const goCmd = d.buildShardCommand({
+          rootDir: "/tmp",
+          runner: "go-test",
+          files: ["./pkg/a", "./pkg/b"],
+          filter: "TestAdd",
+          shardIndex: 0,
+          shardCount: 4,
+        }).cmd;
+        expect(goCmd).toEqual(["go", "test", "-v", "-p", "1", "./pkg/a", "./pkg/b", "-run", "TestAdd"]);
+        expect(
+          d.buildShardCommand({ rootDir: "/tmp", runner: "go-test", files: [], shardIndex: 0, shardCount: 1 }).cmd,
+        ).toEqual(["go", "test", "-v", "-p", "1", "./..."]);
+
+        expect(
+          d.buildShardCommand({
+            rootDir: "/tmp",
+            runner: "cargo-nextest",
+            files: ["tests/a.rs"],
+            shardIndex: 1,
+            shardCount: 4,
+            jobs: 4,
+          }).cmd,
+        ).toEqual([
+          "cargo",
+          "nextest",
+          "run",
+          "--no-tests=pass",
+          "--test-threads",
+          "1",
+          "--partition",
+          "count:2/4",
+        ]);
+        expect(
+          d.buildShardCommand({
+            rootDir: "/tmp",
+            runner: "cargo-nextest",
+            files: ["tests/a.rs"],
+            filter: "math",
+            shardIndex: 0,
+            shardCount: 4,
+            jobs: 8,
+          }).cmd,
+        ).toEqual([
+          "cargo",
+          "nextest",
+          "run",
+          "--no-tests=pass",
+          "--test-threads",
+          "2",
+          "--partition",
+          "count:1/4",
+          "math",
+        ]);
+        expect(
+          d.buildShardCommand({
+            rootDir: "/tmp",
+            runner: "cargo-nextest",
+            files: ["tests/a.rs"],
+            shardIndex: 0,
+            shardCount: 4,
+          }).cmd,
+        ).toEqual([
+          "cargo",
+          "nextest",
+          "run",
+          "--no-tests=pass",
+          "--test-threads",
+          "1",
+          "--partition",
+          "count:1/4",
+        ]);
         // The first program often has no tests of its own.
         expect(
           d.parseOutput(

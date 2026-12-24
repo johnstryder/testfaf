@@ -1165,7 +1165,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd: withJunitOnStdout(cmd, '--reporter=junit --outputFile.junit="$f"'), env };
     }
     case "playwright": {
-      const cmd = [localBin(rootDir, "playwright"), "test", ...files];
+      const cmd = [localBin(rootDir, "playwright"), "test", "--workers=1", ...files];
       if (filter) cmd.push("-g", filter);
       return { cmd, env };
     }
@@ -1203,12 +1203,15 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "cargo-nextest": {
       const archivePath = Path.join(rootDir, "target", "nextest.tar.zst");
       const hasArchive = Fs.existsSync(archivePath);
+      const testThreads = Math.max(1, Math.floor(jobs / Math.max(1, shardCount)));
       const cmd = [
         "cargo",
         "nextest",
         "run",
         ...(hasArchive ? ["--archive-file", archivePath] : []),
         "--no-tests=pass",
+        "--test-threads",
+        String(testThreads),
         "--partition",
         `count:${shardIndex + 1}/${shardCount}`,
       ];
@@ -1221,7 +1224,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd, env };
     }
     case "go-test": {
-      const cmd = ["go", "test", "-v", ...(files.length > 0 ? files : ["./..."])];
+      const cmd = ["go", "test", "-v", "-p", "1", ...(files.length > 0 ? files : ["./..."])];
       if (filter) cmd.push("-run", filter);
       return { cmd, env };
     }
