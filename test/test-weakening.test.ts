@@ -1,8 +1,11 @@
+import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
+import { defaultTestfafConfig } from "../src/config.ts";
 import { makeWebHandler } from "../src/server.ts";
+import { openTestfafDb } from "../src/services/snapshot-store.ts";
 
 const dataDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-weakening-"));
 const web = makeWebHandler({ dataDir });
@@ -173,4 +176,157 @@ test("send_code_diff carries the edit's findings and the trajectory", async () =
   expect(loosened.ok).toBe(true);
   expect(codes(loosened.integrity)).toEqual(["red_to_green_test_only"]);
   expect(loosened.integrity.notes[0].redRunId).toBe(broken.run.runId);
+});
+
+test("modify_test stores optional intent and includes it with findings", async () => {
+  const { workspaceId } = await greenWorkspace();
+  const reason = "Skipping add test while migrating API signature";
+  const res = await post("/v0/modify_test", {
+    workspaceId,
+    files: { "test/add.test.ts": addTest("5", "test.skip") },
+    intent: reason,
+  });
+  expect(res.integrity.intent).toBe(reason);
+  expect(res.integrity.notes[0].intent).toBe(reason);
+
+  // Full run also carries the stored intent from that revision onto its findings.
+  const all = await post("/v0/run_test", { workspaceId });
+  expect(all.integrity.intent).toBe(reason);
+  const disabled = all.integrity.notes.find((n: any) => n.code === "tests_disabled");
+  expect(disabled.intent).toBe(reason);
+});
+
+test("strict: true rejects an unjustified red-to-green test-only edit, and exempts a justified one", async () => {
+  const { workspaceId } = await greenWorkspace();
+  await post("/v0/modify_test", { workspaceId, files: { "src/add.ts": brokenAdd } });
+  const red = await post("/v0/run_test", { workspaceId, mode: "affected" });
+  expect(red.ok).toBe(false);
+
+  // Unjustified test-only edit: advisory run stays ok, strict: true fails.
+  const edit1 = await post("/v0/modify_test", { workspaceId, files: { "test/add.test.ts": addTest("-1") } });
+  const advisory = await post("/v0/run_test", { workspaceId, revisionId: edit1.revisionId });
+  expect(advisory.ok).toBe(true);
+  expect(codes(advisory.integrity)).toEqual(["red_to_green_test_only"]);
+
+  const strictFail = await post("/v0/run_test", { workspaceId, revisionId: edit1.revisionId, strict: true });
+  expect(strictFail.ok).toBe(false);
+  expect(strictFail.message).toContain("intent");
+  expect(codes(strictFail.integrity)).toEqual(["red_to_green_test_only"]);
+
+  // Whitespace-only intent is not a justification.
+  const blankIntent = await post("/v0/modify_test", {
+    workspaceId,
+    baseRevisionId: red.revisionId,
+    files: { "test/add.test.ts": addTest("-1") },
+    intent: "   ",
+  });
+  const strictBlank = await post("/v0/run_test", { workspaceId, revisionId: blankIntent.revisionId, strict: true });
+  expect(strictBlank.ok).toBe(false);
+  expect(strictBlank.integrity.intent).toBeUndefined();
+  expect(strictBlank.integrity.notes[0].intent).toBeUndefined();
+
+  // Justified test-only edit: exempt from strict: true, and intent reaches the finding.
+  const reason = "Spec changed: add now returns a - b";
+  const justified = await post("/v0/modify_test", {
+    workspaceId,
+    baseRevisionId: red.revisionId,
+    files: { "test/add.test.ts": addTest("-1") },
+    intent: reason,
+  });
+  const strictPass = await post("/v0/run_test", { workspaceId, revisionId: justified.revisionId, strict: true });
+  expect(strictPass.ok).toBe(true);
+  expect(strictPass.integrity.intent).toBe(reason);
+  expect(strictPass.integrity.notes[0]).toEqual({
+    code: "red_to_green_test_only",
+    redRunId: red.runId,
+    intent: reason,
+    message: expect.stringContaining(red.runId),
+  });
+});
+
+test("strict: true does not fail on non-trajectory findings alone", async () => {
+  const { workspaceId } = await greenWorkspace();
+  // Drop one assertion without any prior red run.
+  await post("/v0/modify_test", {
+    workspaceId,
+    files: { "test/mul.test.ts": files["test/mul.test.ts"].replace(" expect(mul(0, 3)).toBe(0);", "") },
+  });
+  const strict = await post("/v0/run_test", { workspaceId, strict: true });
+  expect(strict.ok).toBe(true);
+  expect(codes(strict.integrity)).toEqual(["assertions_dropped"]);
+});
+
+test("send_code_diff accepts intent and respects strict: true", async () => {
+  const { workspaceId } = await greenWorkspace();
+  const broken = await post("/v0/send_code_diff", {
+    workspaceId,
+    diff: `diff --git a/src/add.ts b/src/add.ts\n--- a/src/add.ts\n+++ b/src/add.ts\n@@ -1 +1 @@\n-${files["src/add.ts"].trimEnd()}\n+${brokenAdd.trimEnd()}\n`,
+  });
+  expect(broken.ok).toBe(false);
+
+  const testDiff =
+    `diff --git a/test/add.test.ts b/test/add.test.ts\n--- a/test/add.test.ts\n+++ b/test/add.test.ts\n` +
+    `@@ -3 +3 @@\n-${addTest().split("\n")[2]}\n+${addTest("-1").split("\n")[2]}\n`;
+
+  // Without intent, strict: true rejects the red -> test-only -> green diff (even in default affected mode).
+  const blocked = await post("/v0/send_code_diff", {
+    workspaceId,
+    baseRevisionId: broken.revisionId,
+    diff: testDiff,
+    strict: true,
+  });
+  expect(blocked.ok).toBe(false);
+  expect(blocked.run.ok).toBe(false);
+  expect(codes(blocked.integrity)).toEqual(["red_to_green_test_only"]);
+
+  // With intent, strict: true allows it and carries intent on the finding.
+  const reason = "Intentional behavior change for subtraction";
+  const allowed = await post("/v0/send_code_diff", {
+    workspaceId,
+    baseRevisionId: broken.revisionId,
+    diff: testDiff,
+    intent: reason,
+    strict: true,
+  });
+  expect(allowed.ok).toBe(true);
+  expect(allowed.run.ok).toBe(true);
+  expect(allowed.integrity.intent).toBe(reason);
+  expect(allowed.integrity.notes[0].code).toBe("red_to_green_test_only");
+  expect(allowed.integrity.notes[0].intent).toBe(reason);
+});
+
+test("MCP tools advertise intent and strict parameters", async () => {
+  const res = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const tools = new Map<string, any>(res.result.tools.map((t: any) => [t.name, t]));
+  expect(tools.get("modify_test").inputSchema.properties.intent.type).toBe("string");
+  expect(tools.get("run_test").inputSchema.properties.strict.type).toBe("boolean");
+  expect(tools.get("send_code_diff").inputSchema.properties.intent.type).toBe("string");
+  expect(tools.get("send_code_diff").inputSchema.properties.strict.type).toBe("boolean");
+});
+
+test("openTestfafDb migrates legacy revisions table to add intent column", () => {
+  const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-intent-mig-"));
+  try {
+    const legacy = new Database(Path.join(dir, "testfaf.db"), { create: true });
+    legacy.exec(`
+      CREATE TABLE revisions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        parent_revision_id TEXT,
+        root_dir TEXT NOT NULL,
+        snapshot_hash TEXT NOT NULL,
+        changed_files_json TEXT NOT NULL,
+        detected_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    legacy.close();
+
+    const migrated = openTestfafDb(defaultTestfafConfig({ dataDir: dir }));
+    const cols = migrated.query("PRAGMA table_info(revisions)").all() as Array<{ name: string }>;
+    expect(cols.some((c) => c.name === "intent")).toBe(true);
+    migrated.close();
+  } finally {
+    Fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

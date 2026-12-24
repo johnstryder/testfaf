@@ -186,6 +186,13 @@ export interface ChainLink {
   readonly changedFiles: ReadonlyArray<string>;
   readonly testFiles: ReadonlySet<string>;
   readonly runs: ReadonlyArray<RunRecord>;
+  readonly intent?: string;
+}
+
+export interface TrajectoryResult {
+  readonly note: IntegrityNote;
+  /** True when every test-only edit in the red -> green sequence carried a non-empty `intent`. */
+  readonly justified: boolean;
 }
 
 /**
@@ -195,7 +202,7 @@ export interface ChainLink {
  * whose latest run failed a test (a finding), passed (none) or that changed source (none).
  * Revisions with no conclusive run are walked through.
  */
-export const trajectoryNote = (chain: ReadonlyArray<ChainLink>): IntegrityNote | null => {
+export const trajectoryResult = (chain: ReadonlyArray<ChainLink>): TrajectoryResult | null => {
   for (let i = 0; i + 1 < chain.length; i++) {
     const cur = chain[i]!;
     const parent = chain[i + 1]!;
@@ -205,16 +212,27 @@ export const trajectoryNote = (chain: ReadonlyArray<ChainLink>): IntegrityNote |
     if (!latest) continue;
     const run = parent.runs.filter((r) => r.runId === latest.runId);
     if (run.some((r) => r.failed > 0)) {
-      const edits = chain.slice(0, i + 1).map((l) => l.revisionId).reverse();
+      const links = chain.slice(0, i + 1).reverse();
+      const edits = links.map((l) => l.revisionId);
+      const intents = [...new Set(links.map((l) => l.intent?.trim()).filter((s): s is string => Boolean(s)))];
+      const intent = intents.length > 0 ? intents.join("; ") : undefined;
+      const justified = links.every((l) => Boolean(l.intent?.trim()));
       return {
-        code: "red_to_green_test_only",
-        redRunId: latest.runId,
-        message:
-          `Run ${latest.runId} on ${parent.revisionId} failed; since then only test files changed ` +
-          `(${edits.join(", ")}), and now the tests pass. Check the test edits did not hide the failure.`,
+        justified,
+        note: {
+          code: "red_to_green_test_only",
+          redRunId: latest.runId,
+          ...(intent ? { intent } : {}),
+          message:
+            `Run ${latest.runId} on ${parent.revisionId} failed; since then only test files changed ` +
+            `(${edits.join(", ")}), and now the tests pass. Check the test edits did not hide the failure.`,
+        },
       };
     }
     if (run.every((r) => r.ok)) return null;
   }
   return null;
 };
+
+export const trajectoryNote = (chain: ReadonlyArray<ChainLink>): IntegrityNote | null =>
+  trajectoryResult(chain)?.note ?? null;
