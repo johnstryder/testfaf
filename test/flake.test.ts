@@ -234,3 +234,189 @@ test("flake history kept per workspace moves to the workspace's repo on startup"
     Fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("consistent failure after a green parent is a regression with parent revision evidence", async () => {
+  const { workspaceId, revisionId: parentRev } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: {
+      "package.json": "{}",
+      "src/add.ts": "export const add = (a: number, b: number) => a + b;\n",
+      "add.test.ts": `import { expect, test } from "bun:test";
+import { add } from "./src/add.ts";
+test("adds", () => expect(add(1, 2)).toBe(3));
+`,
+    },
+  });
+  expect((await post("/v0/run_test", { workspaceId })).ok).toBe(true);
+
+  await post("/v0/modify_test", {
+    workspaceId,
+    files: { "src/add.ts": "export const add = (a: number, b: number) => a - b;\n" },
+  });
+  const run = await post("/v0/run_test", { workspaceId });
+  expect(run.ok).toBe(false);
+  expect(run.shards[0].flakeStatus).toBe("regression");
+  expect(run.shards[0].evidence).toBe(`passed on parent revision ${parentRev}`);
+  expect(run.shards[0].attempts).toEqual(["fail", "fail", "fail"]);
+  expect(run.shards[0].tests[0]).toMatchObject({
+    id: "add.test.ts::adds",
+    status: "failed",
+    flakeStatus: "regression",
+    evidence: `passed on parent revision ${parentRev}`,
+  });
+});
+
+test("per-test regression distinguishes newly broken tests from already-failing tests in the same file", async () => {
+  const { workspaceId, revisionId: parentRev } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: {
+      "package.json": "{}",
+      "src/math.ts": "export const a = () => 1;\nexport const b = () => 0;\n",
+      "math.test.ts": `import { expect, test } from "bun:test";
+import { a, b } from "./src/math.ts";
+test("a works", () => expect(a()).toBe(1));
+test("b works", () => expect(b()).toBe(2));
+`,
+    },
+  });
+  // Parent is red overall (b fails), but "a works" passed.
+  const parentRun = await post("/v0/run_test", { workspaceId, noCache: true });
+  expect(parentRun.ok).toBe(false);
+  expect(parentRun.shards[0].flakeStatus).toBe("failed");
+  expect(parentRun.shards[0].evidence).toBeUndefined();
+
+  // Break a() too.
+  await post("/v0/modify_test", {
+    workspaceId,
+    files: { "src/math.ts": "export const a = () => 99;\nexport const b = () => 0;\n" },
+  });
+  const childRun = await post("/v0/run_test", { workspaceId });
+  expect(childRun.ok).toBe(false);
+  expect(childRun.shards[0].flakeStatus).toBe("regression");
+  expect(childRun.shards[0].evidence).toBe(`passed on parent revision ${parentRev}`);
+
+  const testA = childRun.shards[0].tests.find((t: any) => t.name === "a works");
+  const testB = childRun.shards[0].tests.find((t: any) => t.name === "b works");
+  expect(testA).toMatchObject({
+    status: "failed",
+    flakeStatus: "regression",
+    evidence: `passed on parent revision ${parentRev}`,
+  });
+  expect(testB).toMatchObject({ status: "failed", flakeStatus: "failed" });
+  expect(testB.evidence).toBeUndefined();
+});
+
+test("already-failing test stays failed (not regression) when it still fails on child", async () => {
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: {
+      "package.json": "{}",
+      "src/val.ts": "export const v = 0;\n",
+      "val.test.ts": `import { expect, test } from "bun:test";
+import { v } from "./src/val.ts";
+test("v is 1", () => expect(v).toBe(1));
+`,
+    },
+  });
+  expect((await post("/v0/run_test", { workspaceId })).ok).toBe(false);
+
+  await post("/v0/modify_test", { workspaceId, files: { "src/val.ts": "export const v = 2;\n" } });
+  const childRun = await post("/v0/run_test", { workspaceId });
+  expect(childRun.shards[0].flakeStatus).toBe("failed");
+  expect(childRun.shards[0].evidence).toBeUndefined();
+  expect(childRun.shards[0].tests[0].flakeStatus).toBe("failed");
+  expect(childRun.shards[0].tests[0].evidence).toBeUndefined();
+});
+
+test("file-level regression works for runners without per-test results (node-test)", async () => {
+  const { workspaceId, revisionId: parentRev } = await post("/v0/upload_test", {
+    runner: "node-test",
+    files: {
+      "package.json": JSON.stringify({ type: "module" }),
+      "src/a.mjs": "export const a = 1;\n",
+      "src/b.mjs": "export const b = 0;\n",
+      "a.test.mjs": `import assert from "node:assert/strict";
+import test from "node:test";
+import { a } from "./src/a.mjs";
+test("a", () => assert.equal(a, 1));
+`,
+      "b.test.mjs": `import assert from "node:assert/strict";
+import test from "node:test";
+import { b } from "./src/b.mjs";
+test("b", () => assert.equal(b, 2));
+`,
+    },
+  });
+  // Parent runs in 2 shards: a.test.mjs passes, b.test.mjs fails (so parent is not green overall).
+  const parentRun = await post("/v0/run_test", { workspaceId, shards: 2, noCache: true });
+  expect(parentRun.ok).toBe(false);
+
+  // Child breaks src/a.mjs while b stays broken.
+  await post("/v0/modify_test", { workspaceId, files: { "src/a.mjs": "export const a = 99;\n" } });
+  const childRun = await post("/v0/run_test", { workspaceId, shards: 2 });
+  const shardA = childRun.shards.find((s: any) => s.files.includes("a.test.mjs"));
+  const shardB = childRun.shards.find((s: any) => s.files.includes("b.test.mjs"));
+  expect(shardA.tests).toBeUndefined();
+  expect(shardA.flakeStatus).toBe("regression");
+  expect(shardA.evidence).toBe(`passed on parent revision ${parentRev}`);
+  expect(shardB.flakeStatus).toBe("failed");
+  expect(shardB.evidence).toBeUndefined();
+});
+
+test("regression is detected via shard_cache on parent hash even without pass history rows", async () => {
+  const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-regression-cache-"));
+  try {
+    const srv = makeWebHandler({ dataDir: dir });
+    const req = async (path: string, body: unknown) =>
+      (await (
+        await srv.handler(
+          new Request(`http://localhost${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        )
+      ).json()) as any;
+    const { workspaceId, revisionId: parentRev } = await req("/v0/upload_test", {
+      runner: "bun",
+      files: {
+        "package.json": "{}",
+        "src/x.ts": "export const x = 1;\n",
+        "x.test.ts": `import { expect, test } from "bun:test";
+import { x } from "./src/x.ts";
+test("x", () => expect(x).toBe(1));
+`,
+      },
+    });
+    expect((await req("/v0/run_test", { workspaceId })).ok).toBe(true);
+    await srv.dispose();
+
+    // Simulate a legacy DB that only has shard_cache (no green_runs or passed_tests).
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(Path.join(dir, "testfaf.db"));
+    db.exec("DELETE FROM green_runs;");
+    const hasPassed = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'passed_tests'").get();
+    if (hasPassed) db.exec("DELETE FROM passed_tests;");
+    db.close();
+
+    const srv2 = makeWebHandler({ dataDir: dir });
+    const req2 = async (path: string, body: unknown) =>
+      (await (
+        await srv2.handler(
+          new Request(`http://localhost${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        )
+      ).json()) as any;
+    await req2("/v0/modify_test", { workspaceId, files: { "src/x.ts": "export const x = 2;\n" } });
+    const run = await req2("/v0/run_test", { workspaceId });
+    await srv2.dispose();
+
+    expect(run.shards[0].flakeStatus).toBe("regression");
+    expect(run.shards[0].evidence).toBe(`passed on parent revision ${parentRev}`);
+  } finally {
+    Fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

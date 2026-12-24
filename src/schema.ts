@@ -208,6 +208,18 @@ export const RunTestRequest = Schema.Struct({
 });
 export type RunTestRequest = typeof RunTestRequest.Type;
 
+/**
+ * How a failure was classified. `regression`: consistently failed here, and passed on the parent
+ * revision. `failed`: red on every attempt with no passing baseline on the parent. `flaky`: red,
+ * then green on a rerun of the same files on the same content. `timeout`: the first attempt timed
+ * out; timeouts are not rerun.
+ */
+export const FlakeStatus = Schema.Literals(["regression", "failed", "flaky", "timeout"]);
+export type FlakeStatus = typeof FlakeStatus.Type;
+
+export const AttemptOutcome = Schema.Literals(["pass", "fail", "timeout"]);
+export type AttemptOutcome = typeof AttemptOutcome.Type;
+
 export const TestCaseStatus = Schema.Literals(["passed", "failed", "skipped"]);
 export type TestCaseStatus = typeof TestCaseStatus.Type;
 
@@ -224,19 +236,12 @@ export const TestCaseResult = Schema.Struct({
   message: Schema.optionalKey(Schema.String),
   /** Line of the failing frame in the test file, else the line the test starts on. */
   line: Schema.optionalKey(Schema.Number),
+  /** Set on failed test cases: `regression` if it passed on the parent revision, `flaky` if a rerun passed, else `failed`. */
+  flakeStatus: Schema.optionalKey(FlakeStatus),
+  /** Why `flakeStatus` is `regression`, e.g. `passed on parent revision rev_abc`. */
+  evidence: Schema.optionalKey(Schema.String),
 });
 export type TestCaseResult = typeof TestCaseResult.Type;
-
-/**
- * How a failing shard was classified, file-level (no per-test parsing yet). `failed`: red on
- * every attempt. `flaky`: red, then green on a rerun of the same files on the same content.
- * `timeout`: the first attempt timed out; timeouts are not rerun.
- */
-export const FlakeStatus = Schema.Literals(["failed", "flaky", "timeout"]);
-export type FlakeStatus = typeof FlakeStatus.Type;
-
-export const AttemptOutcome = Schema.Literals(["pass", "fail", "timeout"]);
-export type AttemptOutcome = typeof AttemptOutcome.Type;
 
 export const ShardResult = Schema.Struct({
   shardIndex: Schema.Number,
@@ -261,6 +266,8 @@ export const ShardResult = Schema.Struct({
    * `flaky` shard stays `ok: false`; testfaf already reran it, so the caller should not.
    */
   flakeStatus: Schema.optionalKey(FlakeStatus),
+  /** Why `flakeStatus` is `regression`, e.g. `passed on parent revision rev_abc`. */
+  evidence: Schema.optionalKey(Schema.String),
   /** Each execution of the shard in order, e.g. `["fail", "pass"]`. `durationMs` sums them all. */
   attempts: Schema.optionalKey(Schema.Array(AttemptOutcome)),
   /**

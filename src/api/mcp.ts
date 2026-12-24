@@ -111,7 +111,7 @@ const MCP_TOOLS = [
   {
     name: "run_test",
     description:
-      "Run tests in parallel shards with content-addressed caching and optional affected-test selection. Every failing shard has `flakeStatus` (`failed`, `flaky` or `timeout`) and `attempts`: testfaf already reruns doubtful reds, so do not rerun to get green. `integrity.notes[]`, when present, flags edits that may weaken tests (skipped, deleted or loosened tests; a failure turned green by editing only tests); it never changes `ok`.",
+      "Run tests in parallel shards with content-addressed caching and optional affected-test selection. Every failing shard (and failed test case, for runners with per-test results) has `flakeStatus` (`regression`, `failed`, `flaky` or `timeout`), optional `evidence` (e.g. `passed on parent revision rev_x` for regressions) and `attempts`: testfaf already reruns doubtful reds, so do not rerun to get green. `integrity.notes[]`, when present, flags edits that may weaken tests (skipped, deleted or loosened tests; a failure turned green by editing only tests); it never changes `ok`.",
     inputSchema: {
       type: "object",
       required: ["workspaceId"],

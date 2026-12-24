@@ -380,14 +380,44 @@ export const TestOrchestratorLive = Layer.effect(
           // A red is rerun only when in doubt (D2): a file has flake history, or it passed on
           // the parent revision, which holds when the parent is green and the file itself did
           // not change since. Anything else reports at once, so real failures stay fast.
-          const parentGreen = rev.parentRevisionId
-            ? yield* store.isGreen(rev.parentRevisionId, runner)
-            : false;
+          const parentRev = rev.parentRevisionId
+            ? yield* store.getRevision(rev.workspaceId, rev.parentRevisionId).pipe(Effect.orElseSucceed(() => null))
+            : null;
+          const parentGreen = parentRev ? yield* store.isGreen(parentRev.revisionId, runner) : false;
           const changedHere = new Set(rev.changedFiles);
           const inDoubt = (files: ReadonlyArray<string>) =>
             Effect.gen(function* () {
               if (parentGreen && files.some((f) => !changedHere.has(f))) return true;
               return (yield* store.flakyFiles(repoId, runner, files)).size > 0;
+            });
+
+          // Lazy cache lookup on the parent's hash, used only when a shard fails and history has
+          // no passing record yet (e.g. legacy shard_cache entries).
+          let parentLinkedPromise: Promise<string | null> | null = null;
+          const getParentCacheHit = (shardFiles: ReadonlyArray<string>, partition?: string) =>
+            Effect.gen(function* () {
+              if (!parentRev) return null;
+              if (!parentLinkedPromise) {
+                parentLinkedPromise = linkedFingerprint(parentRev.rootDir).catch(() => null);
+              }
+              const pLinked = yield* Effect.promise(() => parentLinkedPromise!);
+              if (pLinked === null) return null;
+              const crosses = shardFiles.some((f) => boundary.has(f));
+              const check = (all: boolean) =>
+                cache.get(
+                  cache.computeKey({
+                    snapshotHash: parentRev.snapshotHash,
+                    linked: pLinked,
+                    runner,
+                    files: shardFiles,
+                    ...(req.filter !== undefined ? { filter: req.filter } : {}),
+                    isolation,
+                    allFiles: all,
+                    ...(partition !== undefined ? { partition } : {}),
+                    ...(crosses && req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
+                  }),
+                );
+              return (yield* check(allFiles)) ?? (allFiles ? null : yield* check(true));
             });
 
           const shardRuns = yield* Effect.forEach(
@@ -466,6 +496,27 @@ export const TestOrchestratorLive = Layer.effect(
                   ? { passed: 0, failed: 0, skipped: 0 }
                   : detector.parseOutput(runner, stdout, exec.stderr, exec.exitCode);
 
+                // Record passing tests and files on this snapshot hash for parent-revision regression detection.
+                const passedTestIds =
+                  !exec.timedOut && tests !== null
+                    ? tests.filter((t) => t.status === "passed").map((t) => t.id)
+                    : [];
+                const passedFiles =
+                  first.outcome === "pass" &&
+                  !noMatch &&
+                  req.filter === undefined &&
+                  (counts.passed > 0 || counts.skipped === 0)
+                    ? shardFiles
+                    : [];
+                if (passedFiles.length > 0 || passedTestIds.length > 0) {
+                  yield* store.recordPasses({
+                    snapshotHash: rev.snapshotHash,
+                    runner,
+                    files: passedFiles,
+                    tests: passedTestIds,
+                  });
+                }
+
                 // A red keeps its first attempt's output and counts, so the failure stays readable.
                 const attempts: Array<AttemptOutcome> = [first.outcome];
                 let durationMs = exec.durationMs;
@@ -476,7 +527,7 @@ export const TestOrchestratorLive = Layer.effect(
                     durationMs += rerun.exec.durationMs;
                   }
                 }
-                const flakeStatus: FlakeStatus | undefined =
+                let flakeStatus: FlakeStatus | undefined =
                   first.outcome === "pass"
                     ? undefined
                     : first.outcome === "timeout"
@@ -484,7 +535,105 @@ export const TestOrchestratorLive = Layer.effect(
                       : attempts.includes("pass")
                         ? "flaky"
                         : "failed";
-                if (flakeStatus === "flaky") yield* store.recordFlip(repoId, runner, shardFiles);
+                let evidence: string | undefined;
+                let annotatedTests: Array<TestCaseResult> | null = tests;
+
+                if (flakeStatus === "flaky") {
+                  yield* store.recordFlip(repoId, runner, shardFiles);
+                  if (tests !== null) {
+                    annotatedTests = tests.map((t) =>
+                      t.status === "failed" ? { ...t, flakeStatus: "flaky" as const } : t,
+                    );
+                  }
+                } else if (flakeStatus === "failed") {
+                  const parentEvidence = parentRev ? `passed on parent revision ${parentRev.revisionId}` : undefined;
+                  const failedCases = tests?.filter((t) => t.status === "failed") ?? [];
+                  const partition = splitsItself ? `${shardIndex + 1}/${buckets.length}` : undefined;
+
+                  if (tests !== null && failedCases.length > 0) {
+                    const unchangedFailed = failedCases.filter((t) => t.file !== "" && !changedHere.has(t.file));
+                    const passedIds = new Set<string>();
+                    const passedFileSet = new Set<string>();
+                    if (parentRev && unchangedFailed.length > 0) {
+                      for (const id of yield* store.passedOnHash(
+                        parentRev.snapshotHash,
+                        runner,
+                        "test",
+                        unchangedFailed.map((t) => t.id),
+                      )) {
+                        passedIds.add(id);
+                      }
+                      const unhandledFiles = unchangedFailed
+                        .filter((t) => t.name === UNHANDLED_ERROR)
+                        .map((t) => t.file);
+                      if (unhandledFiles.length > 0) {
+                        for (const f of yield* store.passedOnHash(
+                          parentRev.snapshotHash,
+                          runner,
+                          "file",
+                          unhandledFiles,
+                        )) {
+                          passedFileSet.add(f);
+                        }
+                      }
+                      if (passedIds.size < unchangedFailed.length) {
+                        const hit = yield* getParentCacheHit(shardFiles, partition);
+                        if (hit?.ok) {
+                          if (hit.tests) {
+                            for (const t of hit.tests) if (t.status === "passed") passedIds.add(t.id);
+                            for (const f of unhandledFiles) passedFileSet.add(f);
+                          } else {
+                            for (const t of unchangedFailed) passedIds.add(t.id);
+                          }
+                        }
+                      }
+                      if (parentGreen) {
+                        for (const t of unchangedFailed) {
+                          passedIds.add(t.id);
+                          passedFileSet.add(t.file);
+                        }
+                      }
+                    }
+
+                    let anyRegression = false;
+                    annotatedTests = tests.map((t) => {
+                      if (t.status !== "failed") return t;
+                      const regressed =
+                        parentEvidence !== undefined &&
+                        t.file !== "" &&
+                        !changedHere.has(t.file) &&
+                        (passedIds.has(t.id) || (t.name === UNHANDLED_ERROR && passedFileSet.has(t.file)));
+                      if (regressed) {
+                        anyRegression = true;
+                        return { ...t, flakeStatus: "regression" as const, evidence: parentEvidence };
+                      }
+                      return { ...t, flakeStatus: "failed" as const };
+                    });
+                    if (anyRegression) {
+                      flakeStatus = "regression";
+                      evidence = parentEvidence;
+                    }
+                  } else if (parentRev && parentEvidence) {
+                    const unchangedFiles = shardFiles.filter((f) => !changedHere.has(f));
+                    if (unchangedFiles.length > 0) {
+                      const passedHistory = yield* store.passedOnHash(
+                        parentRev.snapshotHash,
+                        runner,
+                        "file",
+                        unchangedFiles,
+                      );
+                      let regressed = passedHistory.size > 0 || parentGreen;
+                      if (!regressed) {
+                        const hit = yield* getParentCacheHit(shardFiles, partition);
+                        regressed = hit !== null && hit.ok;
+                      }
+                      if (regressed) {
+                        flakeStatus = "regression";
+                        evidence = parentEvidence;
+                      }
+                    }
+                  }
+                }
 
                 const result: ShardResult = {
                   shardIndex,
@@ -502,8 +651,9 @@ export const TestOrchestratorLive = Layer.effect(
                   isolation,
                   stdout,
                   stderr: exec.stderr,
-                  ...(tests !== null ? { tests } : {}),
+                  ...(annotatedTests !== null ? { tests: annotatedTests } : {}),
                   ...(flakeStatus !== undefined ? { flakeStatus, attempts } : {}),
+                  ...(evidence !== undefined ? { evidence } : {}),
                   dispatchedAt: sinceStart(dispatched),
                   ...(ready !== undefined ? { readyAt: sinceStart(ready) } : {}),
                   ...(workStart !== undefined ? { workStartAt: sinceStart(workStart) } : {}),
