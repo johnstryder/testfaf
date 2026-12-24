@@ -868,6 +868,7 @@ describe("testfaf HTTP + MCP end-to-end", () => {
   test("Cloudflare Sandboxes backend executes parallel shards via Worker HTTP contract", async () => {
     const dataDir = makeTempDir("testfaf-cf");
     let receivedShards = 0;
+    let receivedProbes = 0;
 
     // Local mock of deploy/cloudflare/worker.ts
     const mockWorker = Bun.serve({
@@ -880,7 +881,11 @@ describe("testfaf HTTP + MCP end-to-end", () => {
           cmd: Array<string>;
           files: Array<{ path: string; contentBase64: string }>;
         };
-        receivedShards++;
+        if (body.cmd.length === 1 && body.cmd[0] === "nproc") {
+          receivedProbes++;
+        } else {
+          receivedShards++;
+        }
         const tmp = makeTempDir("cf-mock-shard");
         for (const f of body.files) {
           const abs = Path.join(tmp, f.path);
@@ -946,6 +951,7 @@ describe("testfaf HTTP + MCP end-to-end", () => {
       expect(run.isolation).toBe("cloudflare");
       expect(run.passed).toBe(2);
       expect(run.shards.length).toBe(2);
+      expect(receivedProbes).toBe(1);
       expect(receivedShards).toBe(2);
     } finally {
       await web.dispose();

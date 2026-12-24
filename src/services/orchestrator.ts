@@ -323,12 +323,13 @@ export const TestOrchestratorLive = Layer.effect(
             return { selected: selectedTests, result };
           }
 
+          const effectiveCores = yield* sandbox.effectiveCores(isolation);
           const desiredShards = suite.supportsSharding && !(req.filter !== undefined && filterReplacesFiles(runner))
             ? Math.max(
                 1,
                 Math.min(
-                  req.shards ?? cfg.maxConcurrency,
-                  cfg.maxConcurrency,
+                  req.shards ?? effectiveCores,
+                  effectiveCores,
                   selectedTests.length,
                 ),
               )
@@ -428,7 +429,7 @@ export const TestOrchestratorLive = Layer.effect(
                   shardIndex,
                   shardCount: buckets.length,
                   allFiles,
-                  jobs: Math.min(req.shards ?? cfg.maxConcurrency, cfg.maxConcurrency),
+                  jobs: Math.max(1, Math.min(req.shards ?? effectiveCores, effectiveCores)),
                 });
 
                 const attempt = Effect.gen(function* () {
