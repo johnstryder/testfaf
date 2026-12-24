@@ -142,6 +142,36 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
           );
         }),
       )
+      .handle("flakeStatus", ({ payload }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* TestOrchestrator;
+          return yield* orchestrator.flakeStatus(payload).pipe(
+            Effect.catchTags({
+              WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              InvalidInputError: () =>
+                Effect.fail(new HttpApiError.BadRequest()),
+              InvalidPathError: () =>
+                Effect.fail(new HttpApiError.BadRequest()),
+            }),
+          );
+        }),
+      )
+      .handle("proposeQuarantine", ({ payload }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* TestOrchestrator;
+          return yield* orchestrator.proposeQuarantine(payload).pipe(
+            Effect.catchTags({
+              WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              InvalidInputError: () =>
+                Effect.fail(new HttpApiError.BadRequest()),
+              InvalidPathError: () =>
+                Effect.fail(new HttpApiError.BadRequest()),
+            }),
+          );
+        }),
+      )
       .handle("listWorkspaces", () =>
         Effect.gen(function* () {
           const store = yield* SnapshotStore;

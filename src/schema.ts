@@ -238,6 +238,82 @@ export type FlakeStatus = typeof FlakeStatus.Type;
 export const AttemptOutcome = Schema.Literals(["pass", "fail", "timeout"]);
 export type AttemptOutcome = typeof AttemptOutcome.Type;
 
+/**
+ * Quarantine state of a test file for a repo:
+ * - `"none"`: not quarantined and no pending proposal.
+ * - `"proposed"`: pending admin approval; still blocks `ok`.
+ * - `"quarantined"`: active quarantine applied by an admin.
+ */
+export const QuarantineState = Schema.Literals(["none", "proposed", "quarantined"]);
+export type QuarantineState = typeof QuarantineState.Type;
+
+/** One observed red-to-green flip on a rerun of the same content. */
+export const FlakeFlip = Schema.Struct({
+  runId: Schema.String,
+  revisionId: Schema.String,
+  snapshotHash: Schema.String,
+  runner: RunnerKind,
+  attempts: Schema.Array(AttemptOutcome),
+  flippedAt: Schema.String,
+});
+export type FlakeFlip = typeof FlakeFlip.Type;
+
+export const FlakeStatusRequest = Schema.Struct({
+  workspaceId: Schema.String,
+  /** Optional test file path (or `file::case` id) to inspect; omit for all tests with flake or quarantine history. */
+  test: Schema.optionalKey(Schema.String),
+  /** Optional runner filter. */
+  runner: Schema.optionalKey(RunnerKind),
+});
+export type FlakeStatusRequest = typeof FlakeStatusRequest.Type;
+
+export const FlakeStatusEntry = Schema.Struct({
+  test: Schema.String,
+  runner: RunnerKind,
+  /** Observed flip rate across executed runs (`0`–`1`). */
+  flakeRate: Schema.Number,
+  flips: Schema.Number,
+  runs: Schema.Number,
+  lastFlipAt: Schema.optionalKey(Schema.String),
+  quarantineState: QuarantineState,
+  quarantineReason: Schema.optionalKey(Schema.String),
+  proposedAt: Schema.optionalKey(Schema.String),
+  recentFlips: Schema.Array(FlakeFlip),
+});
+export type FlakeStatusEntry = typeof FlakeStatusEntry.Type;
+
+export const FlakeStatusResponse = Schema.Struct({
+  workspaceId: Schema.String,
+  repoId: Schema.String,
+  tests: Schema.Array(FlakeStatusEntry),
+});
+export type FlakeStatusResponse = typeof FlakeStatusResponse.Type;
+
+export const ProposeQuarantineRequest = Schema.Struct({
+  workspaceId: Schema.String,
+  /** Test file path (or `file::case` id) to propose for quarantine. */
+  test: Schema.String,
+  /** Why this test should be quarantined (reviewed by an admin). */
+  reason: Schema.String,
+  /** Optional runner; defaults to the suite owning `test`, else the workspace's primary runner. */
+  runner: Schema.optionalKey(RunnerKind),
+});
+export type ProposeQuarantineRequest = typeof ProposeQuarantineRequest.Type;
+
+export const ProposeQuarantineResponse = Schema.Struct({
+  proposalId: Schema.String,
+  workspaceId: Schema.String,
+  repoId: Schema.String,
+  runner: RunnerKind,
+  test: Schema.String,
+  reason: Schema.String,
+  quarantineState: QuarantineState,
+  /** Always `false`: proposing quarantine creates a pending admin item and never changes `ok`. */
+  applied: Schema.Boolean,
+  createdAt: Schema.String,
+});
+export type ProposeQuarantineResponse = typeof ProposeQuarantineResponse.Type;
+
 export const ShardResult = Schema.Struct({
   shardIndex: Schema.Number,
   shardCount: Schema.Number,

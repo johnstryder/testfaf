@@ -5,11 +5,15 @@ import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Schema from "effect/Schema";
 import {
   DeleteWorkspaceResponse,
+  FlakeStatusRequest,
+  FlakeStatusResponse,
   HealthResponse,
   ModifyTestRequest,
   ModifyTestResponse,
   MutateDiffRequest,
   MutateDiffResponse,
+  ProposeQuarantineRequest,
+  ProposeQuarantineResponse,
   RunTestRequest,
   RunTestResponse,
   SendCodeDiffRequest,
@@ -90,6 +94,26 @@ export const MutateDiffEndpoint = HttpApiEndpoint.post(
   },
 );
 
+export const FlakeStatusEndpoint = HttpApiEndpoint.post(
+  "flakeStatus",
+  "/v0/flake_status",
+  {
+    payload: FlakeStatusRequest,
+    success: FlakeStatusResponse,
+    error: [HttpApiError.BadRequest, HttpApiError.NotFound],
+  },
+);
+
+export const ProposeQuarantineEndpoint = HttpApiEndpoint.post(
+  "proposeQuarantine",
+  "/v0/propose_quarantine",
+  {
+    payload: ProposeQuarantineRequest,
+    success: ProposeQuarantineResponse,
+    error: [HttpApiError.BadRequest, HttpApiError.NotFound],
+  },
+);
+
 export const ListWorkspacesEndpoint = HttpApiEndpoint.get(
   "listWorkspaces",
   "/v0/workspaces",
@@ -125,6 +149,8 @@ export class TestfafGroup extends HttpApiGroup.make("Testfaf")
   .add(RunTestEndpoint)
   .add(SendCodeDiffEndpoint)
   .add(MutateDiffEndpoint)
+  .add(FlakeStatusEndpoint)
+  .add(ProposeQuarantineEndpoint)
   .add(ListWorkspacesEndpoint)
   .add(GetWorkspaceEndpoint)
   .add(DeleteWorkspaceEndpoint) {}

@@ -178,7 +178,7 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 | **`flaky_files`** | **Shipped in #27.** Flake history, file-level: (`repoId`, runner, file, `flips`, `last_flip_at`), one row per file of a shard that went `flaky`. Keyed by `repoId` since #92, so a new upload of the same repo sees it and deleting a workspace keeps it (D3). |
 | **`blocking`** | Whether a failure counts toward `ok`. Quarantined tests are not blocking. |
 | **quarantine** / **`quarantined[]`** | A known-flaky test still **runs**, and its outcome is recorded, but it is excluded from `ok`. It leaves after M consecutive passes across ≥ D distinct hashes. |
-| **`flake_status`**, **`propose_quarantine`** | Proposed MCP tools: read-only, and create-a-pending-item-for-a-human. |
+| **`flake_status`**, **`propose_quarantine`** | **Shipped in #56.** MCP tools and `POST /v0/flake_status` / `POST /v0/propose_quarantine`: read-only flake rate, quarantine state (`none`, `proposed`, `quarantined`) and recent flips, and creating a pending quarantine proposal for an admin without changing `ok`. |
 | **order-dependent / isolation bisection** | Fails with its shard-mates but passes alone. Bisection finds which neighbour causes it. |
 | **pinned red** | A cached failure replaying forever. Fixed in #13, which caches only passes; failures are never cached, even confirmed ones or ones a rerun turned green (oracle LAW 3). |
 

@@ -22,6 +22,8 @@ import type {
   FailBefore,
   FailBeforeTest,
   FlakeStatus,
+  FlakeStatusRequest,
+  FlakeStatusResponse,
   Integrity,
   IntegrityNote,
   IsolationMode,
@@ -32,6 +34,8 @@ import type {
   MutateDiffResponse,
   MutatedHunk,
   MutationOperator,
+  ProposeQuarantineRequest,
+  ProposeQuarantineResponse,
   RunMode,
   RunTestRequest,
   RunTestResponse,
@@ -64,7 +68,7 @@ import {
 import { odinPackagesOf } from "./odin.ts";
 import { rstestScriptFlags } from "./rstest.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
-import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
+import { cloneDirFast, type RevisionRecord, safeRelativePath, SnapshotStore } from "./snapshot-store.ts";
 import { filterReplacesFiles } from "./jvm.ts";
 import { extractJunit, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, parseJunit, REPORTS_TESTS } from "./test-report.ts";
 
@@ -118,6 +122,22 @@ export interface TestOrchestratorService {
   ) => Effect.Effect<
     MutateDiffResponse,
     WorkspaceNotFound | RevisionNotFound | InvalidInputError | SandboxError
+  >;
+
+  /** Read-only flake rate, quarantine state, and recent flips for a workspace's repo. */
+  readonly flakeStatus: (
+    req: FlakeStatusRequest,
+  ) => Effect.Effect<
+    FlakeStatusResponse,
+    WorkspaceNotFound | RevisionNotFound | InvalidInputError | InvalidPathError
+  >;
+
+  /** Creates a pending quarantine proposal for an admin; never changes `ok`. */
+  readonly proposeQuarantine: (
+    req: ProposeQuarantineRequest,
+  ) => Effect.Effect<
+    ProposeQuarantineResponse,
+    WorkspaceNotFound | RevisionNotFound | InvalidInputError | InvalidPathError
   >;
 }
 
@@ -231,6 +251,7 @@ export const TestOrchestratorLive = Layer.effect(
       mode: RunMode,
       isolation: IsolationMode,
       timeoutMs: number,
+      runId?: string,
     ): Effect.Effect<{ result: SuiteRunResult; selected: Array<string> }, SandboxError> =>
       Effect.gen(function* () {
           const runner = suite.kind;
@@ -484,7 +505,19 @@ export const TestOrchestratorLive = Layer.effect(
                       : attempts.includes("pass")
                         ? "flaky"
                         : "failed";
-                if (flakeStatus === "flaky") yield* store.recordFlip(repoId, runner, shardFiles);
+                if (flakeStatus === "flaky") {
+                  yield* store.recordFlip(
+                    repoId,
+                    runner,
+                    shardFiles,
+                    runId !== undefined
+                      ? { runId, revisionId: rev.revisionId, snapshotHash: rev.snapshotHash, attempts }
+                      : undefined,
+                  );
+                }
+                if (runId !== undefined && shardFiles.length > 0) {
+                  yield* store.recordFileRuns(repoId, runner, shardFiles);
+                }
 
                 const result: ShardResult = {
                   shardIndex,
@@ -788,7 +821,7 @@ export const TestOrchestratorLive = Layer.effect(
     ): Effect.Effect<SuiteRunResult, SandboxError> =>
       Effect.gen(function* () {
         const startedAt = new Date().toISOString();
-        const { result: run, selected } = yield* pickAndRun(runStart, repoId, rev, suite, req, mode, isolation, timeoutMs);
+        const { result: run, selected } = yield* pickAndRun(runStart, repoId, rev, suite, req, mode, isolation, timeoutMs, runId);
         const filtered = req.filter !== undefined;
 
         let result: SuiteRunResult = run;
@@ -1357,6 +1390,75 @@ export const TestOrchestratorLive = Layer.effect(
             applyMs: applied.durationMs,
             run,
             ...(integrity ? { integrity } : {}),
+          };
+        }),
+
+      flakeStatus: (req) =>
+        Effect.gen(function* () {
+          const rev = yield* store.getRevision(req.workspaceId);
+          const repoId = yield* store.repoIdOf(req.workspaceId);
+          let file: string | undefined;
+          if (req.test !== undefined) {
+            const trimmed = req.test.trim();
+            if (!trimmed) {
+              return yield* new InvalidInputError({ message: "flake_status `test` must be non-empty when provided" });
+            }
+            const sep = trimmed.indexOf("::");
+            const rawFile = sep === -1 ? trimmed : trimmed.slice(0, sep).trim();
+            file = yield* safeRelativePath(rawFile);
+          }
+          const defaultRunner =
+            file !== undefined
+              ? (rev.detected.suites.find((s) => s.testFiles.includes(file))?.kind ?? rev.detected.kind)
+              : rev.detected.kind;
+          const tests = yield* store.getFlakeStatus({
+            repoId,
+            ...(file !== undefined ? { file } : {}),
+            ...(req.runner !== undefined ? { runner: req.runner } : {}),
+            defaultRunner,
+          });
+          return {
+            workspaceId: req.workspaceId,
+            repoId,
+            tests,
+          };
+        }),
+
+      proposeQuarantine: (req) =>
+        Effect.gen(function* () {
+          const reason = req.reason.trim();
+          if (!reason) {
+            return yield* new InvalidInputError({ message: "propose_quarantine requires a non-empty `reason`" });
+          }
+          const trimmedTest = req.test.trim();
+          if (!trimmedTest) {
+            return yield* new InvalidInputError({ message: "propose_quarantine requires a non-empty `test`" });
+          }
+          const sep = trimmedTest.indexOf("::");
+          const rawFile = sep === -1 ? trimmedTest : trimmedTest.slice(0, sep).trim();
+          const file = yield* safeRelativePath(rawFile);
+          const rev = yield* store.getRevision(req.workspaceId);
+          const repoId = yield* store.repoIdOf(req.workspaceId);
+          const runner =
+            req.runner ??
+            rev.detected.suites.find((s) => s.testFiles.includes(file))?.kind ??
+            rev.detected.kind;
+          const proposed = yield* store.proposeQuarantine({
+            repoId,
+            runner,
+            file,
+            reason,
+          });
+          return {
+            proposalId: proposed.proposalId,
+            workspaceId: req.workspaceId,
+            repoId,
+            runner,
+            test: file,
+            reason: proposed.reason,
+            quarantineState: proposed.quarantineState,
+            applied: false,
+            createdAt: proposed.createdAt,
           };
         }),
     };

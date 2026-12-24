@@ -4,8 +4,10 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Schema from "effect/Schema";
 import {
+  FlakeStatusRequest,
   ModifyTestRequest,
   MutateDiffRequest,
+  ProposeQuarantineRequest,
   RunTestRequest,
   SendCodeDiffRequest,
   UploadTestRequest,
@@ -213,6 +215,48 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "flake_status",
+    description:
+      "Read-only flake history for a workspace's repo: returns flake rate, quarantine state (`none`, `proposed`, or `quarantined`), and recent red-to-green flips, for one test or all tests with flake/quarantine history.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      required: ["workspaceId"],
+      properties: {
+        workspaceId: { type: "string" },
+        test: {
+          type: "string",
+          description: "Optional test file path (or `file::case` id); omit for all tests with flake or quarantine history",
+        },
+        runner: { type: "string", description: "Optional runner filter" },
+      },
+    },
+  },
+  {
+    name: "propose_quarantine",
+    description:
+      "Propose a flaky test for quarantine by an admin. Creates a pending item for human review and never applies quarantine or changes `ok`.",
+    inputSchema: {
+      type: "object",
+      required: ["workspaceId", "test", "reason"],
+      properties: {
+        workspaceId: { type: "string" },
+        test: {
+          type: "string",
+          description: "Test file path (or `file::case` id) to propose for quarantine",
+        },
+        reason: {
+          type: "string",
+          description: "Why this test should be quarantined (reviewed by an admin)",
+        },
+        runner: {
+          type: "string",
+          description: "Optional runner; defaults to the suite owning `test`",
+        },
+      },
+    },
+  },
 ] as const;
 
 const decodeUpload = Schema.decodeUnknownEffect(UploadTestRequest);
@@ -220,6 +264,8 @@ const decodeModify = Schema.decodeUnknownEffect(ModifyTestRequest);
 const decodeRun = Schema.decodeUnknownEffect(RunTestRequest);
 const decodeSendDiff = Schema.decodeUnknownEffect(SendCodeDiffRequest);
 const decodeMutateDiff = Schema.decodeUnknownEffect(MutateDiffRequest);
+const decodeFlakeStatus = Schema.decodeUnknownEffect(FlakeStatusRequest);
+const decodeProposeQuarantine = Schema.decodeUnknownEffect(ProposeQuarantineRequest);
 
 const toResponse = (reply: McpReply) =>
   reply.body === undefined
@@ -246,6 +292,10 @@ export const McpRoutesLive = HttpRouter.use((router) =>
           return decodeSendDiff(args).pipe(Effect.flatMap((p) => orchestrator.sendCodeDiff(p)));
         case "mutate_diff":
           return decodeMutateDiff(args).pipe(Effect.flatMap((p) => orchestrator.mutateDiff(p)));
+        case "flake_status":
+          return decodeFlakeStatus(args).pipe(Effect.flatMap((p) => orchestrator.flakeStatus(p)));
+        case "propose_quarantine":
+          return decodeProposeQuarantine(args).pipe(Effect.flatMap((p) => orchestrator.proposeQuarantine(p)));
         default:
           return null;
       }
