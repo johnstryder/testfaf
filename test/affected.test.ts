@@ -81,13 +81,74 @@ describe("affected selection", () => {
     const setup = { "a.test.ts": `import "./setup"; ${direct}`, "setup.ts": `import { a } from "./src/a"; a();` };
     for (const config of [
       { "vitest.config.ts": `export default { test: { setupFiles: ["./setup.ts"] } }` },
+      { "vitest.config.ts": `export default { test: { setupFiles: "./setup.ts" } }` },
+      { "vitest.config.ts": `export default { test: { globalSetup: ["./setup.ts"] } }` },
+      { "vitest.config.ts": `export default { test: { globalSetup: "./setup.ts" } }` },
+      { "vitest.config.ts": `import path from "node:path"; export default { test: { setupFiles: [path.resolve(__dirname, "./setup.ts")] } }` },
       { "vitest.workspace.ts": `export default [{ test: { setupFiles: ["./setup"] } }]` },
       { "jest.config.json": `{"setupFiles":["<rootDir>/setup.ts"]}` },
+      { "jest.config.json": `{"setupFilesAfterEnv":["<rootDir>/setup.ts"]}` },
+      { "jest.config.json": `{"globalTeardown":"<rootDir>/setup.ts"}` },
+      { "bunfig.toml": `[test]\npreload = ["./setup.ts"]\n` },
+      { "package.json": `{"scripts":{"test":"bun test --preload ./setup.ts"}}` },
+      { "package.json": `{"jest":{"setupFiles":["<rootDir>/setup.ts"]}}` },
     ]) {
       expect(select({ ...setup, ...config }, ["src/a.ts"])).toEqual(ALL);
     }
+    const nested = {
+      "a.test.ts": `import "./packages/app/setup"; ${direct}`,
+      "packages/app/setup.ts": `import { a } from "../../src/a"; a();`,
+      "packages/app/vitest.config.ts": `export default { test: { setupFiles: ["./setup.ts"] } }`,
+    };
+    expect(select(nested, ["src/a.ts"])).toEqual(ALL);
+
     const plugin = { "a.test.ts": `import "./plugin"; ${direct}`, "plugin.ts": `import { a } from "./src/a"; a();` };
     expect(select({ ...plugin, "vitest.config.ts": `import p from "./plugin"; export default { plugins: [p] }` }, ["src/a.ts"])).toEqual(ALL);
+  });
+
+  test("bare words or other paths in test configs do not mark unrelated files as config-loaded", () => {
+    // Repro for #39: package entry points named index.ts must not match "index" in vitest.config.ts / aliases.js.
+    const monorepo = {
+      "packages/compiler-sfc/src/template/templateUtils.ts": `export const util = () => 1;`,
+      "packages/compiler-sfc/src/index.ts": `export { util } from "./template/templateUtils";`,
+      "scripts/aliases.js": `export const entries = { "@vue/compiler-sfc": "packages/compiler-sfc/src/index.ts" };`,
+      "scripts/setup-vitest.ts": `export {};`,
+      "vitest.config.ts": [
+        `import { entries } from "./scripts/aliases.js";`,
+        `export default {`,
+        `  resolve: { alias: { vue: "./packages/vue/src/index.ts", ...entries } },`,
+        `  test: { setupFiles: ["./scripts/setup-vitest.ts"] },`,
+        `};`,
+      ].join("\n"),
+      "a.test.ts": `import { util } from "./packages/compiler-sfc/src/index"; util();`,
+    };
+    expect(select(monorepo, ["packages/compiler-sfc/src/template/templateUtils.ts"])).toEqual(["a.test.ts"]);
+
+    // Same basename as setupFiles entry, but in a different directory.
+    const sameStem = {
+      "a.test.ts": `import "./packages/foo/src/setup"; ${direct}`,
+      "packages/foo/src/setup.ts": `import { a } from "../../../src/a"; a();`,
+      "test/setup.ts": `export {};`,
+      "vitest.config.ts": `export default { test: { setupFiles: ["./test/setup.ts"] } }`,
+    };
+    expect(select(sameStem, ["src/a.ts"])).toEqual(["a.test.ts"]);
+
+    // Nested config resolves setupFiles relative to its own directory, not the repo root.
+    const wrongDir = {
+      "a.test.ts": `import "./setup"; ${direct}`,
+      "setup.ts": `import { a } from "./src/a"; a();`,
+      "packages/other/setup.ts": `export {};`,
+      "packages/other/vitest.config.ts": `export default { test: { setupFiles: ["./setup.ts"] } }`,
+    };
+    expect(select(wrongDir, ["src/a.ts"])).toEqual(["a.test.ts"]);
+
+    // Commented-out setupFiles does not count as config-loaded.
+    const commented = {
+      "a.test.ts": `import "./setup"; ${direct}`,
+      "setup.ts": `import { a } from "./src/a"; a();`,
+      "vitest.config.ts": `// setupFiles: ["./setup.ts"]\nexport default { test: {} }`,
+    };
+    expect(select(commented, ["src/a.ts"])).toEqual(["a.test.ts"]);
   });
 
   test("a test importing a file the graph cannot read is untraced, but data files are leaves", () => {
