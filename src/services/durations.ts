@@ -1,7 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type { RunnerKind } from "../schema.ts";
+import type { IsolationMode, RunnerKind } from "../schema.ts";
 import { TestfafDb } from "./snapshot-store.ts";
 
 /** Weight of the newest sample in a file's moving average. */
@@ -27,6 +27,17 @@ export interface FileDurationsService {
     repoId: string,
     runner: RunnerKind,
     buckets: ReadonlyArray<ReadonlyArray<string>>,
+  ) => Effect.Effect<void>;
+  /** Cached startup time `s` (ms) for `(runner, isolation)`, or `null` when not calibrated yet. */
+  readonly calibration: (
+    runner: RunnerKind,
+    isolation: IsolationMode,
+  ) => Effect.Effect<number | null>;
+  /** Caches the measured startup time `s` (ms) for `(runner, isolation)`. */
+  readonly saveCalibration: (
+    runner: RunnerKind,
+    isolation: IsolationMode,
+    startupMs: number,
   ) => Effect.Effect<void>;
 }
 
@@ -90,6 +101,22 @@ export const SqliteFileDurationsLive = Layer.effect(
               for (const file of files) upsert.run(repoId, runner, buckets.length, file, idx);
             });
           })();
+        }),
+
+      calibration: (runner, isolation) =>
+        Effect.sync(() => {
+          const row = db
+            .query("SELECT startup_ms FROM runner_calibrations WHERE runner = ?1 AND isolation = ?2")
+            .get(runner, isolation) as { startup_ms: number } | null;
+          return row ? row.startup_ms : null;
+        }),
+
+      saveCalibration: (runner, isolation, startupMs) =>
+        Effect.sync(() => {
+          db.query(
+            `INSERT OR REPLACE INTO runner_calibrations (runner, isolation, startup_ms, updated_at)
+             VALUES (?1, ?2, ?3, ?4)`,
+          ).run(runner, isolation, startupMs, new Date().toISOString());
         }),
     };
   }),
