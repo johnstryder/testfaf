@@ -18,9 +18,12 @@ import type {
   DetectedRunner,
   DetectedSuite,
   IsolationMode,
+  QuarantineEntry,
+  QuarantineStatus,
   RunMode,
   RunnerKind,
   SelectionCoverage,
+  UnquarantineResponse,
   WorkspaceSummary,
 } from "../schema.ts";
 import { RunnerDetector } from "./detector.ts";
@@ -212,7 +215,60 @@ export interface SnapshotStoreService {
     repoId: string,
     runner: RunnerKind,
     files: ReadonlyArray<string>,
+    opts?: { readonly snapshotHash?: string; readonly runId?: string },
   ) => Effect.Effect<void>;
+
+  /**
+   * Records a pass or fail outcome for each file on a `snapshotHash`. When the outcome flips
+   * from the previous recorded outcome on the same hash, records a flip and auto-proposes
+   * quarantine once flips reach `quarantineFlipThreshold` within `quarantineFlipWindowDays`.
+   */
+  readonly recordFileOutcome: (opts: {
+    readonly repoId: string;
+    readonly runner: RunnerKind;
+    readonly files: ReadonlyArray<string>;
+    readonly snapshotHash: string;
+    readonly runId: string;
+    readonly outcome: "pass" | "fail";
+  }) => Effect.Effect<void>;
+
+  /** Updates consecutive-pass tracking for an actively quarantined file; exits quarantine once threshold is met. */
+  readonly recordQuarantinedOutcome: (opts: {
+    readonly repoId: string;
+    readonly runner: RunnerKind;
+    readonly file: string;
+    readonly snapshotHash: string;
+    readonly passed: boolean;
+  }) => Effect.Effect<void>;
+
+  /** Active (non-expired, admin-approved) quarantined files for a repo and runner, keyed by file path. */
+  readonly activeQuarantinedFiles: (
+    repoId: string,
+    runner: RunnerKind,
+  ) => Effect.Effect<ReadonlyMap<string, QuarantineEntry>>;
+
+  /** Applies file-level quarantine (admin-only at the API boundary). */
+  readonly quarantineFile: (opts: {
+    readonly repoId: string;
+    readonly runner: RunnerKind;
+    readonly file: string;
+    readonly reason: string;
+  }) => Effect.Effect<QuarantineEntry, InvalidInputError | InvalidPathError>;
+
+  /** Removes a file from quarantine (or dismisses a proposal). */
+  readonly unquarantineFile: (opts: {
+    readonly repoId: string;
+    readonly runner: RunnerKind;
+    readonly file: string;
+    readonly reason: string;
+  }) => Effect.Effect<UnquarantineResponse, InvalidInputError | InvalidPathError>;
+
+  /** Lists quarantined and proposed files, optionally filtered by repoId, runner, and status. */
+  readonly listQuarantined: (opts?: {
+    readonly repoId?: string;
+    readonly runner?: RunnerKind;
+    readonly status?: QuarantineStatus;
+  }) => Effect.Effect<Array<QuarantineEntry>>;
 
   /** Appends one suite's part of a `run_test` call to the `runs` log. */
   readonly recordRun: (run: RunRecord) => Effect.Effect<void>;
@@ -558,6 +614,39 @@ const rowToRun = (row: RunRow): RunRecord => ({
   escaped: row.escaped_json ? (JSON.parse(row.escaped_json) as Array<string>) : [],
 });
 
+interface QuarantineRow {
+  repo_id: string;
+  runner: string;
+  file: string;
+  status: string;
+  reason: string;
+  evidence_run_ids_json: string;
+  proposed_at: string | null;
+  quarantined_at: string | null;
+  expires_at: string | null;
+  consecutive_passes: number;
+  pass_hashes_json: string;
+  updated_at: string;
+}
+
+const rowToQuarantineEntry = (row: QuarantineRow): QuarantineEntry => {
+  const passHashes = JSON.parse(row.pass_hashes_json) as Array<string>;
+  return {
+    repoId: row.repo_id,
+    runner: row.runner as RunnerKind,
+    file: row.file,
+    status: row.status as QuarantineStatus,
+    reason: row.reason,
+    evidenceRunIds: JSON.parse(row.evidence_run_ids_json) as Array<string>,
+    ...(row.proposed_at !== null ? { proposedAt: row.proposed_at } : {}),
+    ...(row.quarantined_at !== null ? { quarantinedAt: row.quarantined_at } : {}),
+    ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
+    consecutivePasses: row.consecutive_passes,
+    passHashCount: passHashes.length,
+    updatedAt: row.updated_at,
+  };
+};
+
 export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   Fs.mkdirSync(cfg.dataDir, { recursive: true });
   const db = new Database(Path.join(cfg.dataDir, "testfaf.db"), {
@@ -644,6 +733,49 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
       file TEXT NOT NULL,
       flips INTEGER NOT NULL,
       last_flip_at TEXT NOT NULL,
+      PRIMARY KEY (repo_id, runner, file)
+    );
+
+    -- Append-only flip events for rolling-window auto-proposal (D7).
+    CREATE TABLE IF NOT EXISTS flake_flips (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repo_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      snapshot_hash TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      flipped_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_flake_flips_lookup
+      ON flake_flips(repo_id, runner, file, flipped_at);
+
+    -- Last observed outcome per (repo, runner, file, snapshot_hash) to detect same-hash flips across runs.
+    CREATE TABLE IF NOT EXISTS file_hash_outcomes (
+      repo_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      snapshot_hash TEXT NOT NULL,
+      last_outcome TEXT NOT NULL,
+      last_run_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (repo_id, runner, file, snapshot_hash)
+    );
+
+    -- File-level quarantine and system auto-proposals, keyed by repoId so they outlive workspaces (D1, D3).
+    CREATE TABLE IF NOT EXISTS quarantined_files (
+      repo_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      file TEXT NOT NULL,
+      status TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      evidence_run_ids_json TEXT NOT NULL,
+      proposed_at TEXT,
+      quarantined_at TEXT,
+      expires_at TEXT,
+      consecutive_passes INTEGER NOT NULL DEFAULT 0,
+      pass_hashes_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL,
       PRIMARY KEY (repo_id, runner, file)
     );
 
@@ -1231,16 +1363,228 @@ export const LocalSnapshotStoreLive = Layer.effect(
           return new Set(files.filter((f) => known.get(repoId, runner, f) !== null));
         }),
 
-      recordFlip: (repoId, runner, files) =>
+      recordFlip: (repoId, runner, files, opts) =>
         Effect.sync(() => {
           const at = new Date().toISOString();
+          const snapshotHash = opts?.snapshotHash ?? "";
+          const runId = opts?.runId ?? "";
+          const cutoff = new Date(Date.now() - cfg.quarantineFlipWindowDays * 86_400_000).toISOString();
           const flip = db.query(
             `INSERT INTO flaky_files (repo_id, runner, file, flips, last_flip_at) VALUES (?1, ?2, ?3, 1, ?4)
              ON CONFLICT (repo_id, runner, file) DO UPDATE SET flips = flips + 1, last_flip_at = ?4`,
           );
+          const logFlip = db.query(
+            `INSERT INTO flake_flips (repo_id, runner, file, snapshot_hash, run_id, flipped_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+          );
+          const windowFlips = db.query(
+            `SELECT run_id FROM flake_flips
+             WHERE repo_id = ?1 AND runner = ?2 AND file = ?3 AND flipped_at >= ?4`,
+          );
+          const existingQ = db.query(
+            `SELECT * FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3`,
+          );
+          const upsertProposal = db.query(
+            `INSERT INTO quarantined_files (
+               repo_id, runner, file, status, reason, evidence_run_ids_json,
+               proposed_at, quarantined_at, expires_at, consecutive_passes, pass_hashes_json, updated_at
+             ) VALUES (?1, ?2, ?3, 'proposed', ?4, ?5, ?6, NULL, NULL, 0, '[]', ?6)
+             ON CONFLICT (repo_id, runner, file) DO UPDATE SET
+               status = 'proposed',
+               reason = ?4,
+               evidence_run_ids_json = ?5,
+               proposed_at = COALESCE(quarantined_files.proposed_at, ?6),
+               quarantined_at = NULL,
+               expires_at = NULL,
+               updated_at = ?6`,
+          );
+          const updateEvidence = db.query(
+            `UPDATE quarantined_files SET evidence_run_ids_json = ?4, updated_at = ?5
+             WHERE repo_id = ?1 AND runner = ?2 AND file = ?3`,
+          );
           db.transaction(() => {
-            for (const file of files) flip.run(repoId, runner, file, at);
+            for (const file of files) {
+              flip.run(repoId, runner, file, at);
+              logFlip.run(repoId, runner, file, snapshotHash, runId, at);
+              const recent = windowFlips.all(repoId, runner, file, cutoff) as Array<{ run_id: string }>;
+              if (recent.length >= cfg.quarantineFlipThreshold) {
+                const evidence = [...new Set(recent.map((r) => r.run_id).filter(Boolean))];
+                const cur = existingQ.get(repoId, runner, file) as QuarantineRow | null;
+                const activeQuarantine =
+                  cur !== null &&
+                  cur.status === "quarantined" &&
+                  (cur.expires_at === null || cur.expires_at > at);
+                if (activeQuarantine) {
+                  const merged = [...new Set([...(JSON.parse(cur.evidence_run_ids_json) as Array<string>), ...evidence])];
+                  updateEvidence.run(repoId, runner, file, JSON.stringify(merged), at);
+                } else {
+                  const reason = `Auto-proposed: flipped ${recent.length} times within ${cfg.quarantineFlipWindowDays}d on the same snapshot hash`;
+                  upsertProposal.run(repoId, runner, file, reason, JSON.stringify(evidence), at);
+                }
+              }
+            }
           })();
+        }),
+
+      recordFileOutcome: ({ repoId, runner, files, snapshotHash, runId, outcome }) =>
+        Effect.gen(function* () {
+          const at = new Date().toISOString();
+          const flipped: Array<string> = [];
+          const find = db.query(
+            `SELECT last_outcome, last_run_id FROM file_hash_outcomes
+             WHERE repo_id = ?1 AND runner = ?2 AND file = ?3 AND snapshot_hash = ?4`,
+          );
+          const upsert = db.query(
+            `INSERT INTO file_hash_outcomes (repo_id, runner, file, snapshot_hash, last_outcome, last_run_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (repo_id, runner, file, snapshot_hash) DO UPDATE SET
+               last_outcome = ?5, last_run_id = ?6, updated_at = ?7`,
+          );
+          db.transaction(() => {
+            for (const file of files) {
+              const prev = find.get(repoId, runner, file, snapshotHash) as {
+                last_outcome: string;
+                last_run_id: string;
+              } | null;
+              if (prev && prev.last_outcome !== outcome) {
+                flipped.push(file);
+              }
+              upsert.run(repoId, runner, file, snapshotHash, outcome, runId, at);
+            }
+          })();
+          if (flipped.length > 0) {
+            yield* service.recordFlip(repoId, runner, flipped, { snapshotHash, runId });
+          }
+        }),
+
+      recordQuarantinedOutcome: ({ repoId, runner, file, snapshotHash, passed }) =>
+        Effect.sync(() => {
+          const at = new Date().toISOString();
+          const row = db
+            .query(`SELECT * FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3 AND status = 'quarantined'`)
+            .get(repoId, runner, file) as QuarantineRow | null;
+          if (!row || (row.expires_at !== null && row.expires_at <= at)) return;
+          if (!passed) {
+            db.query(
+              `UPDATE quarantined_files SET consecutive_passes = 0, pass_hashes_json = '[]', updated_at = ?4
+               WHERE repo_id = ?1 AND runner = ?2 AND file = ?3`,
+            ).run(repoId, runner, file, at);
+            return;
+          }
+          const passes = row.consecutive_passes + 1;
+          const hashes = new Set(JSON.parse(row.pass_hashes_json) as Array<string>);
+          hashes.add(snapshotHash);
+          if (passes >= cfg.quarantineExitPasses && hashes.size >= cfg.quarantineExitHashes) {
+            db.query(`DELETE FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3`).run(
+              repoId,
+              runner,
+              file,
+            );
+          } else {
+            db.query(
+              `UPDATE quarantined_files SET consecutive_passes = ?4, pass_hashes_json = ?5, updated_at = ?6
+               WHERE repo_id = ?1 AND runner = ?2 AND file = ?3`,
+            ).run(repoId, runner, file, passes, JSON.stringify([...hashes]), at);
+          }
+        }),
+
+      activeQuarantinedFiles: (repoId, runner) =>
+        Effect.sync(() => {
+          const now = new Date().toISOString();
+          const rows = db
+            .query(
+              `SELECT * FROM quarantined_files
+               WHERE repo_id = ?1 AND runner = ?2 AND status = 'quarantined'
+                 AND (expires_at IS NULL OR expires_at > ?3)`,
+            )
+            .all(repoId, runner, now) as Array<QuarantineRow>;
+          return new Map(rows.map((r) => [r.file, rowToQuarantineEntry(r)]));
+        }),
+
+      quarantineFile: ({ repoId, runner, file, reason }) =>
+        Effect.gen(function* () {
+          const trimmedRepo = repoId.trim();
+          const trimmedReason = reason.trim();
+          if (!trimmedRepo) {
+            return yield* new InvalidInputError({ message: "quarantine requires a non-empty `repoId`" });
+          }
+          if (!trimmedReason) {
+            return yield* new InvalidInputError({ message: "quarantine requires a non-empty `reason`" });
+          }
+          const safe = yield* safeRelativePath(file);
+          const now = new Date().toISOString();
+          const expiresAt = new Date(Date.now() + cfg.quarantineTtlDays * 86_400_000).toISOString();
+          const existing = db
+            .query(`SELECT * FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3`)
+            .get(trimmedRepo, runner, safe) as QuarantineRow | null;
+          const evidenceJson = existing?.evidence_run_ids_json ?? "[]";
+          const proposedAt = existing?.proposed_at ?? null;
+          db.query(
+            `INSERT INTO quarantined_files (
+               repo_id, runner, file, status, reason, evidence_run_ids_json,
+               proposed_at, quarantined_at, expires_at, consecutive_passes, pass_hashes_json, updated_at
+             ) VALUES (?1, ?2, ?3, 'quarantined', ?4, ?5, ?6, ?7, ?8, 0, '[]', ?7)
+             ON CONFLICT (repo_id, runner, file) DO UPDATE SET
+               status = 'quarantined',
+               reason = ?4,
+               quarantined_at = ?7,
+               expires_at = ?8,
+               consecutive_passes = 0,
+               pass_hashes_json = '[]',
+               updated_at = ?7`,
+          ).run(trimmedRepo, runner, safe, trimmedReason, evidenceJson, proposedAt, now, expiresAt);
+          const saved = db
+            .query(`SELECT * FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3`)
+            .get(trimmedRepo, runner, safe) as QuarantineRow;
+          return rowToQuarantineEntry(saved);
+        }),
+
+      unquarantineFile: ({ repoId, runner, file, reason }) =>
+        Effect.gen(function* () {
+          const trimmedRepo = repoId.trim();
+          const trimmedReason = reason.trim();
+          if (!trimmedRepo) {
+            return yield* new InvalidInputError({ message: "unquarantine requires a non-empty `repoId`" });
+          }
+          if (!trimmedReason) {
+            return yield* new InvalidInputError({ message: "unquarantine requires a non-empty `reason`" });
+          }
+          const safe = yield* safeRelativePath(file);
+          const res = db
+            .query(`DELETE FROM quarantined_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3`)
+            .run(trimmedRepo, runner, safe);
+          return {
+            unquarantined: res.changes > 0,
+            repoId: trimmedRepo,
+            runner,
+            file: safe,
+            reason: trimmedReason,
+          };
+        }),
+
+      listQuarantined: (opts) =>
+        Effect.sync(() => {
+          const now = new Date().toISOString();
+          const clauses: Array<string> = [
+            "(status = 'proposed' OR expires_at IS NULL OR expires_at > ?1)",
+          ];
+          const params: Array<string> = [now];
+          if (opts?.repoId) {
+            clauses.push(`repo_id = ?${params.length + 1}`);
+            params.push(opts.repoId);
+          }
+          if (opts?.runner) {
+            clauses.push(`runner = ?${params.length + 1}`);
+            params.push(opts.runner);
+          }
+          if (opts?.status) {
+            clauses.push(`status = ?${params.length + 1}`);
+            params.push(opts.status);
+          }
+          const rows = db
+            .query(`SELECT * FROM quarantined_files WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC`)
+            .all(...params) as Array<QuarantineRow>;
+          return rows.map(rowToQuarantineEntry);
         }),
 
       recordRun: (run) =>

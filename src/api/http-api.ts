@@ -10,10 +10,17 @@ import {
   ModifyTestResponse,
   MutateDiffRequest,
   MutateDiffResponse,
+  QuarantineEntry,
+  QuarantineListResponse,
+  QuarantineRequest,
+  QuarantineStatus,
+  RunnerKind,
   RunTestRequest,
   RunTestResponse,
   SendCodeDiffRequest,
   SendCodeDiffResponse,
+  UnquarantineRequest,
+  UnquarantineResponse,
   UploadTestRequest,
   UploadTestResponse,
   WorkspaceListResponse,
@@ -118,6 +125,39 @@ export const DeleteWorkspaceEndpoint = HttpApiEndpoint.delete(
   },
 );
 
+export const ListQuarantineEndpoint = HttpApiEndpoint.get(
+  "listQuarantine",
+  "/v0/quarantine",
+  {
+    query: Schema.Struct({
+      repoId: Schema.optionalKey(Schema.String),
+      runner: Schema.optionalKey(RunnerKind),
+      status: Schema.optionalKey(QuarantineStatus),
+    }),
+    success: QuarantineListResponse,
+  },
+);
+
+export const QuarantineFileEndpoint = HttpApiEndpoint.post(
+  "quarantineFile",
+  "/v0/quarantine",
+  {
+    payload: QuarantineRequest,
+    success: QuarantineEntry,
+    error: [HttpApiError.BadRequest, HttpApiError.Forbidden],
+  },
+);
+
+export const UnquarantineFileEndpoint = HttpApiEndpoint.post(
+  "unquarantineFile",
+  "/v0/unquarantine",
+  {
+    payload: UnquarantineRequest,
+    success: UnquarantineResponse,
+    error: [HttpApiError.BadRequest, HttpApiError.Forbidden],
+  },
+);
+
 export class TestfafGroup extends HttpApiGroup.make("Testfaf")
   .add(HealthEndpoint)
   .add(UploadTestEndpoint)
@@ -127,7 +167,10 @@ export class TestfafGroup extends HttpApiGroup.make("Testfaf")
   .add(MutateDiffEndpoint)
   .add(ListWorkspacesEndpoint)
   .add(GetWorkspaceEndpoint)
-  .add(DeleteWorkspaceEndpoint) {}
+  .add(DeleteWorkspaceEndpoint)
+  .add(ListQuarantineEndpoint)
+  .add(QuarantineFileEndpoint)
+  .add(UnquarantineFileEndpoint) {}
 
 export class TestfafApi extends HttpApi.make("TestfafApi").add(
   TestfafGroup,

@@ -195,6 +195,7 @@ if (command === "ci") {
         skipped: run.skipped,
         shards: run.shards.length,
         cachedShards: run.cachedShards,
+        ...(run.quarantined ? { quarantined: run.quarantined } : {}),
         wallTimeMs: run.wallTimeMs,
         summedShardMs: run.summedShardMs,
         speedup:
@@ -207,6 +208,65 @@ if (command === "ci") {
     ),
   );
   if (!run.ok) process.exit(1);
+} else if (command === "quarantine") {
+  const sub = args[1];
+  const baseUrl = (flagValue("--url") || process.env.TESTFAF_URL || "http://127.0.0.1:8787").replace(/\/+$/, "");
+
+  const callJson = async (method: string, path: string, token: string | undefined, body?: unknown) => {
+    const headers: Record<string, string> = {};
+    if (body !== undefined) headers["content-type"] = "application/json";
+    if (token) headers.authorization = `Bearer ${token}`;
+    const res = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    if (!res.ok) {
+      const msg = typeof parsed.error === "string" ? parsed.error : text || `HTTP ${res.status}`;
+      console.error(`[testfaf] ${method} ${path} failed (${res.status}): ${msg}`);
+      process.exit(1);
+    }
+    return parsed;
+  };
+
+  if (sub === "list") {
+    const params = new URLSearchParams();
+    const repo = flagValue("--repo");
+    const runner = flagValue("--runner");
+    const status = flagValue("--status");
+    if (repo) params.set("repoId", repo);
+    if (runner) params.set("runner", runner);
+    if (status) params.set("status", status);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    const token = flagValue("--token") || process.env.TESTFAF_ADMIN_TOKEN || process.env.TESTFAF_API_TOKEN;
+    const data = await callJson("GET", `/v0/quarantine${qs}`, token);
+    console.log(JSON.stringify(data, null, 2));
+  } else if (sub === "add" || sub === "remove") {
+    const repoId = flagValue("--repo");
+    const runner = flagValue("--runner") as RunnerKind | undefined;
+    const file = flagValue("--file");
+    const reason = flagValue("--reason");
+    const adminToken = flagValue("--admin-token") || process.env.TESTFAF_ADMIN_TOKEN;
+    if (!repoId || !runner || !file || !reason) {
+      console.error(
+        `Usage: testfaf quarantine ${sub} --repo <repoId> --runner <kind> --file <path> --reason <text> [--url <url>] [--admin-token <token>]`,
+      );
+      process.exit(1);
+    }
+    const endpoint = sub === "add" ? "/v0/quarantine" : "/v0/unquarantine";
+    const data = await callJson("POST", endpoint, adminToken, { repoId, runner, file, reason });
+    console.log(JSON.stringify(data, null, 2));
+  } else {
+    console.error(
+      `Usage:
+  testfaf quarantine list [--repo <repoId>] [--runner <kind>] [--status proposed|quarantined] [--url <url>] [--token <token>]
+  testfaf quarantine add --repo <repoId> --runner <kind> --file <path> --reason <text> [--url <url>] [--admin-token <token>]
+  testfaf quarantine remove --repo <repoId> --runner <kind> --file <path> --reason <text> [--url <url>] [--admin-token <token>]`,
+    );
+    process.exit(1);
+  }
 } else {
   console.log(`testfaf v0 — fast, sharded, snapshot-cached test API & MCP
 
@@ -215,5 +275,6 @@ Commands:
   testfaf serve [--host 127.0.0.1] [--port 8787] [--data-dir <path>]
   testfaf upload <dir> [--runner <kind>]
   testfaf run <dir> [--shards N] [--runner <kind>] [--no-cache] [--filter <pat>]
+  testfaf quarantine <list|add|remove> [--url http://127.0.0.1:8787] [--admin-token <token>]
 `);
 }
