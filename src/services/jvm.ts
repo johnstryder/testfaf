@@ -63,24 +63,34 @@ export const jvmCommand = (
   runner: "gradle" | "maven",
   cmd: ReadonlyArray<string>,
   shardCount: number,
-): Array<string> => [
-  "sh",
-  "-c",
-  [
-    `command -v "$1" >/dev/null 2>&1 || { echo "[testfaf] $1 not found: install it to run these tests" >&2; exit 127; }`,
-    `t=$(mktemp -d) || exit 1`,
-    // Two builds in one folder overwrite each other's classes and test results.
-    ...(shardCount > 1 ? [`mkdir "$t/work" && cp -RP . "$t/work" && cd "$t/work" || exit 1`] : []),
-    ...(runner === "gradle"
-      ? [`cat > "$t/testfaf.gradle" <<'EOF'\n${GRADLE_INIT}\nEOF`, `"$@" --init-script "$t/testfaf.gradle"`]
-      : [`"$@"`]),
-    `code=$?`,
-    `cd / && rm -rf "$t"`,
-    `exit $code`,
-  ].join("\n"),
-  "sh",
-  ...cmd,
-];
+): Array<string> => {
+  const reportGlob =
+    runner === "maven" ? "*/target/surefire-reports/TEST-*.xml" : "*/build/test-results/*/TEST-*.xml";
+  return [
+    "sh",
+    "-c",
+    [
+      `command -v "$1" >/dev/null 2>&1 || { echo "[testfaf] $1 not found: install it to run these tests" >&2; exit 127; }`,
+      `t=$(mktemp -d) || exit 1`,
+      // Two builds in one folder overwrite each other's classes and test results.
+      ...(shardCount > 1 ? [`mkdir "$t/work" && cp -RP . "$t/work" && cd "$t/work" || exit 1`] : []),
+      ...(runner === "gradle"
+        ? [`cat > "$t/testfaf.gradle" <<'EOF'\n${GRADLE_INIT}\nEOF`, `"$@" --init-script "$t/testfaf.gradle"`]
+        : [`"$@"`]),
+      `code=$?`,
+      `reports=$(find . -type f -path '${reportGlob}' 2>/dev/null | sort)`,
+      `if [ -n "$reports" ]; then`,
+      `  printf '\\n<?xml version="1.0" encoding="UTF-8"?>\\n<testsuites>\\n'`,
+      `  printf '%s\\n' "$reports" | while IFS= read -r r; do sed '1s/^[^<]*<?xml[^>]*?>//' "$r"; printf '\\n'; done`,
+      `  printf '</testsuites>\\n'`,
+      `fi`,
+      `cd / && rm -rf "$t"`,
+      `exit $code`,
+    ].join("\n"),
+    "sh",
+    ...cmd,
+  ];
+};
 
 interface Counts {
   readonly passed: number;
