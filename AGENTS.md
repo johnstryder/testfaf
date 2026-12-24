@@ -18,5 +18,12 @@ This repository (`testfaf`) and the hosted service (`testfaf.dev` / `testfaf-web
    - Core modules (`src/config.ts`, `src/services/*`, `src/sandbox/*`, `deploy/cloudflare/*`) must remain clean, general-purpose open-source engine code—never `if (cfg.tenant)` or `if (hosted)` checks.
 4. **No personal or machine-specific deployment artifacts.**
    - Never commit single-VPS systemd units, `testfaf-web` reverse-proxy wiring, or personal Cloudflare account IDs.
+5. **No dashboards, telemetry, or cross-run analytics, including design docs for them.**
+   - They belong in `testfaf-web`. This engine may only return raw fields in its responses. If a feature could fit either repo, ask the maintainer which one before writing code or docs.
+
+### Finishing work
+
+- When a code task passes its checks, push your branch, open a PR, and report the CI result. Merge only when the maintainer says so.
+- Never hand-edit the runner count in a feature PR. Update it once, from `RunnerKind`, after the runner PRs land.
 
 *(Note: `AGENT.md` is the copy-paste user guide for coding agents connecting to a `testfaf` MCP server; this file is the contributor/agent guide for developing `testfaf` itself.)*
