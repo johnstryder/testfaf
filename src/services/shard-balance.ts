@@ -1,3 +1,5 @@
+import type { SuggestedShards } from "../schema.ts";
+
 /**
  * Shard balancing: how a run's test files are split into shards, and how even the split was.
  *
@@ -129,5 +131,89 @@ export const imbalanceOf = (
     maxOverMean: mean === 0 ? 1 : Math.round((max / mean) * 100) / 100,
     tailWasteMs: Math.round(shardMs.length * max - sum),
     ...(floors.length > 0 ? { floorMs: Math.round(Math.max(...floors)) } : {}),
+  };
+};
+
+export interface SuggestShardsInput {
+  /** Measured startup wall time per shard, in ms (`s`). */
+  readonly s: number;
+  /** Startup CPU cost per shard, in ms (`s_cpu`). Defaults to `s`. */
+  readonly sCpu?: number;
+  /** Total test work across selected files, in ms (`W`). */
+  readonly W: number;
+  /** Effective core count (`C`). */
+  readonly C: number;
+  /** Number of selected test files. */
+  readonly fileCount: number;
+  /** Duration of the single longest test file, in ms, when known. */
+  readonly longestFileMs?: number;
+  /** Upper bound on shard count (e.g. 1 for non-sharding runners). Defaults to `fileCount`. */
+  readonly maxShards?: number;
+}
+
+/**
+ * Shard-count wall-time model (docs/explore/shard-balancing.md §2, option C):
+ * `wall(N) ≈ max(s + max(W/N, longestFileMs), (N·s_cpu + W) / C)`.
+ */
+export const predictWallMs = (
+  n: number,
+  input: Pick<SuggestShardsInput, "s" | "sCpu" | "W" | "C" | "longestFileMs">,
+): number => {
+  const sCpu = input.sCpu ?? input.s;
+  const longest = input.longestFileMs ?? 0;
+  const criticalPath = input.s + Math.max(input.W / n, longest);
+  const cpuBound = (n * sCpu + input.W) / input.C;
+  return Math.max(criticalPath, cpuBound);
+};
+
+/**
+ * Advisory shard count minimizing `predictWallMs(N)` over `1..min(fileCount, maxShards)`.
+ * Ties go to the smallest `N` (the knee of `wall(N)`).
+ */
+export const suggestShards = (input: SuggestShardsInput): SuggestedShards | undefined => {
+  const sCpu = input.sCpu ?? input.s;
+  const longest = input.longestFileMs;
+  if (
+    !Number.isFinite(input.s) ||
+    input.s < 0 ||
+    !Number.isFinite(sCpu) ||
+    sCpu < 0 ||
+    !Number.isFinite(input.W) ||
+    input.W < 0 ||
+    !Number.isFinite(input.C) ||
+    input.C <= 0 ||
+    !Number.isInteger(input.fileCount) ||
+    input.fileCount < 1 ||
+    (longest !== undefined && (!Number.isFinite(longest) || longest < 0))
+  ) {
+    return undefined;
+  }
+
+  const maxShards = input.maxShards ?? input.fileCount;
+  if (!Number.isInteger(maxShards) || maxShards < 1) return undefined;
+  const limit = Math.min(input.fileCount, maxShards);
+
+  let bestN = 1;
+  let bestWall = predictWallMs(1, input);
+  for (let n = 2; n <= limit; n++) {
+    // Once the CPU term alone exceeds the best wall time, larger N can only be slower.
+    if ((n * sCpu + input.W) / input.C > bestWall + 1e-9) break;
+    const wall = predictWallMs(n, input);
+    if (wall < bestWall - 1e-9) {
+      bestWall = wall;
+      bestN = n;
+    }
+  }
+
+  return {
+    shards: bestN,
+    predictedWallMs: Math.round(bestWall),
+    basis: {
+      s: Math.round(input.s),
+      sCpu: Math.round(sCpu),
+      W: Math.round(input.W),
+      C: input.C,
+      ...(longest !== undefined ? { longestFileMs: Math.round(longest) } : {}),
+    },
   };
 };

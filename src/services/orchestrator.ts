@@ -39,6 +39,7 @@ import type {
   SendCodeDiffRequest,
   SendCodeDiffResponse,
   ShardResult,
+  SuggestedShards,
   SuiteRunResult,
   TestCaseResult,
   UploadTestRequest,
@@ -63,7 +64,7 @@ import {
 } from "./mutate.ts";
 import { odinPackagesOf } from "./odin.ts";
 import { rstestScriptFlags } from "./rstest.ts";
-import { imbalanceOf, planShards } from "./shard-balance.ts";
+import { imbalanceOf, planShards, suggestShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 import { filterReplacesFiles } from "./jvm.ts";
 import { extractJunit, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, parseJunit, REPORTS_TESTS } from "./test-report.ts";
@@ -527,10 +528,40 @@ export const TestOrchestratorLive = Layer.effect(
           );
           const shardResults = shardRuns.map((r) => r.result);
           const executed = shardRuns.filter((r) => !r.result.cached);
+          const executedFileMs: Record<string, number> = Object.assign({}, ...executed.map((r) => r.timings));
           const imbalance = imbalanceOf(
             executed.map((r) => r.result.endAt - r.result.dispatchedAt),
-            Object.assign({}, ...executed.map((r) => r.timings)),
+            executedFileMs,
           );
+
+          const startups = executed
+            .filter((r) => r.result.workStartAt !== undefined)
+            .map((r) => Math.max(0, r.result.workStartAt! - r.result.dispatchedAt));
+          let suggestedShards: SuggestedShards | undefined;
+          if (startups.length > 0 && selectedTests.length > 0) {
+            const sortedStartups = [...startups].sort((a, b) => a - b);
+            const s = sortedStartups[Math.floor((sortedStartups.length - 1) / 2)]!;
+            const cachedFiles = selectedTests.filter((f) => !(f in executedFileMs));
+            const cachedEstimates =
+              cachedFiles.length > 0
+                ? yield* durations.estimates(repoId, runner, cachedFiles)
+                : new Map<string, number>();
+            const fileTimes = [
+              ...Object.values(executedFileMs),
+              ...cachedFiles.flatMap((f) => (cachedEstimates.has(f) ? [cachedEstimates.get(f)!] : [])),
+            ];
+            const W = fileTimes.reduce((a, b) => a + b, 0);
+            const longestFileMs = fileTimes.length > 0 ? Math.max(...fileTimes) : undefined;
+            const canShard = suite.supportsSharding && !(req.filter !== undefined && filterReplacesFiles(runner));
+            suggestedShards = suggestShards({
+              s,
+              W,
+              C: Math.max(1, cfg.maxConcurrency),
+              fileCount: selectedTests.length,
+              ...(longestFileMs !== undefined ? { longestFileMs } : {}),
+              ...(canShard ? {} : { maxShards: 1 }),
+            });
+          }
 
           const passed = shardResults.reduce((a, s) => a + s.passed, 0);
           const failed = shardResults.reduce((a, s) => a + s.failed, 0);
@@ -579,6 +610,7 @@ export const TestOrchestratorLive = Layer.effect(
             shards: shardResults,
             ...(failedTests !== undefined ? { failedTests } : {}),
             ...(imbalance !== undefined ? { imbalance } : {}),
+            ...(suggestedShards !== undefined ? { suggestedShards } : {}),
           };
           return { selected: selectedTests, result };
       });
@@ -1305,6 +1337,7 @@ export const TestOrchestratorLive = Layer.effect(
             shards: results.flatMap((r) => r.shards),
             ...(failedTests !== undefined ? { failedTests } : {}),
             ...(primary.imbalance !== undefined ? { imbalance: primary.imbalance } : {}),
+            ...(primary.suggestedShards !== undefined ? { suggestedShards: primary.suggestedShards } : {}),
             suites: results,
             ...(primary.failBefore !== undefined ? { failBefore: primary.failBefore } : {}),
             ...(integrity ? { integrity } : {}),

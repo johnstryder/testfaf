@@ -51,6 +51,18 @@ test("every executed shard reports its phases, and a cache hit its original time
   expect(cold.imbalance.floorMs).toBeGreaterThanOrEqual(240);
   expect(cold.suites[0].imbalance).toEqual(cold.imbalance);
 
+  // Startup s was measured via workStartAt, so advisory suggestedShards is emitted with its basis.
+  expect(cold.suggestedShards).toBeDefined();
+  expect(cold.suggestedShards.shards).toBeGreaterThanOrEqual(1);
+  expect(cold.suggestedShards.shards).toBeLessThanOrEqual(3);
+  expect(cold.suggestedShards.predictedWallMs).toBeGreaterThanOrEqual(240);
+  expect(cold.suggestedShards.basis.s).toBeGreaterThanOrEqual(0);
+  expect(cold.suggestedShards.basis.sCpu).toBe(cold.suggestedShards.basis.s);
+  expect(cold.suggestedShards.basis.W).toBeGreaterThanOrEqual(280);
+  expect(cold.suggestedShards.basis.C).toBeGreaterThanOrEqual(2);
+  expect(cold.suggestedShards.basis.longestFileMs).toBeGreaterThanOrEqual(240);
+  expect(cold.suites[0].suggestedShards).toEqual(cold.suggestedShards);
+
   const warm = await post("/v0/run_test", { workspaceId, shards: 3 });
   expect([warm.ok, warm.cachedShards]).toEqual([true, 3]);
   for (const s of warm.shards) {
@@ -60,8 +72,9 @@ test("every executed shard reports its phases, and a cache hit its original time
     expect(s.endAt).toBeGreaterThanOrEqual(s.dispatchedAt);
     expect([s.readyAt, s.workStartAt]).toEqual([undefined, undefined]);
   }
-  // Nothing ran, so there is no imbalance to report.
+  // Nothing ran, so there is no imbalance or measured startup to report.
   expect(warm.imbalance).toBeUndefined();
+  expect(warm.suggestedShards).toBeUndefined();
 });
 
 test("per-file durations, kept per repoId + runner, balance the next upload with LPT", async () => {
@@ -122,4 +135,61 @@ test("per-file durations, kept per repoId + runner, balance the next upload with
 test("without an explicit repo, the upload name keys the history", async () => {
   const up = await post("/v0/upload_test", { runner: "bun", name: "named", files: { "package.json": "{}", "a.test.ts": sleeper(1) } });
   expect(up.repoId).toBe("named");
+});
+
+test("suggestedShards is advisory only and does not change the default shard count", async () => {
+  // 4 files where one slow file dominates so the model suggests 2 shards,
+  // yet omitting `shards` still uses min(maxConcurrency, selectedTests.length).
+  const cfgWeb = makeWebHandler({ dataDir, maxConcurrency: 4 });
+  try {
+    const req = async (path: string, body: unknown) =>
+      (await (
+        await cfgWeb.handler(
+          new Request(`http://localhost${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        )
+      ).json()) as any;
+
+    const { workspaceId } = await req("/v0/upload_test", {
+      runner: "bun",
+      files: {
+        "package.json": "{}",
+        "slow.test.ts": sleeper(350),
+        "f1.test.ts": sleeper(5),
+        "f2.test.ts": sleeper(5),
+        "f3.test.ts": sleeper(5),
+      },
+    });
+
+    const first = await req("/v0/run_test", { workspaceId, noCache: true });
+    expect(first.ok).toBe(true);
+    expect(first.shards.length).toBe(4);
+    expect(first.suggestedShards).toBeDefined();
+    expect(first.suggestedShards.shards).toBeLessThan(4);
+    expect(first.suggestedShards.basis.C).toBe(4);
+
+    // Running again without `shards` still uses the default 4 shards, not suggestedShards.
+    const second = await req("/v0/run_test", { workspaceId, noCache: true });
+    expect(second.shards.length).toBe(4);
+  } finally {
+    await cfgWeb.dispose();
+  }
+});
+
+test("suggestedShards is omitted when startup s is not measured", async () => {
+  // node-test does not report per-file timings, so workStartAt / startup s is not measured.
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "node-test",
+    files: {
+      "package.json": "{}",
+      "a.test.mjs": `import test from "node:test"; import assert from "node:assert"; test("ok", () => assert.equal(1, 1));\n`,
+    },
+  });
+  const res = await post("/v0/run_test", { workspaceId, shards: 1 });
+  expect(res.ok).toBe(true);
+  expect(res.shards[0].workStartAt).toBeUndefined();
+  expect(res.suggestedShards).toBeUndefined();
 });
