@@ -101,6 +101,8 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             Effect.catchTags({
               WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
               RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
+              InvalidInputError: () =>
+                Effect.fail(new HttpApiError.BadRequest()),
               SandboxError: () =>
                 Effect.fail(new HttpApiError.InternalServerError()),
             }),

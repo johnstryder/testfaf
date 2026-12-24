@@ -166,6 +166,15 @@ export interface SnapshotStoreService {
   ) => Effect.Effect<{ readonly before: RevisionRecord; readonly delta: ReadonlyArray<string> } | null>;
 
   /**
+   * Like `beforeRevision`, but uses an explicit ancestor revision as `before`. Fails with
+   * `InvalidInputError` when `ancestorRevisionId` is not an ancestor of `revision`.
+   */
+  readonly beforeFromAncestor: (
+    revision: RevisionRecord,
+    ancestorRevisionId: string,
+  ) => Effect.Effect<{ readonly before: RevisionRecord; readonly delta: ReadonlyArray<string> }, InvalidInputError>;
+
+  /**
    * A synthetic revision: `before` with `after`'s copy of `paths` laid over it (a path gone
    * from `after` is removed). It never becomes latest and is not counted as a revision of the
    * workspace. The same `before`, `after` and `key` give back the same overlay.
@@ -1094,6 +1103,26 @@ export const LocalSnapshotStoreLive = Layer.effect(
             if (!row) break;
             for (const file of current.changedFiles) delta.add(file);
             current = rowToRevision(row);
+          }
+          return { before: current, delta: [...delta].sort() };
+        }),
+
+      beforeFromAncestor: (revision, ancestorRevisionId) =>
+        Effect.gen(function* () {
+          const load = db.query("SELECT * FROM revisions WHERE id = ?1 AND workspace_id = ?2");
+          const delta = new Set<string>();
+          let current = revision;
+          while (current.revisionId !== ancestorRevisionId) {
+            for (const file of current.changedFiles) delta.add(file);
+            const parent = current.parentRevisionId
+              ? (load.get(current.parentRevisionId, current.workspaceId) as RevisionRow | null)
+              : null;
+            if (!parent) {
+              return yield* new InvalidInputError({
+                message: `againstRevisionId ${ancestorRevisionId} is not an ancestor of ${revision.revisionId}`,
+              });
+            }
+            current = rowToRevision(parent);
           }
           return { before: current, delta: [...delta].sort() };
         }),
