@@ -66,7 +66,7 @@ import { rstestScriptFlags } from "./rstest.ts";
 import { imbalanceOf, planShards } from "./shard-balance.ts";
 import { cloneDirFast, type RevisionRecord, SnapshotStore } from "./snapshot-store.ts";
 import { filterReplacesFiles } from "./jvm.ts";
-import { extractJunit, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, parseJunit, REPORTS_TESTS } from "./test-report.ts";
+import { extractTestReport, FAIL_BEFORE_RUNNERS, failedTestsOf, MAX_FAILED_TESTS, parseTestReport, REPORTS_TESTS } from "./test-report.ts";
 
 export interface TestOrchestratorService {
   readonly uploadTest: (
@@ -441,21 +441,22 @@ export const TestOrchestratorLive = Layer.effect(
                     shardFiles,
                     shardIndex,
                   });
-                  const report = REPORTS_TESTS.has(runner) ? extractJunit(exec.stdout) : { xml: null, rest: exec.stdout };
-                  const stdout = report.rest;
+                  const extracted = extractTestReport(runner, exec.stdout);
+                  const stdout = extracted.rest;
                   const noMatch = matchedNoTests(runner, `${stdout}\n${exec.stderr}`, exec.exitCode);
                   const outcome: AttemptOutcome = exec.timedOut
                     ? "timeout"
                     : exec.exitCode === 0 || noMatch
                       ? "pass"
                       : "fail";
-                  return { exec, report, stdout, noMatch, outcome };
+                  return { exec, report: extracted.report, stdout, noMatch, outcome };
                 });
 
                 const first = yield* attempt;
                 const { exec, report, stdout, noMatch } = first;
                 const firstEnded = performance.now();
-                const tests = report.xml !== null ? parseJunit(report.xml, { zeroBasedLines: runner === "pytest" }) : null;
+                const tests =
+                  report !== null ? parseTestReport(runner, report, { shardFiles, rootDir: rev.rootDir }) : null;
                 const timings = parseFileTimings(runner, stdout, exec.stderr, shardFiles);
                 const testWorkMs = Object.values(timings).reduce((a, b) => a + b, 0);
                 const ready = exec.readyAt !== undefined ? Math.min(Math.max(exec.readyAt, dispatched), firstEnded) : undefined;
@@ -640,12 +641,22 @@ export const TestOrchestratorLive = Layer.effect(
           isolation,
           timeoutMs,
         );
-        const tests = shards.flatMap((s) => s.tests ?? []).filter((t) => t.name !== UNHANDLED_ERROR);
+        const runner = suite.kind;
         const loadErrors: Record<string, string> = {};
+        const isSyntheticLoadError = (t: TestCaseResult) => {
+          if (t.name === UNHANDLED_ERROR) return true;
+          if (runner === "vitest" && t.name === t.file && t.status === "failed") {
+            if (t.message) loadErrors[t.file] = t.message;
+            return true;
+          }
+          if (runner === "pytest" && t.file === "pytest" && t.status === "failed") return true;
+          return false;
+        };
+        const tests = shards.flatMap((s) => s.tests ?? []).filter((t) => !isSyntheticLoadError(t));
         for (const shard of shards) {
           for (const file of shard.files) {
-            if (shard.ok || tests.some((t) => t.file === file)) continue;
-            const error = loadErrorOf(file, shard.stderr);
+            if (shard.ok || loadErrors[file] || tests.some((t) => t.file === file)) continue;
+            const error = loadErrorOf(file, shard.stderr, shard.stdout, runner);
             if (error) loadErrors[file] = error;
           }
         }
