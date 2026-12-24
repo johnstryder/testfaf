@@ -20,7 +20,9 @@ import type {
   DetectedRunner,
   DetectedSuite,
   FailBefore,
+  FailBeforeMutation,
   FailBeforeTest,
+  FailBeforeTestMutation,
   FlakeStatus,
   Integrity,
   IntegrityNote,
@@ -128,6 +130,15 @@ interface BeforeSide {
   readonly rerun: ReadonlyArray<TestCaseResult>;
   readonly loadErrors: Readonly<Record<string, string>>;
 }
+
+/** Per-test and aggregate diff-scoped mutation results remembered in `fail_before_memo`. */
+interface FailBeforeMutationMemo {
+  readonly summary: FailBeforeMutation;
+  readonly perTest: Readonly<Record<string, FailBeforeTestMutation>>;
+}
+
+/** Maximum mutants executed per automatic fail-before run to bound cost. */
+export const FAIL_BEFORE_MAX_MUTANTS = 12;
 
 /** Root config files `collectShardClosure` puts in every closure; they link no test to the change. */
 const LOADED_BY_EVERY_CLOSURE = new Set(["package.json", "tsconfig.json", "bunfig.toml", "pyproject.toml"]);
@@ -661,6 +672,153 @@ export const TestOrchestratorLive = Layer.effect(
       });
 
     /**
+     * Diff-scoped mutation for fail-before: mutates only the changed lines of `srcDelta`
+     * (bounded at `FAIL_BEFORE_MAX_MUTANTS`), runs the judged tests that passed on `after`
+     * through `forkOverlay`, and summarises caught/survived per test. Analytics only.
+     */
+    const runFailBeforeMutations = (
+      runStart: number,
+      repoId: string,
+      beforeRev: RevisionRecord,
+      rev: RevisionRecord,
+      suite: DetectedSuite,
+      req: RunTestRequest,
+      srcDelta: ReadonlyArray<string>,
+      eligibleTests: ReadonlyArray<TestCaseResult>,
+      slowestJudgedMs: number,
+      linked: string | null,
+      isolation: IsolationMode,
+      timeoutMs: number,
+    ): Effect.Effect<FailBeforeMutationMemo | null> =>
+      Effect.gen(function* () {
+        if (eligibleTests.length === 0) return null;
+
+        const operators = new Set<MutationOperator>(ALL_OPERATORS);
+        const sources = new Map<string, string>();
+        let generated: Array<MutantCandidate & { file: string }> = [];
+        for (const file of srcDelta) {
+          const loader = loaderFor(file);
+          if (loader === null) continue;
+          const abs = Path.join(rev.rootDir, file);
+          if (!Fs.existsSync(abs)) continue;
+          const afterSrc = Fs.readFileSync(abs, "utf8");
+          const beforePath = Path.join(beforeRev.rootDir, file);
+          const beforeSrc = Fs.existsSync(beforePath) ? Fs.readFileSync(beforePath, "utf8") : null;
+          const lines = changedLines(beforeSrc, afterSrc);
+          if (lines.length === 0) continue;
+          sources.set(file, afterSrc);
+          const vetted = vetMutants(afterSrc, loader, candidateMutants(afterSrc, new Set(lines), operators));
+          generated = generated.concat(vetted.mutants.map((m) => ({ ...m, file })));
+        }
+        if (generated.length === 0) return null;
+
+        const sampled = spreadSample(generated, FAIL_BEFORE_MAX_MUTANTS);
+        const mutantFiles = [...new Set(eligibleTests.map((t) => t.file))].sort();
+        const memoKey = Crypto.createHash("sha256")
+          .update(
+            JSON.stringify({
+              v: 1,
+              kind: "mutation",
+              before: beforeRev.snapshotHash,
+              after: rev.snapshotHash,
+              runner: suite.kind,
+              linked,
+              filter: req.filter ?? "",
+              files: mutantFiles,
+              cap: FAIL_BEFORE_MAX_MUTANTS,
+            }),
+          )
+          .digest("hex");
+        const remembered =
+          linked !== null && !req.noCache
+            ? ((yield* store.getFailBeforeMemo(memoKey)) as FailBeforeMutationMemo | null)
+            : null;
+        if (remembered) return remembered;
+
+        const mutantTimeoutMs = Math.min(timeoutMs, Math.max(2000, slowestJudgedMs * 4 + 2000));
+        const eligibleByFile = new Map<string, Array<TestCaseResult>>();
+        for (const t of eligibleTests) {
+          const list = eligibleByFile.get(t.file) ?? [];
+          list.push(t);
+          eligibleByFile.set(t.file, list);
+        }
+
+        const outcomes = yield* Effect.forEach(
+          sampled,
+          (m) =>
+            Effect.gen(function* () {
+              const mutated = applyMutant(sources.get(m.file)!, m);
+              const repHash = Crypto.createHash("sha1").update(m.replacement).digest("hex").slice(0, 8);
+              const mutantOverlay = yield* store.forkOverlay({
+                before: rev,
+                after: rev,
+                paths: [],
+                overrides: { [m.file]: mutated },
+                key: `${suite.kind}:mut:${m.file}:${m.start}:${m.end}:${repHash}`,
+              });
+              const shards = yield* runFilesQuietly(
+                runStart,
+                repoId,
+                mutantOverlay,
+                suite,
+                mutantFiles,
+                req,
+                req.noCache ?? false,
+                isolation,
+                mutantTimeoutMs,
+              );
+              const caughtIds = new Set<string>();
+              let timedOut = false;
+              let anyFailed = false;
+              for (const shard of shards) {
+                const shardTimedOut = shard.exitCode === 124 || shard.flakeStatus === "timeout";
+                if (shardTimedOut) timedOut = true;
+                if (!shard.ok) anyFailed = true;
+                const byId = new Map(
+                  (shard.tests ?? []).filter((t) => t.name !== UNHANDLED_ERROR).map((t) => [t.id, t]),
+                );
+                for (const file of shard.files) {
+                  for (const t of eligibleByFile.get(file) ?? []) {
+                    if (shardTimedOut) {
+                      caughtIds.add(t.id);
+                      continue;
+                    }
+                    const res = byId.get(t.id);
+                    if (res?.status === "failed" || (!res && !shard.ok)) {
+                      caughtIds.add(t.id);
+                    }
+                  }
+                }
+              }
+              return { caughtIds, caught: caughtIds.size > 0 || anyFailed || timedOut, timedOut };
+            }),
+          { concurrency: cfg.maxConcurrency },
+        );
+
+        const perTest: Record<string, FailBeforeTestMutation> = {};
+        for (const t of eligibleTests) {
+          let caught = 0;
+          for (const o of outcomes) if (o.caughtIds.has(t.id)) caught++;
+          perTest[t.id] = { caught, survived: outcomes.length - caught };
+        }
+        const caught = outcomes.filter((o) => o.caught).length;
+        const timedOut = outcomes.filter((o) => o.timedOut).length;
+        const memo: FailBeforeMutationMemo = {
+          summary: {
+            generated: generated.length,
+            run: outcomes.length,
+            cap: FAIL_BEFORE_MAX_MUTANTS,
+            caught,
+            survived: outcomes.length - caught,
+            timedOut,
+          },
+          perTest,
+        };
+        if (linked !== null) yield* store.putFailBeforeMemo(memoKey, rev.workspaceId, memo);
+        return memo;
+      }).pipe(Effect.catch(() => Effect.succeed(null)));
+
+    /**
      * Fail-before for one suite's run: when it ran a test file changed since before, those
      * files also run on an overlay of before's source with after's tests, and each test is
      * judged. Analytics only, so nothing here can fail the run or change `ok`.
@@ -730,36 +888,72 @@ export const TestOrchestratorLive = Layer.effect(
             return reachesByFile.get(file)!;
           };
 
-          const tests: Array<FailBeforeTest> = run.shards
+          const afterTests = run.shards
             .flatMap((s) => s.tests ?? [])
-            .filter((t) => judgedFiles.has(t.file) && t.status !== "skipped")
-            .map((after) => {
-              const before = beforeById.get(after.id) ?? null;
-              const loadError = side.loadErrors[after.file];
-              const { verdict, confidence, reason } = classifyTest({
-                after,
-                before,
-                rerun: rerunById.get(after.id) ?? null,
-                reaches: reachesOf(after.file),
-                ...(loadError !== undefined ? { loadError } : {}),
-              });
-              return {
-                id: after.id,
-                file: after.file,
-                verdict,
-                confidence,
-                before: before && {
-                  status: before.status,
-                  ...(before.kind !== undefined ? { kind: before.kind } : {}),
-                  ...(before.message !== undefined ? { message: before.message } : {}),
-                  file: before.file,
-                  ...(before.line !== undefined ? { line: before.line } : {}),
-                },
-                after: { status: after.status },
-                reason,
-              };
+            .filter((t) => judgedFiles.has(t.file) && t.status !== "skipped");
+          const eligibleForMutation = afterTests.filter((t) => t.status === "passed");
+          const slowestJudgedMs = Math.max(
+            0,
+            ...run.shards
+              .filter((s) => s.files.some((f) => judgedFiles.has(f)))
+              .map((s) => s.cachedFromMs ?? s.durationMs),
+          );
+          const mutationMemo = yield* runFailBeforeMutations(
+            runStart,
+            repoId,
+            found.before,
+            rev,
+            suite,
+            req,
+            srcDelta,
+            eligibleForMutation,
+            slowestJudgedMs,
+            linked,
+            isolation,
+            timeoutMs,
+          );
+
+          const tests: Array<FailBeforeTest> = afterTests.map((after) => {
+            const before = beforeById.get(after.id) ?? null;
+            const loadError = side.loadErrors[after.file];
+            const classified = classifyTest({
+              after,
+              before,
+              rerun: rerunById.get(after.id) ?? null,
+              reaches: reachesOf(after.file),
+              ...(loadError !== undefined ? { loadError } : {}),
             });
-          return { ...base, overlayRevisionId: overlay.revisionId, tests } satisfies FailBefore;
+            const testMutation = mutationMemo?.perTest[after.id];
+            const confidence =
+              classified.verdict === "fails_correctly" &&
+              classified.confidence === "low" &&
+              testMutation &&
+              testMutation.caught > 0
+                ? "medium"
+                : classified.confidence;
+            return {
+              id: after.id,
+              file: after.file,
+              verdict: classified.verdict,
+              confidence,
+              before: before && {
+                status: before.status,
+                ...(before.kind !== undefined ? { kind: before.kind } : {}),
+                ...(before.message !== undefined ? { message: before.message } : {}),
+                file: before.file,
+                ...(before.line !== undefined ? { line: before.line } : {}),
+              },
+              after: { status: after.status },
+              reason: classified.reason,
+              ...(testMutation !== undefined ? { mutation: testMutation } : {}),
+            };
+          });
+          return {
+            ...base,
+            overlayRevisionId: overlay.revisionId,
+            tests,
+            ...(mutationMemo !== null ? { mutation: mutationMemo.summary } : {}),
+          } satisfies FailBefore;
         }).pipe(
           Effect.catch((e: SandboxError | SnapshotStoreError) =>
             Effect.succeed<FailBefore>({ ...base, skipped: "before_run_failed", message: e.message, tests: [] }),

@@ -174,7 +174,9 @@ export interface SnapshotStoreService {
     readonly before: RevisionRecord;
     readonly after: RevisionRecord;
     readonly paths: ReadonlyArray<string>;
-    /** What else decided `paths`, such as the runner. */
+    /** Inline file contents written on top of the overlay (breaking hardlinks first). */
+    readonly overrides?: Readonly<Record<string, string>>;
+    /** What else decided `paths` or `overrides`, such as the runner or mutant id. */
     readonly key: string;
   }) => Effect.Effect<RevisionRecord, SnapshotStoreError>;
 
@@ -1098,7 +1100,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           return { before: current, delta: [...delta].sort() };
         }),
 
-      forkOverlay: ({ before, after, paths, key }) =>
+      forkOverlay: ({ before, after, paths, overrides, key }) =>
         Effect.gen(function* () {
           const known = db
             .query(
@@ -1110,11 +1112,12 @@ export const LocalSnapshotStoreLive = Layer.effect(
 
           const revisionId = `rev_${Crypto.randomBytes(6).toString("hex")}`;
           const revDir = Path.join(workspacesRoot, before.workspaceId, revisionId);
-          const changedFiles = [...paths].sort();
+          const overrideEntries = overrides ? Object.entries(overrides) : [];
+          const changedFiles = [...new Set([...paths, ...overrideEntries.map(([rel]) => rel)])].sort();
           const snapshotHash = yield* Effect.try({
             try: () => {
               cloneDirFast(before.rootDir, revDir);
-              for (const rel of changedFiles) {
+              for (const rel of paths) {
                 const landed = ownPath(revDir, rel);
                 const dst = Path.join(revDir, landed);
                 const src = Path.join(after.rootDir, rel);
@@ -1124,6 +1127,14 @@ export const LocalSnapshotStoreLive = Layer.effect(
                   Fs.mkdirSync(Path.dirname(dst), { recursive: true });
                   Fs.copyFileSync(src, dst, Fs.constants.COPYFILE_FICLONE);
                 }
+              }
+              for (const [rel, content] of overrideEntries) {
+                const landed = ownPath(revDir, rel);
+                const dst = Path.join(revDir, landed);
+                // Break the hardlink first, so before stays untouched.
+                Fs.rmSync(dst, { force: true });
+                Fs.mkdirSync(Path.dirname(dst), { recursive: true });
+                Fs.writeFileSync(dst, content, "utf8");
               }
               return computeSnapshotHash(revDir).hash;
             },
@@ -1135,7 +1146,10 @@ export const LocalSnapshotStoreLive = Layer.effect(
               });
             },
           });
-          const detected = yield* detector.detect(revDir, after.detected.chosen ? after.detected.kind : undefined);
+          const detected =
+            before.revisionId === after.revisionId && paths.length === 0
+              ? after.detected
+              : yield* detector.detect(revDir, after.detected.chosen ? after.detected.kind : undefined);
           const now = new Date().toISOString();
           db.transaction(() => {
             if (known) db.query("DELETE FROM overlays WHERE overlay_revision_id = ?1").run(known.id);
