@@ -129,3 +129,31 @@ run), and 2,000 padding files keep forks honest. Every mutant runs the **whole**
 - **Forks are not the cost.** One `cloneDirFast` per slot, then a file swap per mutant: 69 ms in all for 180 mutants. With **20,000 files** in the repo, a fresh clone costs 45 ms. Slots spent 728 ms in total, where a fresh fork per mutant would have spent ~8.1 s (180 × 45 ms).
 - **The suite is the cost.** Mutant cost is whole-suite cost, so large suites want a smaller `maxMutants` (default 200, sampled evenly over the diff) or narrower `operators`.
 - **Firecracker was not measured:** the host has `/dev/kvm` but no `firecracker` binary. Each mutant run goes through `sandbox.execute`, so `isolation: "firecracker"` restores from the warm RAM snapshot (~10–25 ms, §2) per mutant run. Rerun with `--isolation process,namespace,firecracker` on a Firecracker host.
+
+## Shard balancing: log-normal durations & clustered slow files (2026-12-23, `i7-12700K`, 20 CPUs)
+
+The 11-language benchmark above sleeps 150 ms per file with `files == shards` (the **fixture blind spot**), so shard imbalance cannot show up. Two Bun scenarios in [`bench/run-language-benchmarks.ts`](./bench/run-language-benchmarks.ts) generate **200 files across 16 shards** with seeded log-normal per-file durations (`median = 150 ms`, `σ = 1`, `seed = 42` via Mulberry32 + Box-Muller):
+
+- **`bun-lognormal`**: 200 files (`test/mod_001.test.ts` … `test/mod_200.test.ts`) with log-normal durations in draw order.
+- **`bun-lognormal-clustered`**: the same seeded durations, with the slowest 10% (20 files) placed under `test/z_e2e/` so they sort lexicographically at the end of the file list after `test/unit/` (modeling a slow `e2e/` directory without triggering Playwright auto-detection).
+
+Each scenario runs three passes on the same `repoId`:
+1. **Round-robin** (`noCache: true`, empty `file_durations`): `planShards` deals files round-robin in path order and records per-file timings.
+2. **LPT** (`noCache: false`): `planShards` repacks the frozen split with LPT using the learned bucketed durations once idle share exceeds 20% (`maxOverMean > 1.25`).
+3. **Warm cache** (`noCache: false`): repeats the LPT split from `shard_cache`.
+
+Reproduce or vary the distribution with:
+
+```bash
+bun run bench:langs --only bun-lognormal,bun-lognormal-clustered --shards 16 \
+  [--files 200] [--seed 42] [--median-ms 150] [--sigma 1]
+```
+
+| Scenario (200 files / 16 shards, `process`) | RR wall | RR max/mean | LPT wall | LPT max/mean | Wall delta | Warm cache |
+|---|---:|---:|---:|---:|---:|---:|
+| `bun-lognormal` | 4,832 ms | 1.42 | **3,900 ms** | **1.13** | **−19%** | 26 ms |
+| `bun-lognormal-clustered` (slowest 10% in `test/z_e2e/`) | 5,200 ms | 1.50 | **3,812 ms** | **1.12** | **−27%** | 18 ms |
+
+- **Tail waste drops by ~70–76%:** `22,239 ms → 6,796 ms` on `bun-lognormal` and `27,434 ms → 6,683 ms` on `bun-lognormal-clustered` (longest single file `floorMs ≈ 1,715 ms`).
+- **Deterministic & reproducible:** pass `--seed <n>` to compare different draws or compare round-robin vs. LPT across isolation modes (`--isolation namespace`).
+

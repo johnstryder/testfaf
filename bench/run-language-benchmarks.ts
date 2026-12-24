@@ -17,6 +17,28 @@ import type { IsolationMode, RunnerKind } from "../src/schema.ts";
 import { makeCoreServicesLayer } from "../src/server.ts";
 import { TestOrchestrator } from "../src/services/orchestrator.ts";
 
+export interface BalancingFixtureEntry {
+  readonly path: string;
+  readonly durationMs: number;
+}
+
+export interface BalancingRunMetrics {
+  readonly wallMs: number;
+  readonly maxOverMean: number;
+  readonly tailWasteMs: number;
+  readonly floorMs?: number;
+}
+
+export interface BalancingComparison {
+  readonly seed: number;
+  readonly medianMs: number;
+  readonly sigma: number;
+  readonly clustered: boolean;
+  readonly roundRobin: BalancingRunMetrics;
+  readonly lpt: BalancingRunMetrics;
+  readonly wallDeltaPct: number;
+}
+
 interface BenchSpec {
   readonly id: string;
   readonly label: string;
@@ -24,6 +46,8 @@ interface BenchSpec {
   readonly requiredBin: string;
   readonly setup: (dir: string, fileCount: number) => Promise<void> | void;
   readonly shards?: number;
+  readonly defaultFiles?: number;
+  readonly balancing?: { readonly clustered: boolean };
 }
 
 export interface BenchResult {
@@ -41,6 +65,8 @@ export interface BenchResult {
   readonly shards: number;
   readonly speedup: number;
   readonly detectedRunner?: string;
+  readonly maxOverMean?: number;
+  readonly balancing?: BalancingComparison;
 }
 
 const args = process.argv.slice(2);
@@ -49,12 +75,16 @@ const flagVal = (name: string): string | undefined => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 
-const FILE_COUNT = Number(flagVal("--files") ?? "16");
+const EXPLICIT_FILES = flagVal("--files");
+const FILE_COUNT = Number(EXPLICIT_FILES ?? "16");
 const REQUESTED_SHARDS = Number(
   flagVal("--shards") ?? String(Math.min(16, Math.max(4, Os.cpus().length))),
 );
 const ISOLATION = (flagVal("--isolation") ?? "process") as IsolationMode;
 const ONLY = flagVal("--only")?.split(",").filter(Boolean) ?? null;
+const SEED = Number(flagVal("--seed") ?? "42");
+const MEDIAN_MS = Number(flagVal("--median-ms") ?? "150");
+const SIGMA = Number(flagVal("--sigma") ?? "1");
 const BENCH_ROOT =
   flagVal("--work-dir") ??
   Path.resolve(import.meta.dir, "..", ".testfaf", "lang-bench");
@@ -63,6 +93,136 @@ const write = (root: string, rel: string, content: string) => {
   const abs = Path.join(root, rel);
   Fs.mkdirSync(Path.dirname(abs), { recursive: true });
   Fs.writeFileSync(abs, content, "utf-8");
+};
+
+/** Deterministic 32-bit PRNG so seeded log-normal bench fixtures are reproducible. */
+export const mulberry32 = (seed: number): (() => number) => {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+};
+
+/**
+ * Generates `count` seeded log-normal per-file durations in ms:
+ * `round(medianMs * exp(sigma * Z))` where `Z ~ N(0, 1)` via Box-Muller.
+ */
+export const generateLogNormalDurations = (opts: {
+  readonly count: number;
+  readonly medianMs?: number;
+  readonly sigma?: number;
+  readonly seed?: number;
+  readonly minMs?: number;
+  readonly maxMs?: number;
+}): Array<number> => {
+  const medianMs = opts.medianMs ?? 150;
+  const sigma = opts.sigma ?? 1;
+  const seed = opts.seed ?? 42;
+  const minMs = opts.minMs ?? 1;
+  const maxMs = opts.maxMs ?? 10_000;
+  const rng = mulberry32(seed);
+  const out: Array<number> = [];
+  for (let i = 0; i < opts.count; i++) {
+    const u1 = Math.max(1e-12, rng());
+    const u2 = rng();
+    const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    const ms = Math.round(medianMs * Math.exp(sigma * z));
+    out.push(Math.max(minMs, Math.min(maxMs, ms)));
+  }
+  return out;
+};
+
+/**
+ * Builds the file list and per-file durations for a shard-balancing benchmark.
+ * When `clustered` is true, the slowest `slowFraction` (default 10%) of files are placed
+ * under `test/z_e2e/` so they sort lexicographically at the end of the list, after `test/unit/`.
+ * (`test/z_e2e/` avoids `test/e2e/`, which the detector reserves for Playwright.)
+ */
+export const buildBalancingFixture = (opts: {
+  readonly count: number;
+  readonly medianMs?: number;
+  readonly sigma?: number;
+  readonly seed?: number;
+  readonly clustered?: boolean;
+  readonly slowFraction?: number;
+}): Array<BalancingFixtureEntry> => {
+  const durations = generateLogNormalDurations({
+    count: opts.count,
+    ...(opts.medianMs !== undefined ? { medianMs: opts.medianMs } : {}),
+    ...(opts.sigma !== undefined ? { sigma: opts.sigma } : {}),
+    ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
+  });
+  const width = Math.max(3, String(opts.count).length);
+  const pad = (n: number) => String(n).padStart(width, "0");
+
+  if (!opts.clustered) {
+    return durations.map((durationMs, i) => ({
+      path: `test/mod_${pad(i + 1)}.test.ts`,
+      durationMs,
+    }));
+  }
+
+  const slowCount = Math.min(opts.count, Math.max(1, Math.round(opts.count * (opts.slowFraction ?? 0.1))));
+  // Pick the indices of the `slowCount` largest durations (ties broken by earlier index)
+  // while preserving relative draw order within each group.
+  const slowIndices = new Set(
+    durations
+      .map((ms, idx) => ({ ms, idx }))
+      .sort((a, b) => b.ms - a.ms || a.idx - b.idx)
+      .slice(0, slowCount)
+      .map((x) => x.idx),
+  );
+  const unitDurations: Array<number> = [];
+  const e2eDurations: Array<number> = [];
+  durations.forEach((ms, idx) => {
+    if (slowIndices.has(idx)) e2eDurations.push(ms);
+    else unitDurations.push(ms);
+  });
+
+  return [
+    ...unitDurations.map((durationMs, i) => ({
+      path: `test/unit/mod_${pad(i + 1)}.test.ts`,
+      durationMs,
+    })),
+    ...e2eDurations.map((durationMs, i) => ({
+      path: `test/z_e2e/slow_${pad(i + 1)}.test.ts`,
+      durationMs,
+    })),
+  ];
+};
+
+export const writeBunBalancingProject = (
+  dir: string,
+  entries: ReadonlyArray<BalancingFixtureEntry>,
+): void => {
+  write(dir, "bunfig.toml", "[test]\n");
+  entries.forEach((entry, i) => {
+    write(
+      dir,
+      entry.path,
+      `import { test, expect } from "bun:test";
+test("balanced case ${i + 1} (${entry.durationMs}ms)", async () => {
+  await Bun.sleep(${entry.durationMs});
+  expect(${i + 1}).toBeGreaterThan(0);
+});
+`,
+    );
+  });
+};
+
+export const formatBalancingSummary = (
+  label: string,
+  rr: BalancingRunMetrics,
+  lpt: BalancingRunMetrics,
+  cachedMs: number,
+): string => {
+  const deltaPct =
+    rr.wallMs > 0 ? Math.round(((lpt.wallMs - rr.wallMs) / rr.wallMs) * 100) : 0;
+  const sign = deltaPct > 0 ? "+" : "";
+  return `[bench] DONE ${label}: RR wall=${rr.wallMs}ms (max/mean=${rr.maxOverMean.toFixed(2)}) -> LPT wall=${lpt.wallMs}ms (max/mean=${lpt.maxOverMean.toFixed(2)}, ${sign}${deltaPct}%) -> cached=${cachedMs}ms`;
 };
 
 const runSync = (cmd: Array<string>, cwd: string) => {
@@ -455,6 +615,46 @@ pub fn build(b: *std.Build) void {
       write(dir, "src/main.zig", `${tests.join("\n")}\n`);
     },
   },
+  {
+    id: "bun-lognormal",
+    label: "JS/TS (Bun, log-normal)",
+    runner: "bun",
+    requiredBin: "bun",
+    defaultFiles: 200,
+    balancing: { clustered: false },
+    setup: (dir, n) => {
+      writeBunBalancingProject(
+        dir,
+        buildBalancingFixture({
+          count: n,
+          medianMs: MEDIAN_MS,
+          sigma: SIGMA,
+          seed: SEED,
+          clustered: false,
+        }),
+      );
+    },
+  },
+  {
+    id: "bun-lognormal-clustered",
+    label: "JS/TS (Bun, log-normal + clustered e2e/)",
+    runner: "bun",
+    requiredBin: "bun",
+    defaultFiles: 200,
+    balancing: { clustered: true },
+    setup: (dir, n) => {
+      writeBunBalancingProject(
+        dir,
+        buildBalancingFixture({
+          count: n,
+          medianMs: MEDIAN_MS,
+          sigma: SIGMA,
+          seed: SEED,
+          clustered: true,
+        }),
+      );
+    },
+  },
 ];
 
 const main = async () => {
@@ -497,10 +697,130 @@ const main = async () => {
     Fs.mkdirSync(projDir, { recursive: true });
 
     try {
-      console.error(`[bench] setting up ${spec.label}...`);
-      await spec.setup(projDir, FILE_COUNT);
+      const fileCount =
+        EXPLICIT_FILES !== undefined ? FILE_COUNT : (spec.defaultFiles ?? FILE_COUNT);
+      console.error(`[bench] setting up ${spec.label} (${fileCount} files)...`);
+      await spec.setup(projDir, fileCount);
 
       const shards = spec.shards ?? REQUESTED_SHARDS;
+
+      if (spec.balancing) {
+        const bal = await Effect.runPromise(
+          Effect.gen(function* () {
+            const orch = yield* TestOrchestrator;
+            const up = yield* orch.uploadTest({
+              name: `bench-${spec.id}`,
+              sourceDir: projDir,
+            });
+
+            // Run 1 (noCache: true, empty duration history) -> round-robin in sorted path order,
+            // while recording per-file timings into `file_durations` for this repoId.
+            const roundRobin = yield* orch.runTest({
+              workspaceId: up.workspaceId,
+              runner: spec.runner,
+              shards,
+              isolation: ISOLATION,
+              noCache: true,
+              timeoutMs: 120000,
+            });
+
+            // Run 2 (noCache: false, learned durations present, RR shards uncached) -> LPT repack.
+            const lpt = yield* orch.runTest({
+              workspaceId: up.workspaceId,
+              runner: spec.runner,
+              shards,
+              isolation: ISOLATION,
+              noCache: false,
+              timeoutMs: 120000,
+            });
+
+            // Run 3 -> warm cache hit on the LPT split.
+            const cached = yield* orch.runTest({
+              workspaceId: up.workspaceId,
+              runner: spec.runner,
+              shards,
+              isolation: ISOLATION,
+              noCache: false,
+              timeoutMs: 120000,
+            });
+
+            return { up, roundRobin, lpt, cached };
+          }).pipe(Effect.provide(layer)),
+        );
+
+        if (!bal.roundRobin.ok || !bal.lpt.ok) {
+          const failedRun = !bal.roundRobin.ok ? bal.roundRobin : bal.lpt;
+          const firstErr =
+            failedRun.shards.find((s) => !s.ok)?.stderr.slice(0, 300) ??
+            failedRun.shards.find((s) => !s.ok)?.stdout.slice(0, 300) ??
+            "unknown failure";
+          results.push({
+            id: spec.id,
+            label: spec.label,
+            runner: spec.runner,
+            status: "failed",
+            reason: firstErr.trim(),
+            files: failedRun.totalTestsSelected,
+            passed: failedRun.passed,
+            failed: failedRun.failed,
+            serialMs: 0,
+            parallelMs: failedRun.wallTimeMs,
+            cachedMs: bal.cached.wallTimeMs,
+            shards: failedRun.shards.length,
+            speedup: 0,
+            detectedRunner: bal.up.detected.kind,
+          });
+          continue;
+        }
+
+        const toMetrics = (run: typeof bal.roundRobin): BalancingRunMetrics => ({
+          wallMs: run.wallTimeMs,
+          maxOverMean: run.imbalance?.maxOverMean ?? 1,
+          tailWasteMs: run.imbalance?.tailWasteMs ?? 0,
+          ...(run.imbalance?.floorMs !== undefined ? { floorMs: run.imbalance.floorMs } : {}),
+        });
+        const rrMetrics = toMetrics(bal.roundRobin);
+        const lptMetrics = toMetrics(bal.lpt);
+        const wallDeltaPct =
+          rrMetrics.wallMs > 0
+            ? Math.round(((lptMetrics.wallMs - rrMetrics.wallMs) / rrMetrics.wallMs) * 100)
+            : 0;
+        const speedup =
+          lptMetrics.wallMs > 0
+            ? Number((rrMetrics.wallMs / lptMetrics.wallMs).toFixed(2))
+            : 1;
+
+        results.push({
+          id: spec.id,
+          label: spec.label,
+          runner: spec.runner,
+          status: "ok",
+          files: bal.lpt.totalTestsSelected,
+          passed: bal.lpt.passed,
+          failed: bal.lpt.failed,
+          serialMs: 0,
+          parallelMs: lptMetrics.wallMs,
+          cachedMs: bal.cached.wallTimeMs,
+          shards: bal.lpt.shards.length,
+          speedup,
+          detectedRunner: bal.up.detected.kind,
+          maxOverMean: lptMetrics.maxOverMean,
+          balancing: {
+            seed: SEED,
+            medianMs: MEDIAN_MS,
+            sigma: SIGMA,
+            clustered: spec.balancing.clustered,
+            roundRobin: rrMetrics,
+            lpt: lptMetrics,
+            wallDeltaPct,
+          },
+        });
+        console.error(
+          formatBalancingSummary(spec.label, rrMetrics, lptMetrics, bal.cached.wallTimeMs),
+        );
+        continue;
+      }
+
       const r = await Effect.runPromise(
         Effect.gen(function* () {
           const orch = yield* TestOrchestrator;
@@ -583,9 +903,16 @@ const main = async () => {
         shards: r.parallel.shards.length,
         speedup,
         detectedRunner: r.up.detected.kind,
+        ...(r.parallel.imbalance !== undefined
+          ? { maxOverMean: r.parallel.imbalance.maxOverMean }
+          : {}),
       });
+      const imbNote =
+        r.parallel.imbalance !== undefined
+          ? ` (max/mean=${r.parallel.imbalance.maxOverMean.toFixed(2)})`
+          : "";
       console.error(
-        `[bench] DONE ${spec.label}: serial=${r.serial.wallTimeMs}ms -> ${r.parallel.shards.length}-shard=${r.parallel.wallTimeMs}ms (${speedup}x) -> cached=${r.cached.wallTimeMs}ms`,
+        `[bench] DONE ${spec.label}: serial=${r.serial.wallTimeMs}ms -> ${r.parallel.shards.length}-shard=${r.parallel.wallTimeMs}ms (${speedup}x)${imbNote} -> cached=${r.cached.wallTimeMs}ms`,
       );
     } catch (err) {
       results.push({
@@ -624,4 +951,6 @@ const main = async () => {
   );
 };
 
-await main();
+if (import.meta.main) {
+  await main();
+}
