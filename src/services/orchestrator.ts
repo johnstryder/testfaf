@@ -32,6 +32,7 @@ import type {
   MutateDiffResponse,
   MutatedHunk,
   MutationOperator,
+  RunCounts,
   RunMode,
   RunTestRequest,
   RunTestResponse,
@@ -50,7 +51,7 @@ import { FileDurations } from "./durations.ts";
 import { linkedFingerprint } from "./fingerprint.ts";
 import { classifyTest, loadErrorOf, splitDelta, UNHANDLED_ERROR } from "./fail-before.ts";
 import { collectShardClosure, DependencyGraph, GRAPH_RUNNERS } from "./graph.ts";
-import { compareTestFiles, countNotes, testFilesOf, trajectoryNote } from "./integrity.ts";
+import { compareTestFiles, countDeltas, countNotes, gateCoverage, testFilesOf, trajectoryNote } from "./integrity.ts";
 import {
   applyMutant,
   candidateMutants,
@@ -1123,25 +1124,50 @@ export const TestOrchestratorLive = Layer.effect(
       });
 
     /**
-     * Findings for a full run of `rev`: compared with the last green revision before it (else
-     * the upload), the base's last full run of each suite, the trajectory and a narrowing filter.
+     * Findings for a full run of `rev`: gate coverage (mode, filter, selected/total and narrowed
+     * runs in the chain), passed/failed/skipped deltas against the baseline's last unfiltered full
+     * run, the trajectory, and test-file diffs since the last green revision before it (else the
+     * upload).
      */
     const runIntegrity = (
+      runId: string,
       rev: RevisionRecord,
       req: RunTestRequest,
+      mode: RunMode,
       results: ReadonlyArray<SuiteRunResult>,
-    ): Effect.Effect<Integrity | undefined> =>
+    ): Effect.Effect<Integrity> =>
       Effect.gen(function* () {
         const chain = yield* store.revisionChain(rev);
-        let base = chain[chain.length - 1]!;
+        let baseIdx = chain.length - 1;
         const changed = new Set<string>();
         for (let i = 0; i < chain.length - 1; i++) {
           for (const f of chain[i]!.changedFiles) changed.add(f);
           if (yield* store.isGreen(chain[i + 1]!.revisionId, rev.detected.kind)) {
-            base = chain[i + 1]!;
+            baseIdx = i + 1;
             break;
           }
         }
+        const base = chain[baseIdx]!;
+
+        const chainRevs = baseIdx === 0 ? [rev] : chain.slice(0, baseIdx);
+        const chainRuns = [];
+        for (const r of chainRevs) {
+          chainRuns.push(...(yield* store.runsOf(r.revisionId)));
+        }
+
+        const selected = results.reduce((a, r) => a + r.totalTestsSelected, 0);
+        const total = Math.max(
+          results.reduce((a, r) => a + r.totalTestsInRepo, 0),
+          testFilesOf(rev.detected).size,
+        );
+        const gate = gateCoverage({
+          mode,
+          filter: req.filter,
+          selected,
+          total,
+          chainRuns,
+          currentRunId: runId,
+        });
 
         const notes: Array<IntegrityNote> = [];
         const filtered = req.filter !== undefined;
@@ -1151,15 +1177,31 @@ export const TestOrchestratorLive = Layer.effect(
             pattern: "I",
             message: `This all run used filter "${req.filter}", so it is not the whole suite.`,
           });
+        } else if (total > 0 && selected < total) {
+          notes.push({
+            code: "gate_narrowed",
+            pattern: "I",
+            before: total,
+            after: selected,
+            message: `This all run selected ${selected} of ${total} test file(s), so it is not the whole suite.`,
+          });
         }
         if (!filtered && results.every((r) => r.ok)) {
           const note = yield* trajectory(rev);
           if (note) notes.push(note);
         }
+
+        const baseRuns = yield* store.runsOf(base.revisionId);
+        const currentCounts: RunCounts = {
+          passed: results.reduce((a, r) => a + r.passed, 0),
+          failed: results.reduce((a, r) => a + r.failed, 0),
+          skipped: results.reduce((a, r) => a + r.skipped, 0),
+        };
+        const deltas = countDeltas(baseRuns, currentCounts, runId);
+
         if (!filtered && base.revisionId !== rev.revisionId) {
-          const baseRuns = yield* store.runsOf(base.revisionId);
           for (const r of results) {
-            const full = baseRuns.find((b) => b.runner === r.runner && b.mode === "all" && !b.filtered);
+            const full = baseRuns.find((b) => b.runId !== runId && b.runner === r.runner && b.mode === "all" && !b.filtered);
             if (full) notes.push(...countNotes(full, r));
           }
         }
@@ -1173,7 +1215,12 @@ export const TestOrchestratorLive = Layer.effect(
             baseRevisionId: base.revisionId,
           }),
         );
-        return integrityOf(base.revisionId, notes);
+        return {
+          baseRevisionId: base.revisionId,
+          notes,
+          gate,
+          ...(deltas ? { countDeltas: deltas } : {}),
+        };
       });
 
     const service: TestOrchestratorService = {
@@ -1266,7 +1313,7 @@ export const TestOrchestratorLive = Layer.effect(
             results.push(yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs));
           }
 
-          const integrity = mode === "all" ? yield* runIntegrity(rev, req, results) : undefined;
+          const integrity = mode === "all" ? yield* runIntegrity(runId, rev, req, mode, results) : undefined;
           const primary = results[0]!;
           const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
           const failing = results.filter((r) => !r.ok && r.message !== undefined);

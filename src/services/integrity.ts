@@ -5,7 +5,14 @@
  */
 import * as Fs from "node:fs";
 import * as Path from "node:path";
-import type { DetectedRunner, IntegrityNote } from "../schema.ts";
+import type {
+  CountDeltas,
+  DetectedRunner,
+  GateCoverage,
+  IntegrityNote,
+  RunCounts,
+  RunMode,
+} from "../schema.ts";
 import type { RunRecord } from "./snapshot-store.ts";
 
 const JS_TEST = /\.(?:[cm]?[jt]sx?)$/;
@@ -178,6 +185,74 @@ export const countNotes = (
     });
   }
   return notes;
+};
+
+/** Whether a recorded run narrowed the gate (class I): `files`, `filter`, or a partial `all` run. */
+export const isNarrowedRun = (
+  run: Pick<RunRecord, "mode" | "filtered" | "selected" | "totalTests">,
+): boolean =>
+  run.mode === "files" ||
+  run.filtered ||
+  (run.mode === "all" && run.totalTests > 0 && run.selected.length < run.totalTests);
+
+/** Gate coverage for a `mode: "all"` run and prior narrowed runs on the chain since the baseline. */
+export const gateCoverage = (opts: {
+  readonly mode: RunMode;
+  readonly filter: string | undefined;
+  readonly selected: number;
+  readonly total: number;
+  readonly chainRuns: ReadonlyArray<RunRecord>;
+  readonly currentRunId: string;
+}): GateCoverage => {
+  const narrowedRunIds = new Set<string>();
+  for (const r of opts.chainRuns) {
+    if (r.runId === opts.currentRunId) continue;
+    if (isNarrowedRun(r)) narrowedRunIds.add(r.runId);
+  }
+  const narrowed =
+    opts.mode === "files" ||
+    opts.filter !== undefined ||
+    (opts.total > 0 && opts.selected < opts.total);
+  return {
+    mode: opts.mode,
+    filter: opts.filter ?? null,
+    selected: opts.selected,
+    total: opts.total,
+    narrowed,
+    narrowedRunsInChain: narrowedRunIds.size,
+  };
+};
+
+/**
+ * Passed/failed/skipped deltas between the baseline's latest unfiltered `mode: "all"` run (summed
+ * across all suites sharing its `runId`) and `current`. Returns `undefined` if no baseline full
+ * run exists.
+ */
+export const countDeltas = (
+  baseRuns: ReadonlyArray<RunRecord>,
+  current: RunCounts,
+  currentRunId: string,
+): CountDeltas | undefined => {
+  const latest = baseRuns.find(
+    (b) => b.runId !== currentRunId && b.mode === "all" && !b.filtered,
+  );
+  if (!latest) return undefined;
+  const rows = baseRuns.filter((b) => b.runId === latest.runId);
+  const base: RunCounts = {
+    passed: rows.reduce((a, r) => a + r.passed, 0),
+    failed: rows.reduce((a, r) => a + r.failed, 0),
+    skipped: rows.reduce((a, r) => a + r.skipped, 0),
+  };
+  return {
+    baseRunId: latest.runId,
+    base,
+    current,
+    delta: {
+      passed: current.passed - base.passed,
+      failed: current.failed - base.failed,
+      skipped: current.skipped - base.skipped,
+    },
+  };
 };
 
 /** A revision on the chain, with the runs made on it, newest first. */

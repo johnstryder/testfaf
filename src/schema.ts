@@ -156,12 +156,63 @@ export const IntegrityNote = Schema.Struct({
 export type IntegrityNote = typeof IntegrityNote.Type;
 
 /**
- * Advisory test-weakening findings: they never change `ok`. Present only when there is at least
- * one note. `baseRevisionId` is what the test files were compared with.
+ * Gate coverage of a `mode: "all"` run (class I in docs/explore/test-weakening.md): whether this
+ * run exercised the full workspace suite, and how many prior runs on the chain were narrowed.
+ */
+export const GateCoverage = Schema.Struct({
+  mode: RunMode,
+  /** Test-name filter passed to the runner, or null when unfiltered. */
+  filter: Schema.NullOr(Schema.String),
+  /** Test files selected to run across the executed suites. */
+  selected: Schema.Number,
+  /** Total test files detected across the workspace's suites. */
+  total: Schema.Number,
+  /**
+   * True when the gate was narrowed: a `filter` was set, or fewer test files were selected than
+   * exist in the workspace (for example, overriding `runner` on a polyglot repo).
+   */
+  narrowed: Schema.Boolean,
+  /**
+   * Prior runs on the chain from the baseline (exclusive) to this revision (inclusive) that were
+   * narrowed (`mode: "files"`, `filtered`, or a `mode: "all"` run with `selected < total`).
+   */
+  narrowedRunsInChain: Schema.Number,
+});
+export type GateCoverage = typeof GateCoverage.Type;
+
+export const RunCounts = Schema.Struct({
+  passed: Schema.Number,
+  failed: Schema.Number,
+  skipped: Schema.Number,
+});
+export type RunCounts = typeof RunCounts.Type;
+
+/**
+ * Passed/failed/skipped count deltas between the baseline revision's last unfiltered `mode: "all"`
+ * run and this run (`current - base`). Works for every runner with no source parsing.
+ */
+export const CountDeltas = Schema.Struct({
+  /** Run id of the baseline's last unfiltered `mode: "all"` run. */
+  baseRunId: Schema.String,
+  base: RunCounts,
+  current: RunCounts,
+  /** `current - base` for each count (negative means fewer, positive means more). */
+  delta: RunCounts,
+});
+export type CountDeltas = typeof CountDeltas.Type;
+
+/**
+ * Advisory test-weakening findings: they never change `ok`. On `modify_test` and `send_code_diff`,
+ * present only when there is at least one note. On `run_test` with `mode: "all"`, always present
+ * with `gate` coverage (and `countDeltas` when the baseline has a prior unfiltered full run).
  */
 export const Integrity = Schema.Struct({
   baseRevisionId: Schema.String,
   notes: Schema.Array(IntegrityNote),
+  /** Gate coverage of a `mode: "all"` run (mode, filter, selected/total, narrowed runs in chain). */
+  gate: Schema.optionalKey(GateCoverage),
+  /** Passed/failed/skipped deltas between the baseline's last unfiltered full run and this one. */
+  countDeltas: Schema.optionalKey(CountDeltas),
 });
 export type Integrity = typeof Integrity.Type;
 
@@ -448,9 +499,10 @@ export const RunTestResponse = Schema.Struct({
   /** The primary suite's `failBefore`. Analytics only: it never affects `ok`. */
   failBefore: Schema.optionalKey(FailBefore),
   /**
-   * On `mode: "all"`: findings since the last green revision before this one (else the upload),
-   * the red -> test-only edit -> green trajectory, count drops against that revision's last full
-   * run, and a `filter` narrowing the gate.
+   * On `mode: "all"`: gate coverage (`gate`: mode, filter, selected/total and narrowed runs in the
+   * chain), passed/failed/skipped deltas against the baseline's last unfiltered full run
+   * (`countDeltas`), findings since the last green revision before this one (else the upload), the
+   * red -> test-only edit -> green trajectory, and gate-narrowing notes.
    */
   integrity: Schema.optionalKey(Integrity),
 });
