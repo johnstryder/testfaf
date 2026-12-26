@@ -404,8 +404,16 @@ export const TestOrchestratorLive = Layer.effect(
                 if (cacheable) {
                   const hit = yield* cache.get(cacheKey);
                   if (hit) {
+                    const knownFlaky = yield* store.flakyFileCounts(repoId, runner, shardFiles);
+                    const cacheNote =
+                      knownFlaky.size > 0
+                        ? `cached pass; known flaky file(s): ${[...knownFlaky.entries()]
+                            .sort(([a], [b]) => a.localeCompare(b))
+                            .map(([f, flips]) => `${f} (${flips} flip${flips === 1 ? "" : "s"})`)
+                            .join(", ")}`
+                        : undefined;
                     // The phases stored with the hit belong to the run that made it.
-                    const { readyAt: _r, workStartAt: _w, cachedFromMs: _c, ...stored } = hit;
+                    const { readyAt: _r, workStartAt: _w, cachedFromMs: _c, cacheNote: _cn, ...stored } = hit;
                     const result: ShardResult = {
                       ...stored,
                       shardIndex,
@@ -413,6 +421,7 @@ export const TestOrchestratorLive = Layer.effect(
                       cached: true,
                       durationMs: 0,
                       cachedFromMs: hit.durationMs,
+                      ...(cacheNote !== undefined ? { cacheNote } : {}),
                       dispatchedAt: sinceStart(dispatched),
                       endAt: sinceStart(performance.now()),
                     };

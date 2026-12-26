@@ -234,3 +234,31 @@ test("flake history kept per workspace moves to the workspace's repo on startup"
     Fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a cache hit on a file with flake history carries a cacheNote annotation", async () => {
+  const t = planned("cached-flaky");
+  const { workspaceId } = await post("/v0/upload_test", {
+    runner: "bun",
+    files: { "package.json": "{}", "x.test.ts": t.source, "y.test.ts": steady, "src/a.ts": "export {};\n" },
+  });
+  expect((await post("/v0/run_test", { workspaceId, shards: 2 })).ok).toBe(true);
+
+  // Trigger a flip on x.test.ts so it enters flaky_files.
+  await post("/v0/modify_test", { workspaceId, files: { "src/a.ts": "export const a = 1;\n" } });
+  t.set("fp");
+  expect((await post("/v0/run_test", { workspaceId, shards: 2 })).shards.find((s: any) => s.files.includes("x.test.ts")).flakeStatus).toBe("flaky");
+
+  // On a subsequent revision that passes cleanly, x.test.ts is cached and the cache hit is annotated.
+  await post("/v0/modify_test", { workspaceId, files: { "src/a.ts": "export const a = 2;\n" } });
+  t.set("p");
+  const firstPass = await post("/v0/run_test", { workspaceId, shards: 2 });
+  expect(firstPass.ok).toBe(true);
+
+  const cachedRun = await post("/v0/run_test", { workspaceId, shards: 2 });
+  const flakyShard = cachedRun.shards.find((s: any) => s.files.includes("x.test.ts"));
+  const steadyShard = cachedRun.shards.find((s: any) => s.files.includes("y.test.ts"));
+  expect(flakyShard.cached).toBe(true);
+  expect(flakyShard.cacheNote).toBe("cached pass; known flaky file(s): x.test.ts (1 flip)");
+  expect(steadyShard.cached).toBe(true);
+  expect(steadyShard.cacheNote).toBeUndefined();
+});

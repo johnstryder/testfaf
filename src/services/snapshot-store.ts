@@ -207,6 +207,13 @@ export interface SnapshotStoreService {
     files: ReadonlyArray<string>,
   ) => Effect.Effect<ReadonlySet<string>>;
 
+  /** Flip counts per file for the subset of `files` with recorded flake history. */
+  readonly flakyFileCounts: (
+    repoId: string,
+    runner: RunnerKind,
+    files: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyMap<string, number>>;
+
   /** Records a red-to-green flip of a shard holding `files` (file-level, so every file of it). */
   readonly recordFlip: (
     repoId: string,
@@ -1229,6 +1236,19 @@ export const LocalSnapshotStoreLive = Layer.effect(
         Effect.sync(() => {
           const known = db.query("SELECT 1 FROM flaky_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3");
           return new Set(files.filter((f) => known.get(repoId, runner, f) !== null));
+        }),
+
+      flakyFileCounts: (repoId, runner, files) =>
+        Effect.sync(() => {
+          const q = db.query<{ flips: number }, [string, string, string]>(
+            "SELECT flips FROM flaky_files WHERE repo_id = ?1 AND runner = ?2 AND file = ?3",
+          );
+          const out = new Map<string, number>();
+          for (const f of files) {
+            const row = q.get(repoId, runner, f);
+            if (row) out.set(f, row.flips);
+          }
+          return out;
         }),
 
       recordFlip: (repoId, runner, files) =>

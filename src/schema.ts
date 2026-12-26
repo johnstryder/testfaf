@@ -276,6 +276,8 @@ export const ShardResult = Schema.Struct({
   endAt: Schema.Number,
   /** On a cache hit, the shard's original `durationMs` (`durationMs` itself is 0). */
   cachedFromMs: Schema.optionalKey(Schema.Number),
+  /** Set on a cache hit when any file in the shard has recorded flake history. */
+  cacheNote: Schema.optionalKey(Schema.String),
 });
 export type ShardResult = typeof ShardResult.Type;
 
