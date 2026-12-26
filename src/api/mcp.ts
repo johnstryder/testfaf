@@ -39,6 +39,7 @@ const MCP_TOOLS = [
           description: "Local directory path to snapshot",
         },
         gitUrl: { type: "string", description: "Git URL to shallow-clone" },
+        baseRef: { type: "string", description: "Git ref whose merge-base with HEAD becomes the baseline revision" },
         repo: {
           type: "string",
           description:

@@ -90,6 +90,8 @@ export const UploadTestRequest = Schema.Struct({
   gitUrl: Schema.optionalKey(Schema.String),
   /** Optional git branch, tag, or commit ref when using `gitUrl`. */
   ref: Schema.optionalKey(Schema.String),
+  /** Optional git ref whose merge-base with `HEAD` becomes the baseline revision. */
+  baseRef: Schema.optionalKey(Schema.String),
   /** Optional explicit runner override; otherwise auto-detected. */
   runner: Schema.optionalKey(RunnerKind),
 });
@@ -98,6 +100,8 @@ export type UploadTestRequest = typeof UploadTestRequest.Type;
 export const UploadTestResponse = Schema.Struct({
   workspaceId: Schema.String,
   revisionId: Schema.String,
+  /** Set when `baseRef` was provided; the baseline revision built from the git merge-base. */
+  baseRevisionId: Schema.optionalKey(Schema.String),
   name: Schema.String,
   /** The project's identity across uploads; see `repo`. */
   repoId: Schema.String,
