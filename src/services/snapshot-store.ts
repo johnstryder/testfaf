@@ -5,6 +5,7 @@ import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { allowsAnyFolder } from "../api/source-guard.ts";
 import { TestfafConfig, type TestfafConfigData } from "../config.ts";
 import {
   InvalidInputError,
@@ -867,7 +868,8 @@ export const LocalSnapshotStoreLive = Layer.effect(
               ];
               // No transports that run a command (`ext::`), and no password prompt to wait on.
               const res = runCmdSync(cloneArgs, undefined, undefined, {
-                GIT_ALLOW_PROTOCOL: "https:http:ssh:git:file",
+                // Git prefers a local folder of the same name over an address, hence no `file` either.
+                GIT_ALLOW_PROTOCOL: `https:http:ssh:git${allowsAnyFolder(cfg) ? ":file" : ""}`,
                 GIT_TERMINAL_PROMPT: "0",
                 // ssh asks this program instead of the terminal, and it says no.
                 SSH_ASKPASS: "false",

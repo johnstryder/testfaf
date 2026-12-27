@@ -82,10 +82,15 @@ describe("sourceDir on a server other machines can reach", () => {
 
   test("cannot be reached through a folder named like a git address", async () => {
     const cwd = process.cwd();
-    process.chdir(tempDir({ "git@host:/repo/a.txt": "x" }));
+    const dir = tempDir({ "git@host:/x": "" });
+    Fs.cpSync(gitRepo(TESTS), Path.join(dir, "git@host:/repo.git"), { recursive: true });
+    process.chdir(dir);
     try {
-      const res = await start({ host: "0.0.0.0" }).upload({ gitUrl: "git@host:/repo" });
-      expect(res.json.error).toContain("gitUrl must be");
+      for (const gitUrl of ["git@host:/repo.git", "git@host:/repo"]) {
+        const res = await start({ host: "0.0.0.0" }).upload({ gitUrl });
+        expect(res.status).toBe(400);
+        expect(res.json.error).toContain("transport 'file' not allowed");
+      }
     } finally {
       process.chdir(cwd);
     }

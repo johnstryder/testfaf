@@ -27,14 +27,17 @@ const realpath = (path: string): string | null => {
   }
 };
 
+/** Whether callers may name any folder of this machine: only when they are on it. */
+export const allowsAnyFolder = (cfg: Pick<TestfafConfigData, "host" | "sourceRoots">): boolean =>
+  cfg.sourceRoots.length === 0 && isLoopbackHost(cfg.host);
+
 export const checkSource = (
   cfg: Pick<TestfafConfigData, "host" | "sourceRoots">,
   source: { readonly sourceDir?: string | undefined; readonly gitUrl?: string | undefined },
 ): Effect.Effect<void, InvalidInputError> => {
-  if (cfg.sourceRoots.length === 0 && isLoopbackHost(cfg.host)) return Effect.void;
+  if (allowsAnyFolder(cfg)) return Effect.void;
   const refuse = (message: string) => Effect.fail(new InvalidInputError({ message }));
-  // Git prefers a folder of that very name over the address it looks like.
-  if (source.gitUrl !== undefined && (!isRemoteGitUrl(source.gitUrl) || Fs.existsSync(source.gitUrl))) {
+  if (source.gitUrl !== undefined && !isRemoteGitUrl(source.gitUrl)) {
     return refuse("gitUrl must be an https, http, ssh or git URL on this server");
   }
   if (source.sourceDir !== undefined) {
