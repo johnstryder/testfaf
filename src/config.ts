@@ -13,8 +13,10 @@ export interface TestfafConfigData {
   readonly defaultIsolation: IsolationMode;
   readonly defaultTimeoutMs: number;
   readonly apiToken: string;
-  /** Browser origins allowed to call /mcp besides loopback ("*" allows any). */
+  /** Browser origins allowed to call /mcp and /v0 besides loopback ("*" allows any). */
   readonly mcpAllowedOrigins: ReadonlyArray<string>;
+  /** `Host` names answered without a token, besides loopback and IP addresses ("*" allows any). */
+  readonly allowedHosts: ReadonlyArray<string>;
   readonly maxInlineFileBytes: number;
   readonly firecrackerBin: string;
   readonly firecrackerKernelPath: string;
@@ -55,6 +57,16 @@ const resolveDefaultFcRootfs = (): string => {
   return Fs.existsSync(local) ? local : "";
 };
 
+const envList = (value: string | undefined): Array<string> =>
+  (value ?? "")
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+
+/** Whether only this machine can reach a server listening on `host`. */
+export const isLoopbackHost = (host: string): boolean =>
+  /^(localhost|127(\.\d{1,3}){3}|\[?::1\]?)$/i.test(host);
+
 export const defaultTestfafConfig = (
   overrides?: Partial<TestfafConfigData>,
 ): TestfafConfigData => {
@@ -84,11 +96,8 @@ export const defaultTestfafConfig = (
       Number(process.env.TESTFAF_TIMEOUT_MS ?? "60000"),
     apiToken: overrides?.apiToken ?? process.env.TESTFAF_API_TOKEN ?? "",
     mcpAllowedOrigins:
-      overrides?.mcpAllowedOrigins ??
-      (process.env.TESTFAF_MCP_ALLOWED_ORIGINS ?? "")
-        .split(",")
-        .map((o) => o.trim())
-        .filter(Boolean),
+      overrides?.mcpAllowedOrigins ?? envList(process.env.TESTFAF_MCP_ALLOWED_ORIGINS),
+    allowedHosts: overrides?.allowedHosts ?? envList(process.env.TESTFAF_ALLOWED_HOSTS),
     maxInlineFileBytes:
       overrides?.maxInlineFileBytes ??
       Number(process.env.TESTFAF_MAX_FILE_BYTES ?? String(10 * 1024 * 1024)),

@@ -10,9 +10,12 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import { TestfafApi } from "./api/http-api.ts";
 import { McpRoutesLive } from "./api/mcp.ts";
+import { forbidden } from "./api/mcp-protocol.ts";
+import { refusal } from "./api/request-guard.ts";
 import {
   defaultTestfafConfig,
   isFirecrackerAvailable,
+  isLoopbackHost,
   makeTestfafConfigLayer,
   TestfafConfig,
   type TestfafConfigData,
@@ -193,8 +196,15 @@ const makeAuthMiddleware = (cfg: TestfafConfigData) =>
   HttpRouter.middleware(
     (httpApp) =>
       Effect.gen(function* () {
-        if (!cfg.apiToken) return yield* httpApp;
         const req = yield* HttpServerRequest.HttpServerRequest;
+        if (!cfg.apiToken) {
+          const reason = isPublicPath(req.url) ? null : refusal(req.headers, cfg);
+          if (reason === null) return yield* httpApp;
+          const isMcp = req.url.split("?")[0] === "/mcp";
+          return HttpServerResponse.jsonUnsafe(isMcp ? forbidden(reason).body : { error: reason }, {
+            status: 403,
+          });
+        }
         if (req.method.toUpperCase() === "OPTIONS" || isPublicPath(req.url)) {
           return yield* httpApp;
         }
@@ -278,6 +288,11 @@ export const makeWebHandler = (overrides?: Partial<TestfafConfigData>) => {
 
 export const makeServerLayer = (overrides?: Partial<TestfafConfigData>) => {
   const cfg = defaultTestfafConfig(overrides);
+  if (!cfg.apiToken && !isLoopbackHost(cfg.host)) {
+    console.warn(
+      `[testfaf] WARNING: listening on ${cfg.host} without TESTFAF_API_TOKEN. Anyone who can reach this port can run code on this machine. Set TESTFAF_API_TOKEN, or listen on 127.0.0.1.`,
+    );
+  }
   return HttpRouter.serve(makeAppRoutesLayer(cfg)).pipe(
     Layer.provide(
       BunHttpServer.layer({

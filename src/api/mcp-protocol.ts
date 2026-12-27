@@ -250,10 +250,10 @@ export const isOriginAllowed = (
   return allowed.some((a) => a.replace(/\/+$/, "").toLowerCase() === normalized);
 };
 
-export const forbiddenOrigin: McpReply = rpcError(
-  403,
-  null,
-  ErrorCode.InvalidRequest,
+export const forbidden = (message: string): McpReply =>
+  rpcError(403, null, ErrorCode.InvalidRequest, message);
+
+export const forbiddenOrigin: McpReply = forbidden(
   "Origin not allowed; add it to TESTFAF_MCP_ALLOWED_ORIGINS",
 );
 
