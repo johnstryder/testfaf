@@ -388,6 +388,18 @@ const shardLogSnippet = (shard: ShardResult, maxChars = 4000): string => {
   return combined.length <= maxChars ? combined : `${combined.slice(0, maxChars)}\n... [truncated]`;
 };
 
+const oneLine = (text: string): string => text.replace(/[\r\n]+/g, " ");
+
+const escapeHtml = (text: string): string =>
+  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** A code block whose fence is longer than any run of backticks in `text`, so `text` cannot end it. */
+const codeBlock = (text: string): string => {
+  const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
+  const fence = "`".repeat(longest + 1);
+  return `${fence}text\n${text}\n${fence}`;
+};
+
 /** Generates a GitHub Actions Job Summary markdown table + failing shard logs. */
 export const formatGithubSummary = (result: RemoteCiResult): string => {
   const { run, uploaded } = result;
@@ -408,7 +420,7 @@ export const formatGithubSummary = (result: RemoteCiResult): string => {
   ];
 
   if (run.message) {
-    lines.push("", `> ${run.message}`);
+    lines.push("", ...run.message.split(/\r\n?|\n/).map((line) => `> ${escapeHtml(line)}`));
   }
 
   const failingShards = run.shards.filter((s) => !s.ok);
@@ -418,11 +430,9 @@ export const formatGithubSummary = (result: RemoteCiResult): string => {
       const label = shard.files.length > 0 ? shard.files.join(", ") : `shard ${shard.shardIndex + 1}`;
       lines.push(
         "",
-        `<details><summary>Shard ${shard.shardIndex + 1}/${shard.shardCount} (exit ${shard.exitCode}) — ${label}</summary>`,
+        `<details><summary>Shard ${shard.shardIndex + 1}/${shard.shardCount} (exit ${shard.exitCode}) — ${escapeHtml(oneLine(label))}</summary>`,
         "",
-        "```text",
-        shardLogSnippet(shard),
-        "```",
+        codeBlock(shardLogSnippet(shard)),
         "",
         "</details>",
       );
@@ -476,7 +486,8 @@ export const emitGithubActionsOutputs = (
     ];
     Fs.appendFileSync(
       env.GITHUB_OUTPUT,
-      `${pairs.map(([k, v]) => `${k}=${v}`).join("\n")}\n`,
+      // The runner and ids come from the server: a line break in one would set another output.
+      `${pairs.map(([k, v]) => `${k}=${oneLine(v)}`).join("\n")}\n`,
       "utf-8",
     );
   }
