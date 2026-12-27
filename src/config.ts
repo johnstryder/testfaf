@@ -25,6 +25,40 @@ export interface TestfafConfigData {
   readonly cloudflareInstance: string;
   /** Cloudflare container image key: "sandbox" (all toolchains) or "bun" (small, fast cold start). */
   readonly cloudflareImage: string;
+  /** Explicit Kubernetes API server URL (auto-detected from in-cluster SA or kubeconfig when empty). */
+  readonly kubernetesApiServer: string;
+  /** Optional explicit bearer token for the Kubernetes API. */
+  readonly kubernetesToken: string;
+  /** Optional path to CA certificate PEM for the Kubernetes API. */
+  readonly kubernetesCaCertPath: string;
+  /** Skip TLS verification when connecting to the Kubernetes API (dev/self-signed clusters only). */
+  readonly kubernetesInsecureSkipTlsVerify: boolean;
+  /** Explicit kubeconfig path (defaults to KUBECONFIG or ~/.kube/config when outside a cluster). */
+  readonly kubernetesKubeconfig: string;
+  /** Kubeconfig context override (defaults to current-context). */
+  readonly kubernetesContext: string;
+  /** Namespace where ephemeral shard Pods and ConfigMaps are created. */
+  readonly kubernetesNamespace: string;
+  /** Container image used for ephemeral shard Pods. */
+  readonly kubernetesImage: string;
+  /** Image pull policy for ephemeral shard Pods (Always, IfNotPresent, Never). */
+  readonly kubernetesImagePullPolicy: string;
+  /** Optional imagePullSecret name for private shard images. */
+  readonly kubernetesImagePullSecret: string;
+  /** Optional ServiceAccount name for shard Pods (token automount stays disabled). */
+  readonly kubernetesServiceAccount: string;
+  /** Optional Kubernetes RuntimeClassName for shard Pods (e.g. "kata" or "gvisor"). */
+  readonly kubernetesRuntimeClassName: string;
+  /** CPU request for each shard container (empty omits the request). */
+  readonly kubernetesCpuRequest: string;
+  /** CPU limit for each shard container (empty omits the limit). */
+  readonly kubernetesCpuLimit: string;
+  /** Memory request for each shard container (empty omits the request). */
+  readonly kubernetesMemoryRequest: string;
+  /** Memory limit for each shard container (empty omits the limit). */
+  readonly kubernetesMemoryLimit: string;
+  /** Pod status poll interval in milliseconds. */
+  readonly kubernetesPollIntervalMs: number;
   readonly s3Endpoint: string;
   readonly s3Bucket: string;
 }
@@ -118,6 +152,64 @@ export const defaultTestfafConfig = (
       "standard-2",
     cloudflareImage:
       overrides?.cloudflareImage ?? process.env.TESTFAF_CF_IMAGE ?? "sandbox",
+    kubernetesApiServer:
+      overrides?.kubernetesApiServer ??
+      process.env.TESTFAF_K8S_API_SERVER ??
+      "",
+    kubernetesToken:
+      overrides?.kubernetesToken ?? process.env.TESTFAF_K8S_TOKEN ?? "",
+    kubernetesCaCertPath:
+      overrides?.kubernetesCaCertPath ?? process.env.TESTFAF_K8S_CA_CERT ?? "",
+    kubernetesInsecureSkipTlsVerify:
+      overrides?.kubernetesInsecureSkipTlsVerify ??
+      ["1", "true", "yes"].includes(
+        (process.env.TESTFAF_K8S_INSECURE_SKIP_TLS_VERIFY ?? "").toLowerCase(),
+      ),
+    kubernetesKubeconfig:
+      overrides?.kubernetesKubeconfig ??
+      process.env.TESTFAF_K8S_KUBECONFIG ??
+      "",
+    kubernetesContext:
+      overrides?.kubernetesContext ?? process.env.TESTFAF_K8S_CONTEXT ?? "",
+    kubernetesNamespace:
+      overrides?.kubernetesNamespace ?? process.env.TESTFAF_K8S_NAMESPACE ?? "",
+    kubernetesImage:
+      overrides?.kubernetesImage ??
+      process.env.TESTFAF_K8S_IMAGE ??
+      "ghcr.io/johnstryder/testfaf:latest",
+    kubernetesImagePullPolicy:
+      overrides?.kubernetesImagePullPolicy ??
+      process.env.TESTFAF_K8S_IMAGE_PULL_POLICY ??
+      "IfNotPresent",
+    kubernetesImagePullSecret:
+      overrides?.kubernetesImagePullSecret ??
+      process.env.TESTFAF_K8S_IMAGE_PULL_SECRET ??
+      "",
+    kubernetesServiceAccount:
+      overrides?.kubernetesServiceAccount ??
+      process.env.TESTFAF_K8S_SERVICE_ACCOUNT ??
+      "",
+    kubernetesRuntimeClassName:
+      overrides?.kubernetesRuntimeClassName ??
+      process.env.TESTFAF_K8S_RUNTIME_CLASS ??
+      "",
+    kubernetesCpuRequest:
+      overrides?.kubernetesCpuRequest ??
+      process.env.TESTFAF_K8S_CPU_REQUEST ??
+      "500m",
+    kubernetesCpuLimit:
+      overrides?.kubernetesCpuLimit ?? process.env.TESTFAF_K8S_CPU_LIMIT ?? "2",
+    kubernetesMemoryRequest:
+      overrides?.kubernetesMemoryRequest ??
+      process.env.TESTFAF_K8S_MEMORY_REQUEST ??
+      "512Mi",
+    kubernetesMemoryLimit:
+      overrides?.kubernetesMemoryLimit ??
+      process.env.TESTFAF_K8S_MEMORY_LIMIT ??
+      "2Gi",
+    kubernetesPollIntervalMs:
+      overrides?.kubernetesPollIntervalMs ??
+      Number(process.env.TESTFAF_K8S_POLL_INTERVAL_MS ?? "250"),
     s3Endpoint: overrides?.s3Endpoint ?? process.env.TESTFAF_S3_ENDPOINT ?? "",
     s3Bucket: overrides?.s3Bucket ?? process.env.TESTFAF_S3_BUCKET ?? "",
   };
@@ -138,4 +230,27 @@ export const isFirecrackerAvailable = (cfg: TestfafConfigData): boolean => {
       cfg.firecrackerRootfsPath &&
       Fs.existsSync(cfg.firecrackerRootfsPath),
   );
+};
+
+export const IN_CLUSTER_SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+export const isKubernetesConfigured = (cfg: TestfafConfigData): boolean => {
+  if (cfg.kubernetesApiServer) return true;
+  if (cfg.kubernetesKubeconfig) return Fs.existsSync(cfg.kubernetesKubeconfig);
+  if (
+    process.env.KUBERNETES_SERVICE_HOST &&
+    process.env.KUBERNETES_SERVICE_PORT &&
+    Fs.existsSync(Path.join(IN_CLUSTER_SA_DIR, "token"))
+  ) {
+    return true;
+  }
+  const envKubeconfigs = (process.env.KUBECONFIG ?? "")
+    .split(Path.delimiter)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (envKubeconfigs.length > 0) {
+    return envKubeconfigs.some((p) => Fs.existsSync(p));
+  }
+  const defaultKubeconfig = Path.join(Os.homedir(), ".kube", "config");
+  return Fs.existsSync(defaultKubeconfig);
 };

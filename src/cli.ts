@@ -150,7 +150,7 @@ if (command === "ci") {
   const targetDir = args[1];
   if (!targetDir) {
     console.error(
-      "Usage: testfaf run <dir> [--shards N] [--runner <kind>] [--isolation process|namespace|firecracker] [--no-cache] [--filter <pattern>]",
+      "Usage: testfaf run <dir> [--shards N] [--runner <kind>] [--isolation process|namespace|firecracker|cloudflare|kubernetes] [--no-cache] [--filter <pattern>]",
     );
     process.exit(1);
   }

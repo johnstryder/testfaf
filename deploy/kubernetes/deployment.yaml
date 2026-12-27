@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: testfaf
+  namespace: testfaf
+  labels:
+    app.kubernetes.io/name: testfaf
+    app.kubernetes.io/component: server
+spec:
+  # Single replica because /data holds a local SQLite database on a ReadWriteOnce PVC.
+  # Test shards fan out across the cluster as ephemeral Pods.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: testfaf
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: testfaf
+        app.kubernetes.io/component: server
+    spec:
+      serviceAccountName: testfaf
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: testfaf
+          image: ghcr.io/johnstryder/testfaf:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8787
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: testfaf-config
+          env:
+            # Optional bearer auth: create Secret `testfaf-auth` with key `api-token`
+            # before exposing testfaf outside the cluster.
+            - name: TESTFAF_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: testfaf-auth
+                  key: api-token
+                  optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: testfaf-data

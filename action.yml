@@ -35,7 +35,7 @@ inputs:
     description: "Number of parallel shards (local mode defaults to the runner's CPU count)"
     required: false
   isolation:
-    description: "Isolation backend (process, namespace, firecracker, cloudflare)"
+    description: "Isolation backend (process, namespace, firecracker, cloudflare, kubernetes)"
     required: false
   no-cache:
     description: "Disable content-addressed shard caching (true/false)"

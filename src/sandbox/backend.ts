@@ -14,6 +14,7 @@ import type { IsolationMode } from "../schema.ts";
 import { cloneDirFast } from "../services/snapshot-store.ts";
 import { executeInCloudflareSandbox } from "./cloudflare.ts";
 import { executeInFirecrackerSnapshot } from "./firecracker.ts";
+import { executeInKubernetesPod } from "./kubernetes.ts";
 
 export interface SandboxExecRequest {
   readonly rootDir: string;
@@ -233,6 +234,17 @@ export const SandboxBackendLive = Layer.effect(
             catch: (e) =>
               new SandboxError({
                 isolation: "cloudflare",
+                message: e instanceof Error ? e.message : String(e),
+              }),
+          });
+        }
+
+        if (req.isolation === "kubernetes") {
+          return Effect.tryPromise({
+            try: () => executeInKubernetesPod(cfg, req),
+            catch: (e) =>
+              new SandboxError({
+                isolation: "kubernetes",
                 message: e instanceof Error ? e.message : String(e),
               }),
           });

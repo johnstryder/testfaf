@@ -125,7 +125,7 @@ const MCP_TOOLS = [
         runner: { type: "string" },
         isolation: {
           type: "string",
-          enum: ["process", "namespace", "firecracker", "cloudflare"],
+          enum: ["process", "namespace", "firecracker", "cloudflare", "kubernetes"],
         },
         noCache: { type: "boolean" },
         timeoutMs: { type: "number" },
@@ -162,7 +162,7 @@ const MCP_TOOLS = [
         runner: { type: "string" },
         isolation: {
           type: "string",
-          enum: ["process", "namespace", "firecracker", "cloudflare"],
+          enum: ["process", "namespace", "firecracker", "cloudflare", "kubernetes"],
         },
         noCache: { type: "boolean" },
         timeoutMs: { type: "number" },
@@ -207,7 +207,7 @@ const MCP_TOOLS = [
         concurrency: { type: "number" },
         isolation: {
           type: "string",
-          enum: ["process", "namespace", "firecracker", "cloudflare"],
+          enum: ["process", "namespace", "firecracker", "cloudflare", "kubernetes"],
         },
         timeoutMs: { type: "number", description: "Per-mutant timeout" },
       },

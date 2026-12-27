@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: testfaf
+  labels:
+    app.kubernetes.io/name: testfaf
+    app.kubernetes.io/part-of: testfaf
