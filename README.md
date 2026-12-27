@@ -149,7 +149,7 @@ The container runs `testfaf serve` as the non-root `bun` user (UID 1000), listen
 | `TESTFAF_HOST` | `0.0.0.0` | Listen address inside the container (`127.0.0.1` outside Docker). |
 | `TESTFAF_PORT` | `8787` | Listen port inside the container. |
 | `TESTFAF_ALLOWED_HOSTS` | *(empty)* | Only without a token: names clients may use to reach the server, comma-separated, or `*` for any. `localhost`, IP addresses and the `--host` name always work. Example: `testfaf` for `http://testfaf:8787` between containers. |
-| `TESTFAF_MCP_ALLOWED_ORIGINS` | *(empty)* | Web pages, besides those on localhost, that may call `/mcp`, and `/v0/*` when there is no token. Comma-separated origins, or `*` for any. |
+| `TESTFAF_MCP_ALLOWED_ORIGINS` | *(empty)* | Browser origins, besides localhost, that are not refused on `/mcp`, and on `/v0/*` when there is no token. Comma-separated, or `*` for any. testfaf sends no CORS headers, so the page must be served from the server's own address, for example through a proxy. |
 | `TESTFAF_SOURCE_ROOTS` | *(empty)* | Folders on the server that `sourceDir` may name, comma-separated. Without it, only a server listening on localhost accepts `sourceDir`, so in Docker you need to mount the folder and list its path in the container. Also set it when a proxy makes a localhost server reachable from other machines. List only folders you trust, because links inside them are followed. |
 | `TESTFAF_PASS_ENV` | *(empty)* | Extra environment variables that tests get: names, prefixes such as `AWS_*`, or `*` for all. See [What tests can see](#what-tests-can-see). |
 | `TESTFAF_DATA_DIR` | `/data` | Workspaces, snapshots, shard scratch dirs, Firecracker snapshots and `testfaf.db`. |
@@ -233,7 +233,7 @@ TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 
 | Backend | Best For | Setup |
 |---|---|---|
-| `cloudflare` | **More machines on demand**, scaling to zero when idle (needs Cloudflare's Workers Paid plan) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) (steps at the top of [worker.ts](./deploy/cloudflare/worker.ts); building the images needs `podman`, and `bin/firecracker` and `images/vmlinux` under `.testfaf/firecracker/`) & set `TESTFAF_CF_SANDBOX_URL` and `TESTFAF_CF_SANDBOX_TOKEN` |
+| `cloudflare` | **More machines on demand**, scaling to zero when idle (needs Cloudflare's Workers Paid plan) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) (steps at the top of [worker.ts](./deploy/cloudflare/worker.ts); building the images needs `podman`, Node.js (for `npx`), and `bin/firecracker` and `images/vmlinux` under `.testfaf/firecracker/`) & set `TESTFAF_CF_SANDBOX_URL` and `TESTFAF_CF_SANDBOX_TOKEN` |
 | `firecracker` | **A fresh microVM per shard**, restored from a RAM snapshot (Linux with access to `/dev/kvm`) | From a checkout: `bash scripts/build-firecracker-rootfs.sh`, then add `bin/firecracker` and `images/vmlinux` under `.testfaf/firecracker/` (versions in [Requirements](#requirements)). Running through `bunx`? Set the `TESTFAF_FIRECRACKER_*` paths instead |
 | `namespace` | Local Linux PID/mount isolation | Built-in (`unshare`) |
 | `process` | Zero-setup local dev & CI | Default |
