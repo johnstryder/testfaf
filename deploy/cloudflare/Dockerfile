@@ -58,11 +58,8 @@ RUN install -d -o shard -g shard /ms-playwright; \
     head -c 6000 /tmp/warm.json; rm -rf /tmp/warm /tmp/warm.json
 
 # Firecracker guest rootfs (Alpine + bun + vsock init), built against this image's bun.
-# The script skips its own download when this file is there. SHA-256 from the .sha256 file next to it.
-RUN tgz=/opt/testfaf/.testfaf/firecracker/alpine-minirootfs.tar.gz; \
-    curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz -o "$tgz"; \
-    echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  $tgz" | sha256sum -c -; \
-    bash scripts/build-firecracker-rootfs.sh; rm "$tgz"
+# The script checks the Alpine download itself.
+RUN bash scripts/build-firecracker-rootfs.sh
 
 WORKDIR /
 # bash, not a bare sleep, as process 1: it clears away the dead processes that runs leave behind.
