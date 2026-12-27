@@ -378,7 +378,11 @@ static void handle_client(int cfd) {
   close(err_pipe[0]);
 
   int status = 0;
-  if (!timed_out) waitpid(child, &status, 0);
+  /* A command can close its output and keep running. */
+  while (!timed_out && waitpid(child, &status, WNOHANG) == 0) {
+    if (now_ms() - t0 >= timeout_ms) timed_out = 1;
+    else usleep(1000);
+  }
   /* As PID 1 this reaches every other process, so nothing the tests started is
    * still running when the result is sent. */
   kill(-1, SIGKILL);

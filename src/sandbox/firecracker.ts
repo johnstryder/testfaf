@@ -49,8 +49,8 @@ const versionChecks = new Map<string, Promise<string>>();
 const checkFirecrackerVersion = (bin: string): Promise<string> => {
   const file = Fs.realpathSync(Bun.which(bin) ?? bin);
   const st = Fs.statSync(file);
-  // Size and mtime, so replacing the binary under a running server is noticed.
-  const key = `${file}:${st.size}:${st.mtimeMs}`;
+  // Size and times, so replacing the binary under a running server is noticed.
+  const key = `${file}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
   const known = versionChecks.get(key);
   if (known) return known;
   const check = (async () => {

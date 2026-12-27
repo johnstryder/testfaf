@@ -335,6 +335,11 @@ describe.skipIf(!hasKvm)("Firecracker guest in real microVMs", () => {
     await expect(run(files, ["true"], 20_000)).rejects.toThrow(/could not write f\d+: No space left on device/);
   }, 40_000);
 
+  test("a command that closes its output is still timed out", async () => {
+    const res = await Fc.executeInFirecrackerSnapshot(config(), request({}, ["sh", "-c", "exec >&- 2>&-; sleep 30"], 1000));
+    expect([res.exitCode, res.timedOut]).toEqual([124, true]);
+  }, 20_000);
+
   test("nothing a timed-out command started is left running", async () => {
     const snap = await Fc.ensureBaseFirecrackerSnapshot(config());
     const dir = makeTempDir();
