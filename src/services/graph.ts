@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import type { RunnerKind } from "../schema.ts";
 import { walkFiles } from "./detector.ts";
 import { WHOLE_PROJECT } from "./rstest.ts";
+import { SYMLINK_HEAVY_DIRS } from "./snapshot-store.ts";
 import { storybookConfigDirs } from "./storybook.ts";
 
 export interface DependencyGraphService {
@@ -48,6 +49,7 @@ const GLOBAL_INVALIDATORS = new Set([
   "bun.lockb",
   "pnpm-lock.yaml",
   "package-lock.json",
+  "yarn.lock",
   "tsconfig.json",
   "vitest.config.ts",
   "vitest.config.js",
@@ -127,7 +129,7 @@ export const GRAPH_RUNNERS = new Set<RunnerKind>(["bun", "vitest", "jest", "node
 
 /** Files that test runners load by themselves, without any import. */
 const LOADED_BY_RUNNER =
-  /(?:^|\/)(?:\.[^/]+|__mocks__\/.*|__snapshots__\/.*|[^/]*\.config\.[cm]?[jt]s|[^/]*\.snap|bunfig\.toml)$/;
+  /(?:^|\/)(?:\.[^/]+|__mocks__\/.*|__snapshots__\/.*|[^/]*\.config\.[cm]?[jt]s|[^/]*\.snap|tsconfig\.[^/]+\.json|bunfig\.toml)$/;
 
 /** Ways to reach another file that leave no import to follow. */
 const UNTRACEABLE = new RegExp(
@@ -443,6 +445,28 @@ const namedInConfig = (texts: ReadonlyArray<string>, target: string): boolean =>
   return texts.some((t) => named.test(t));
 };
 
+/**
+ * Whether `rel` is there and really in the workspace: not reached by "..", nor by a link that
+ * leads out. A later revision's `build` or `target` is a link to the first copy (`cloneDirFast`),
+ * so what stays in that folder counts as inside.
+ */
+const isInside = (rootDir: string, rel: string): boolean => {
+  if (rel === ".." || rel.startsWith("../")) return false;
+  const staysIn = (dir: string) => {
+    const real = Path.relative(Fs.realpathSync(Path.join(rootDir, dir)), Fs.realpathSync(Path.join(rootDir, rel)));
+    return real !== ".." && !real.startsWith(`..${Path.sep}`) && !Path.isAbsolute(real);
+  };
+  try {
+    if (staysIn("")) return true;
+    const parts = rel.split("/");
+    const heavy = parts.findIndex((p) => SYMLINK_HEAVY_DIRS.has(p));
+    if (heavy < 0 || heavy === parts.length - 1) return false;
+    return isInside(rootDir, parts.slice(0, heavy).join("/")) && staysIn(parts.slice(0, heavy + 1).join("/"));
+  } catch {
+    return false;
+  }
+};
+
 const resolveSpecOnDisk = (
   rootDir: string,
   fromRel: string,
@@ -457,7 +481,7 @@ const resolveSpecOnDisk = (
       `${normalized}/__init__.py`,
       Path.posix.normalize(Path.posix.join(fromDir, `${normalized}.py`)),
     ]) {
-      if (Fs.existsSync(Path.join(rootDir, cand))) return cand;
+      if (isInside(rootDir, cand)) return cand;
     }
     return null;
   }
@@ -473,7 +497,7 @@ const resolveSpecOnDisk = (
       const cand = `${base}${ext}`;
       const abs = Path.join(rootDir, cand);
       try {
-        if (Fs.existsSync(abs) && Fs.statSync(abs).isFile()) return cand;
+        if (Fs.existsSync(abs) && Fs.statSync(abs).isFile() && isInside(rootDir, cand)) return cand;
       } catch {
         // ignore
       }
@@ -484,7 +508,8 @@ const resolveSpecOnDisk = (
 
 /**
  * Computes the minimal transitive import closure for a set of shard test files
- * (plus root config files) without walking tens of thousands of unrelated files.
+ * (plus root config files) without walking tens of thousands of unrelated files. Only files
+ * inside `rootDir` are given: a backend sends them to a remote sandbox.
  */
 export const collectShardClosure = (
   rootDir: string,
@@ -495,14 +520,14 @@ export const collectShardClosure = (
   const queue: Array<string> = [];
 
   for (const cfg of ["package.json", "tsconfig.json", "bunfig.toml", "pyproject.toml"]) {
-    if (Fs.existsSync(Path.join(rootDir, cfg))) {
+    if (isInside(rootDir, cfg)) {
       visited.add(cfg);
     }
   }
 
   for (const f of seedFiles) {
     const norm = Path.posix.normalize(f.replace(/\\/g, "/"));
-    if (!visited.has(norm) && Fs.existsSync(Path.join(rootDir, norm))) {
+    if (!visited.has(norm) && isInside(rootDir, norm)) {
       visited.add(norm);
       queue.push(norm);
     }

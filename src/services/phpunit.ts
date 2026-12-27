@@ -3,6 +3,7 @@
  */
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { optionValue } from "./args.ts";
 
 /** Whether the project's own PHPUnit is known to run every file it is given. */
 const takesManyFiles = (rootDir: string): boolean => {
@@ -61,10 +62,12 @@ export const phpunitCommand = (rootDir: string, files: ReadonlyArray<string>, fi
   const local = Path.join(rootDir, "vendor/bin/phpunit");
   const own = Fs.existsSync(local);
   const bin = own ? local : "phpunit";
+  const options = filter ? optionValue("--filter", "--filter", filter) : [];
   if (files.length === 0 || (own && takesManyFiles(rootDir))) {
-    return [bin, ...files, ...(filter ? ["--filter", filter] : [])];
+    return [bin, ...files, ...options];
   }
-  return ["sh", "-c", EVERY_FILE, "sh", bin, filter ?? "", ...files];
+  const script = options.length === 1 ? EVERY_FILE.replaceAll('${filter:+--filter "$filter"}', '"--filter=$filter"') : EVERY_FILE;
+  return ["sh", "-c", script, "sh", bin, filter ?? "", ...files];
 };
 
 const SUMMARY = /^(?:OK \((\d+) tests?, \d+ assertions?\)|Tests: (\d+), Assertions: \d+(.*)\.)\s*$/gm;

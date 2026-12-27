@@ -1,5 +1,6 @@
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { optionValue } from "./args.ts";
 import type { ParsedTestCounts } from "./detector.ts";
 
 const MODULE_FILES = ["moon.mod", "moon.mod.json"];
@@ -77,7 +78,7 @@ export const moonbitCommand = (files: ReadonlyArray<string>, filter: string | un
   "-c",
   `moon version >/dev/null 2>&1 || { echo "[testfaf] MoonBit's moon not found: install it to run these tests (moonrepo's moon is another tool)" >&2; exit 127; }; exec moon test --target-dir .testfaf/moon "$@"`,
   "sh",
-  ...(filter ? ["--filter", filter] : []),
+  ...(filter ? optionValue("--filter", "--filter", filter) : []),
   ...files,
 ];
 

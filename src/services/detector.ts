@@ -4,6 +4,7 @@ import { parseSwiftOutput, swiftCommand, swiftSelection, swiftTestFiles } from "
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { cargoFilter, fileArgs, optionValue } from "./args.ts";
 import { STORYBOOK_REPORTER, storyTestFiles } from "./storybook.ts";
 import { cppCommand } from "./cpp.ts";
 import { isRstestTestFile, parseRstestCounts, RSTEST_CONFIG, rstestArgs, rstestMatchesExactly, rstestScriptFlags, rstestTestFiles } from "./rstest.ts";
@@ -246,7 +247,8 @@ const editablePaths = (rootDir: string): Array<string> => {
   const found = new Set<string>();
   for (const name of [".venv", "venv"]) {
     const venv = Path.join(rootDir, name);
-    if (!Fs.existsSync(venv)) continue;
+    // Some tools keep a file here that only names the real folder.
+    if (!Fs.existsSync(venv) || !Fs.statSync(venv).isDirectory()) continue;
     const real = Fs.realpathSync(venv);
     const original = Path.dirname(real);
     const add = (path: string) => {
@@ -1131,13 +1133,14 @@ const withJunitOnStdout = (cmd: ReadonlyArray<string>, reportArgs: string): Arra
 const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
   rootDir,
   runner,
-  files,
+  files: named,
   filter,
   shardIndex,
   shardCount,
   allFiles = true,
   jobs = 1,
 }) => {
+  const files = fileArgs(runner, named);
   const env: Record<string, string> = {
     CI: "1",
     TESTFAF_SHARD_INDEX: String(shardIndex),
@@ -1160,13 +1163,13 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", "--reporter=default", ...files];
       if (files.length > 0) cmd.push(`--reporter=${VITEST_EXACT_FILES}`);
       if (files.some(isStoryFile)) cmd.push(`--reporter=${STORYBOOK_REPORTER}`);
-      if (filter) cmd.push("-t", filter);
+      if (filter) cmd.push(...optionValue("-t", "--testNamePattern", filter));
       // A second reporter: the default one still prints the per-file times.
       return { cmd: withJunitOnStdout(cmd, '--reporter=junit --outputFile.junit="$f"'), env };
     }
     case "playwright": {
       const cmd = [localBin(rootDir, "playwright"), "test", ...files];
-      if (filter) cmd.push("-g", filter);
+      if (filter) cmd.push(...optionValue("-g", "--grep", filter));
       return { cmd, env };
     }
     case "cypress": {
@@ -1175,7 +1178,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     }
     case "jest": {
       const cmd = [localBin(rootDir, "jest"), "--runInBand", ...files];
-      if (filter) cmd.push("-t", filter);
+      if (filter) cmd.push(...optionValue("-t", "--testNamePattern", filter));
       return { cmd, env };
     }
     case "node-test": {
@@ -1191,7 +1194,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     }
     case "pytest": {
       const pytestCmd = ["pytest", "-q", ...files];
-      if (filter) pytestCmd.push("-k", filter);
+      if (filter) pytestCmd.push(...optionValue("-k", "-k", filter));
       // xunit1 is the JUnit flavour that names each test's file and line.
       const cmd = withJunitOnStdout(pytestCmd, '-o junit_family=xunit1 --junitxml="$f"');
       const own = editablePaths(rootDir);
@@ -1212,12 +1215,12 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
         "--partition",
         `count:${shardIndex + 1}/${shardCount}`,
       ];
-      if (filter) cmd.push(filter);
+      if (filter) cmd.push(...cargoFilter(filter));
       return { cmd, env };
     }
     case "cargo-test": {
       const cmd = ["cargo", "test"];
-      if (filter) cmd.push(filter);
+      if (filter) cmd.push(...cargoFilter(filter));
       return { cmd, env };
     }
     case "go-test": {
@@ -1231,7 +1234,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
         : "gradle";
       const cmd = [bin, "test", "--no-daemon"];
       if (filter) {
-        cmd.push("--tests", filter);
+        cmd.push(...optionValue("--tests", "--tests", filter));
       } else {
         for (const pattern of gradleTestPatterns(rootDir, files)) cmd.push("--tests", pattern);
       }
@@ -1270,7 +1273,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     case "dotnet-test": {
       const cmd = ["dotnet", "test", "--nologo"];
       if (filter) {
-        cmd.push("--filter", filter);
+        cmd.push(...optionValue("--filter", "--filter", filter));
       } else if (files.length > 0) {
         const expr = files
           .map((f) => `FullyQualifiedName~${Path.posix.basename(f, ".cs")}`)
@@ -1364,14 +1367,12 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "bun") {
-    const passMatch = combined.match(/(\d+)\s+pass\b/);
-    const failMatch = combined.match(/(\d+)\s+fail\b/);
-    const skipMatch = combined.match(/(\d+)\s+skip\b/);
-    return {
-      passed: passMatch ? Number(passMatch[1]) : 0,
-      failed: failMatch ? Number(failMatch[1]) : exitCode === 0 ? 0 : 1,
-      skipped: skipMatch ? Number(skipMatch[1]) : 0,
-    };
+    // The last block of counts above "Ran 3 tests across 1 file.": tests can print "5 pass" too.
+    // It has a few lines; without a limit, a long indented log takes seconds to search.
+    const summary = [...combined.matchAll(/((?:^ .+\n){1,10})(?:^Bailed out .*\n)?^Ran \d+ tests? across /gm)].at(-1)?.[1] ?? combined;
+    const count = (word: string) => Number(summary.match(new RegExp(`^ *(\\d+) ${word}$`, "m"))?.[1] ?? 0);
+    // Bun can exit with an error when no test failed, e.g. for one thrown between tests.
+    return { passed: count("pass"), failed: count("fail") || (exitCode === 0 ? 0 : 1), skipped: count("skip") };
   }
 
   if (runner === "vitest" || runner === "jest") {
@@ -1390,10 +1391,13 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   if (runner === "rstest") return parseRstestCounts(combined, exitCode);
 
   if (runner === "pytest") {
+    // The last line such as "2 passed, 1 skipped in 0.12s": tests can print "3 passed" too. A
+    // plugin may print its own summary instead, so without that line the whole output is read.
+    const summary = [...combined.matchAll(/^[= ]*((?:\d+ [a-z ]+(?:, )?)+) in [\d.]+s\b.*$/gm)].at(-1)?.[1] ?? combined;
     // An expected failure (xfail) ran and did what it should.
-    const passed = [...combined.matchAll(/(\d+)\s+(?:passed|xfailed|xpassed)/gi)].reduce((n, m) => n + Number(m[1]), 0);
-    const failed = Number(combined.match(/(\d+)\s+(?:failed|error)/i)?.[1] ?? 0);
-    const skipped = Number(combined.match(/(\d+)\s+skipped/i)?.[1] ?? 0);
+    const passed = [...summary.matchAll(/(\d+)\s+(?:passed|xfailed|xpassed)/gi)].reduce((n, m) => n + Number(m[1]), 0);
+    const failed = Number(summary.match(/(\d+)\s+(?:failed|error)/i)?.[1] ?? 0);
+    const skipped = Number(summary.match(/(\d+)\s+skipped/i)?.[1] ?? 0);
     return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
 
@@ -1421,13 +1425,12 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   if (runner === "ctest") {
     // e.g. "100% tests passed, 0 tests failed out of 12"
     // Newer versions drop the middle when nothing failed: "100% tests passed out of 12"
-    const clean = combined.match(/100% tests passed out of (\d+)/i);
-    if (clean) return { passed: Number(clean[1]), failed: 0, skipped: 0 };
-    const m = combined.match(/(\d+)\s+tests?\s+failed\s+out\s+of\s+(\d+)/i);
+    // The last one counts: a failing test's own output is printed above it.
+    const m = [...combined.matchAll(/^\d+% tests passed(?:, (\d+) tests? failed)? out of (\d+)/gim)].at(-1);
     if (m) {
-      const failed = Number(m[1]);
+      const failed = Number(m[1] ?? 0);
       const total = Number(m[2]);
-      return { passed: Math.max(0, total - failed), failed, skipped: 0 };
+      return { passed: Math.max(0, total - failed), failed: failed || (exitCode === 0 ? 0 : 1), skipped: 0 };
     }
   }
 
@@ -1476,12 +1479,13 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "rspec") {
-    const m = combined.match(/(\d+)\s+examples?,\s*(\d+)\s+failures?(?:,\s*(\d+)\s+pending)?/i);
+    const m = [...combined.matchAll(/(\d+)\s+examples?,\s*(\d+)\s+failures?(?:,\s*(\d+)\s+pending)?/gi)].at(-1);
     if (m) {
       const total = Number(m[1]);
       const failed = Number(m[2]);
       const skipped = Number(m[3] ?? 0);
-      return { passed: Math.max(0, total - failed - skipped), failed, skipped };
+      // An error outside the examples fails the run with "0 failures".
+      return { passed: Math.max(0, total - failed - skipped), failed: failed || (exitCode === 0 ? 0 : 1), skipped };
     }
   }
 
@@ -1518,7 +1522,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   // logging, zig build test). Once any count is printed, a missing "passed" means none passed.
   const counted = passedMatch !== undefined || failedMatch !== undefined || skipped > 0;
   const passed = Number(passedMatch ?? (exitCode === 0 && !counted ? 1 : 0));
-  const failed = Number(failedMatch ?? (exitCode === 0 ? 0 : 1));
+  const failed = Number(failedMatch ?? 0) || (exitCode === 0 ? 0 : 1);
   return { passed, failed, skipped };
 };
 

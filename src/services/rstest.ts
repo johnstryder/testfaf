@@ -4,6 +4,7 @@
  */
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { optionValue } from "./args.ts";
 
 /** The config files rstest looks for, in the project's root. */
 export const RSTEST_CONFIG = /^rstest\.config\.[cm]?[jt]s$/;
@@ -303,7 +304,7 @@ export const rstestArgs = (rootDir: string, files: ReadonlyArray<string>, filter
   // JUnit report goes to stdout (no flag sets a path), and comes last because it is named last.
   "--reporter=default",
   "--reporter=junit",
-  ...(filter ? ["-t", filter] : []),
+  ...(filter ? optionValue("-t", "--testNamePattern", filter) : []),
 ];
 
 /** Counts from the summary: "      Tests 1 failed | 2 passed | 1 skipped | 1 todo (5)", or "Tests no tests". */

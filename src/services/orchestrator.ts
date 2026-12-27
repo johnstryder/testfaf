@@ -4,6 +4,7 @@ import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { TestfafConfig } from "../config.ts";
 import {
   InvalidInputError,
@@ -15,6 +16,10 @@ import {
   type WorkspaceNotFound,
 } from "../errors.ts";
 import { SandboxBackend } from "../sandbox/backend.ts";
+import {
+  RunTestRequest as RunTestInput,
+  SendCodeDiffRequest as SendCodeDiffInput,
+} from "../schema.ts";
 import type {
   AttemptOutcome,
   DetectedRunner,
@@ -136,6 +141,16 @@ export class TestOrchestrator extends Context.Service<
   TestOrchestrator,
   TestOrchestratorService
 >()("TestOrchestrator") {}
+
+/**
+ * Checks a request against its schema. The API has done so already; the CLI and library callers
+ * come straight here, and a bad file name or number would otherwise reach the runner's command.
+ */
+const checkRequest = (schema: Schema.Decoder<unknown>, req: unknown): Effect.Effect<void, InvalidInputError> =>
+  Schema.decodeUnknownEffect(schema)(req).pipe(
+    Effect.mapError((e) => new InvalidInputError({ message: e.message })),
+    Effect.asVoid,
+  );
 
 /** How many times a doubtful red is rerun (flake-quarantine decision D2). */
 export const FLAKE_RERUNS = 2;
@@ -1247,6 +1262,8 @@ export const TestOrchestratorLive = Layer.effect(
       runTest: (req) =>
         Effect.gen(function* () {
           const startedAt = performance.now();
+          // `runTest` has no error for bad input, and only a caller past the API can send it.
+          yield* checkRequest(RunTestInput, req).pipe(Effect.orDie);
           const runId = `run_${Crypto.randomBytes(6).toString("hex")}`;
           const rev = yield* store.getRevision(req.workspaceId, req.revisionId);
           const repoId = yield* store.repoIdOf(rev.workspaceId);
@@ -1318,6 +1335,9 @@ export const TestOrchestratorLive = Layer.effect(
               message: "send_code_diff requires a non-empty unified `diff`",
             });
           }
+
+          // Before the diff is applied, so a bad request leaves no revision behind.
+          yield* checkRequest(SendCodeDiffInput, req);
 
           const applied = yield* service.modifyTest({
             workspaceId: req.workspaceId,

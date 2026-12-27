@@ -1,5 +1,6 @@
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { optionValue } from "./args.ts";
 
 const read = (rootDir: string, rel: string): string => {
   try {
@@ -72,7 +73,7 @@ export const swiftSelection = (opts: {
   const { filter } = opts;
   if (opts.suite !== null && (suite.length === 0 || mine.has(suite[0]!))) {
     return [
-      ...(filter ? ["--filter", filter] : []),
+      ...(filter ? optionValue("--filter", "--filter", filter) : []),
       ...patterns(other.files, other.classes).flatMap((p) => ["--skip", p]),
     ];
   }

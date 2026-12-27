@@ -4,6 +4,7 @@
  */
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { optionValue } from "./args.ts";
 
 const read = (rootDir: string, rel: string): string | null => {
   try {
@@ -74,9 +75,10 @@ const takesOneFile = (rootDir: string): boolean => {
 export const pestCommand = (rootDir: string, files: ReadonlyArray<string>, filter?: string): Array<string> => {
   const local = Path.join(rootDir, "vendor/bin/pest");
   const bin = Fs.existsSync(local) ? local : "pest";
-  const options = filter ? ["--filter", filter] : [];
+  const options = filter ? optionValue("--filter", "--filter", filter) : [];
   if (files.length > 1 && takesOneFile(rootDir)) {
-    const each = `bin=$1 filter=$2; shift 2; code=0; for f; do "$bin" "$f" \${filter:+--filter "$filter"} || code=$?; done; exit $code`;
+    const pass = options.length === 1 ? '"--filter=$filter"' : '${filter:+--filter "$filter"}';
+    const each = `bin=$1 filter=$2; shift 2; code=0; for f; do "$bin" "$f" ${pass} || code=$?; done; exit $code`;
     return ["sh", "-c", each, "sh", bin, filter ?? "", ...files];
   }
   return [bin, ...files, ...options];
