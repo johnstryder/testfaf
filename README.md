@@ -82,7 +82,7 @@ Your agent gets five tools: `upload_test`, `modify_test`, `run_test`, `send_code
 // → { "ok": true, "suites": [{ "runner": "bun", "ok": true, ... }] }
 ```
 
-`sourceDir` is a folder on the server's machine. If the server runs in Docker or on another machine, send inline `files` or a `gitUrl` instead, or allow the folder with [`TESTFAF_SOURCE_ROOTS`](#configuration).
+`sourceDir` is a folder on the server's machine. If the server runs in Docker or on another machine, send inline `files` or a remote `gitUrl` instead, or allow the folder with [`TESTFAF_SOURCE_ROOTS`](#configuration).
 
 To make your agent follow this loop, add [AGENT.md](./AGENT.md) to its instructions (`AGENTS.md`, `CLAUDE.md`, or a skill). It covers every payload, how tests are selected, escapes, and how to read failures.
 
@@ -150,7 +150,7 @@ The container runs `testfaf serve` as the non-root `bun` user (UID 1000), listen
 | `TESTFAF_PORT` | `8787` | Listen port inside the container. |
 | `TESTFAF_ALLOWED_HOSTS` | *(empty)* | Only without a token: names clients may use to reach the server, comma-separated, or `*` for any. `localhost`, IP addresses and the `--host` name always work. Example: `testfaf` for `http://testfaf:8787` between containers. |
 | `TESTFAF_MCP_ALLOWED_ORIGINS` | *(empty)* | Web pages, besides those on localhost, that may call `/mcp`, and `/v0/*` when there is no token. Comma-separated origins, or `*` for any. |
-| `TESTFAF_SOURCE_ROOTS` | *(empty)* | Folders on the server that `sourceDir` may name, comma-separated. Without it, only a server listening on localhost accepts `sourceDir`, so in Docker you need to mount the folder and list its path in the container. |
+| `TESTFAF_SOURCE_ROOTS` | *(empty)* | Folders on the server that `sourceDir` may name, comma-separated. Without it, only a server listening on localhost accepts `sourceDir`, so in Docker you need to mount the folder and list its path in the container. Also set it when a proxy makes a localhost server reachable from other machines. List only folders you trust, because links inside them are followed. |
 | `TESTFAF_PASS_ENV` | *(empty)* | Extra environment variables that tests get: names, prefixes such as `AWS_*`, or `*` for all. See [What tests can see](#what-tests-can-see). |
 | `TESTFAF_DATA_DIR` | `/data` | Workspaces, snapshots, shard scratch dirs, Firecracker snapshots and `testfaf.db`. |
 | `TESTFAF_MAX_CONCURRENCY` | `max(2, CPUs)` | Shards run at once. |
@@ -158,7 +158,7 @@ The container runs `testfaf serve` as the non-root `bun` user (UID 1000), listen
 | `TESTFAF_TIMEOUT_MS` | `60000` | Default per-shard timeout. |
 | `TESTFAF_MAX_FILE_BYTES` | `10485760` | Largest inline file accepted by `upload_test` / `modify_test`. |
 | `TESTFAF_FIRECRACKER_BIN`, `_KERNEL`, `_ROOTFS` | files under `/app/.testfaf/firecracker/` if present | Paths to the Firecracker binary, `vmlinux` and `rootfs.ext4`. The defaults are `bin/firecracker`, `images/vmlinux` and `images/rootfs.ext4` in that folder. |
-| `TESTFAF_CF_SANDBOX_URL`, `TESTFAF_CF_SANDBOX_TOKEN`, `TESTFAF_CF_INSTANCE`, `TESTFAF_CF_IMAGE` | *(empty)*, `standard-2`, `sandbox` | Your own Cloudflare sandbox Worker ([deploy/cloudflare/](./deploy/cloudflare/)). The URL must be `https://`, except on localhost. The token is required, and is the Worker's `SANDBOX_TOKEN`. |
+| `TESTFAF_CF_SANDBOX_URL`, `TESTFAF_CF_SANDBOX_TOKEN`, `TESTFAF_CF_INSTANCE`, `TESTFAF_CF_IMAGE` | *(empty)*, `standard-2`, `sandbox` | Your own Cloudflare sandbox Worker ([deploy/cloudflare/](./deploy/cloudflare/)). The URL must be `https://`, except on localhost, and must not redirect. The token is required, and is the Worker's `SANDBOX_TOKEN`. |
 
 ### Toolchains: extend the slim image
 
@@ -217,7 +217,7 @@ To shard across more hardware than one runner, point the Action at your own `tes
           shards: 16
 ```
 
-In local mode, `shards` defaults to the runner's CPU count, `local-port` (default `8787`) picks the loopback port, and `local-cache: false` turns off the `actions/cache` save and restore. Set `no-cache: true` to skip the shard cache altogether. Tests in local mode get all the job's environment variables, as in a plain `run` step. To narrow that to the [default list](#what-tests-can-see) plus the ones you name, set `TESTFAF_PASS_ENV` in the job's `env`. `@v0` follows the newest stable `0.x` release; pin an exact release (`@v0.1.0`) or a commit SHA if you want upgrades to be explicit (see [Releases](https://github.com/johnstryder/testfaf/releases)).
+In local mode, `shards` defaults to the runner's CPU count, `local-port` (default `8787`) picks the loopback port, and `local-cache: false` turns off the `actions/cache` save and restore. Set `no-cache: true` to skip the shard cache altogether. Tests in local mode get the job's environment variables, as in a plain `run` step, except testfaf's own two tokens. To narrow that to the [default list](#what-tests-can-see) plus the ones you name, set `TESTFAF_PASS_ENV` in the job's `env`. `@v0` follows the newest stable `0.x` release; pin an exact release (`@v0.1.0`) or a commit SHA if you want upgrades to be explicit (see [Releases](https://github.com/johnstryder/testfaf/releases)).
 
 Or run the remote CI client directly from any CI provider (GitLab CI, Buildkite, CircleCI, local terminal) against your `testfaf` server:
 
@@ -233,12 +233,12 @@ TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 
 | Backend | Best For | Setup |
 |---|---|---|
-| `cloudflare` | **More machines on demand**, scaling to zero when idle (needs Cloudflare's Workers Paid plan) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) (steps at the top of [worker.ts](./deploy/cloudflare/worker.ts)) & set `TESTFAF_CF_SANDBOX_URL` and `TESTFAF_CF_SANDBOX_TOKEN` |
+| `cloudflare` | **More machines on demand**, scaling to zero when idle (needs Cloudflare's Workers Paid plan) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) (steps at the top of [worker.ts](./deploy/cloudflare/worker.ts); building the images needs `podman`, and `bin/firecracker` and `images/vmlinux` under `.testfaf/firecracker/`) & set `TESTFAF_CF_SANDBOX_URL` and `TESTFAF_CF_SANDBOX_TOKEN` |
 | `firecracker` | **A fresh microVM per shard**, restored from a RAM snapshot (Linux with access to `/dev/kvm`) | From a checkout: `bash scripts/build-firecracker-rootfs.sh`, then add `bin/firecracker` and `images/vmlinux` under `.testfaf/firecracker/` (versions in [Requirements](#requirements)). Running through `bunx`? Set the `TESTFAF_FIRECRACKER_*` paths instead |
 | `namespace` | Local Linux PID/mount isolation | Built-in (`unshare`) |
 | `process` | Zero-setup local dev & CI | Default |
 
-**Do not run untrusted code with `process` or `namespace`.** A test there can read the files of the user running the server. Use `firecracker` or `cloudflare`; on Cloudflare, runs that reuse a warm container share its package caches. Firecracker runs with its default seccomp filters, but without its jailer, which needs root.
+**Do not run untrusted code with `process` or `namespace`.** A test there can read the files of the user running the server. Use `firecracker`. On `cloudflare`, runs reuse warm containers and share their package caches, so one run can affect the next. Firecracker runs with its default seccomp filters, but without its jailer, which needs root.
 
 ### What tests can see
 
@@ -249,7 +249,7 @@ TESTFAF_PASS_ENV=DATABASE_URL,AWS_* bunx testfaf serve
 ```
 
 - Proxy and registry settings such as `HTTPS_PROXY`, `GOPROXY` and `npm_config_registry` are not passed by default, because they can hold passwords.
-- `TESTFAF_API_TOKEN` and `TESTFAF_CF_SANDBOX_TOKEN` are never passed, even with `*`.
+- `TESTFAF_API_TOKEN` and `TESTFAF_CF_SANDBOX_TOKEN` are never passed, even with `*`. Under `process`, a test can still read them from the server's own process, so this does not protect them from untrusted code.
 - After changing the list, run once with `mode: "all"`, because `affected` runs still trust earlier green runs.
 
 ### Optional Auth & Workspace Lifecycle
