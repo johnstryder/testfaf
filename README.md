@@ -73,9 +73,9 @@ Your agent gets five tools: `upload_test`, `modify_test`, `run_test`, `send_code
 { "name": "my-app", "sourceDir": "/abs/path/to/repo" }
 // → { "workspaceId": "ws_22a3f714076a", "revisionId": "rev_d7a0…", "detected": { "kind": "bun", "testFiles": [...] } }
 
-// 2. send_code_diff: after each edit, send `git diff`; the tests it can affect run
+// 2. send_code_diff: after each edit, send `git diff`. The first one runs everything; once a run is green, only affected tests run
 { "workspaceId": "ws_22a3f714076a", "diff": "diff --git a/src/add.ts b/src/add.ts\n…" }
-// → { "revisionId": "rev_7b36…", "ok": true, "run": { "selection": { "coverage": "graph", ... }, ... } }
+// → { "revisionId": "rev_7b36…", "ok": true, "run": { "selection": { "coverage": "full", ... }, ... } }
 
 // 3. run_test: the full suite as the final gate before finishing
 { "workspaceId": "ws_22a3f714076a", "mode": "all" }
@@ -103,7 +103,7 @@ curl -s http://127.0.0.1:8787/mcp -H 'content-type: application/json' \
 | [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) | 1.17 | `firecracker` isolation. Has the fix for [CVE-2026-122192](https://github.com/firecracker-microvm/firecracker/security/advisories/GHSA-48ww-rqpp-2mgm), which 1.16.2 also has |
 | Guest kernel (`vmlinux`) | 5.18 on x86_64, built with `CONFIG_VMGENID` | `firecracker` isolation. Without it, Linux can hand [the same random numbers](https://github.com/firecracker-microvm/firecracker/blob/main/docs/snapshotting/random-for-clones.md) to microVMs restored from one snapshot |
 
-testfaf does not check the Firecracker or guest kernel version for you. Each test runner also needs its own toolchain (Node.js, Python, Go, ...) on the machine; see [SUPPORT.md](./SUPPORT.md).
+testfaf does not check the guest kernel version for you. Each test runner also needs its own toolchain (Node.js, Python, Go, ...) on the machine; see [SUPPORT.md](./SUPPORT.md).
 
 ### Run it
 
@@ -173,7 +173,7 @@ Install whatever else you need the same way (`cargo`, a JDK with `gradle` / `mav
 
 - **`process`** works with no extra flags.
 - **`namespace`** runs each shard in fresh user and PID namespaces with its own `/proc`, which Docker's default seccomp and AppArmor profiles and its masked `/proc` paths forbid. Start the container with `--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined` (rootless Podman: `--security-opt unmask=ALL`). On Ubuntu 24.04 hosts also allow unprivileged user namespaces: `sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
-- **`firecracker`** needs KVM in the container and the guest artifacts, which the image does not include. Build them on the host with `bash scripts/build-firecracker-rootfs.sh` from a checkout, put the binary at `.testfaf/firecracker/bin/firecracker` and the kernel at `.testfaf/firecracker/images/vmlinux` (see [Requirements](#requirements) for versions), then run:
+- **`firecracker`** needs KVM in the container and the guest artifacts, which the image does not include. On an x86_64 host with Bun, `gcc` (able to link statically) and `mkfs.ext4`, build the rootfs with `bash scripts/build-firecracker-rootfs.sh` from a checkout. Put the binary at `.testfaf/firecracker/bin/firecracker` and the kernel at `.testfaf/firecracker/images/vmlinux` (see [Requirements](#requirements) for versions), then run:
 
   ```bash
   docker run -d -p 127.0.0.1:8787:8787 -v testfaf-data:/data \

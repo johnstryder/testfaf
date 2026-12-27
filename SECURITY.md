@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-testfaf has not had a tagged release yet. Security fixes go to the `main` branch. Once releases start, the latest release will get fixes too.
+Security fixes go to the `main` branch and the latest release.
 
 ## Reporting a vulnerability
 

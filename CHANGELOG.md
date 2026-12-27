@@ -4,9 +4,9 @@ All notable changes to testfaf are recorded in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0]
 
-Nothing has been released or tagged yet. Everything below will ship as **0.1.0**, the version in `package.json`. It is backfilled from the git history up to 2026-12-18.
+The first release. This list is backfilled from the git history up to 2026-12-18.
 
 ### Added
 
@@ -85,4 +85,4 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - **Runs that ran no tests**: a run in which no test ran is not green. Outputs from dotnet, phpunit and Playwright in which nothing ran count no tests.
 - **CI**: test output can no longer issue GitHub Actions workflow commands, and the API token is passed through the environment.
 
-[Unreleased]: https://github.com/johnstryder/testfaf/commits/main
+[0.1.0]: https://github.com/johnstryder/testfaf/commits/v0.1.0
