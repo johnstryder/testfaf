@@ -477,12 +477,14 @@ export const ensureBaseFirecrackerSnapshot = async (
       });
       Fs.rmSync(apiSock, { force: true });
       Fs.rmSync(Path.join(buildDir, vsockRel), { force: true });
-      // Incomplete now means damaged: only finished folders get this name.
-      if (!isMade()) Fs.rmSync(snapshotDir, { recursive: true, force: true });
       try {
         Fs.renameSync(buildDir, snapshotDir);
-      } catch (err) {
-        if (!isMade()) throw err; // Else another server was first.
+      } catch {
+        // Either another server was first, or files are missing from a finished snapshot.
+        if (!isMade()) {
+          Fs.rmSync(snapshotDir, { recursive: true, force: true });
+          Fs.renameSync(buildDir, snapshotDir);
+        }
       }
 
       return { snapshotDir, vmstatePath, memPath, rootfsPath };
