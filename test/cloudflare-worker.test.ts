@@ -401,11 +401,22 @@ describe("deploy files", () => {
 });
 
 describe("client", () => {
-  const send = (cloudflareSandboxUrl: string) =>
+  const send = (cloudflareSandboxUrl: string, shardIndex = 0) =>
     executeInCloudflareSandbox(
       { cloudflareSandboxUrl, cloudflareSandboxToken: TOKEN, cloudflareInstance: "lite", cloudflareImage: "bun" } as never,
-      { rootDir: Path.join(root, "opt"), cmd: ["true"], env: {}, isolation: "cloudflare", timeoutMs: 5000 },
+      { rootDir: Path.join(root, "opt"), cmd: ["true"], env: {}, isolation: "cloudflare", timeoutMs: 5000, shardIndex },
     );
+
+  test("a shard past the last slot still runs", async () => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init: RequestInit) => worker.fetch(new Request(url, init), env)) as unknown as typeof fetch;
+    try {
+      for (const i of [1023, 1024]) expect((await send("https://worker.example", i)).exitCode).toBe(0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect([...containers.keys()].map((k) => k.split("-")[0])).toEqual(["pool", "shard"]);
+  });
 
   test("does not send the token or the code over plain http", async () => {
     const realFetch = globalThis.fetch;

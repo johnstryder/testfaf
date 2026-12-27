@@ -132,7 +132,8 @@ export const executeInCloudflareSandbox = async (
 
   const payload: CloudflareSandboxPayload = {
     shardId: crypto.randomUUID(),
-    ...(req.shardIndex !== undefined ? { slot: req.shardIndex } : {}),
+    // The Worker has slots 0 to 1023. A shard past those gets a fresh container.
+    ...(req.shardIndex !== undefined && req.shardIndex < 1024 ? { slot: req.shardIndex } : {}),
     instance: cfg.cloudflareInstance,
     image: cfg.cloudflareImage,
     cmd: req.cmd,
