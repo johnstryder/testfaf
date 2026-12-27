@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { badFile } from "./services/args.ts";
 
 export const RunnerKind = Schema.Literals([
   "bun",
@@ -179,6 +180,14 @@ export const ModifyTestResponse = Schema.Struct({
 });
 export type ModifyTestResponse = typeof ModifyTestResponse.Type;
 
+/** At most a day: a timer past 2^31 ms fires at once. */
+const TimeoutMs = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 86_400_000 }));
+const Shards = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+const Filter = Schema.String.check(
+  Schema.makeFilter((s: string) => (s.includes("\0") ? "a filter cannot have a NUL character" : undefined)),
+);
+const TestFile = Schema.String.check(Schema.makeFilter(badFile));
+
 export const RunTestRequest = Schema.Struct({
   workspaceId: Schema.String,
   /** Defaults to latest revision of the workspace. */
@@ -186,11 +195,11 @@ export const RunTestRequest = Schema.Struct({
   /** `"all"` (default), `"affected"` (only tests touched by changes), or `"files"`. */
   mode: Schema.optionalKey(RunMode),
   /** Specific test files to run (required when `mode === "files"`). */
-  files: Schema.optionalKey(Schema.Array(Schema.String)),
+  files: Schema.optionalKey(Schema.Array(TestFile)),
   /** Substring or regex test-name filter passed to the runner. */
-  filter: Schema.optionalKey(Schema.String),
+  filter: Schema.optionalKey(Filter),
   /** Number of parallel shards: min(shards ?? maxConcurrency, maxConcurrency, selected tests), where maxConcurrency defaults to the local CPU count. */
-  shards: Schema.optionalKey(Schema.Number),
+  shards: Schema.optionalKey(Shards),
   /** Explicit runner override; otherwise uses detected runner. */
   runner: Schema.optionalKey(RunnerKind),
   /** Isolation backend (`"process"` default, `"namespace"`, or `"firecracker"`). */
@@ -198,7 +207,7 @@ export const RunTestRequest = Schema.Struct({
   /** Disable content-addressed shard result cache. */
   noCache: Schema.optionalKey(Schema.Boolean),
   /** Per-shard timeout in milliseconds (default 60000). */
-  timeoutMs: Schema.optionalKey(Schema.Number),
+  timeoutMs: Schema.optionalKey(TimeoutMs),
   /**
    * Version of whatever outside the workspace the boundary tests reach, e.g. the commit SHA of
    * the app an E2E suite drives. It goes into their cache key; without it their passes are
@@ -472,13 +481,13 @@ export const SendCodeDiffRequest = Schema.Struct({
    */
   mode: Schema.optionalKey(SendCodeDiffMode),
   /** Substring or regex test-name filter passed to the runner. A filtered run never proves green. */
-  filter: Schema.optionalKey(Schema.String),
-  shards: Schema.optionalKey(Schema.Number),
+  filter: Schema.optionalKey(Filter),
+  shards: Schema.optionalKey(Shards),
   /** Runner for the new revision, kept by later edits. */
   runner: Schema.optionalKey(RunnerKind),
   isolation: Schema.optionalKey(IsolationMode),
   noCache: Schema.optionalKey(Schema.Boolean),
-  timeoutMs: Schema.optionalKey(Schema.Number),
+  timeoutMs: Schema.optionalKey(TimeoutMs),
   /** See `RunTestRequest.externalRef`. */
   externalRef: Schema.optionalKey(Schema.String),
 });
@@ -530,14 +539,14 @@ export const MutateDiffRequest = Schema.Struct({
   /** Operator groups to apply (defaults to all). */
   operators: Schema.optionalKey(Schema.Array(MutationOperator)),
   /** At most this many mutants run, spread evenly over the diff (default 200). */
-  maxMutants: Schema.optionalKey(Schema.Number),
+  maxMutants: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   /** When set (0–1), `ok` is false if the mutation score is below it. */
   minScore: Schema.optionalKey(Schema.Number),
   /** How many mutants run at once (defaults to the server's max concurrency). */
-  concurrency: Schema.optionalKey(Schema.Number),
+  concurrency: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   isolation: Schema.optionalKey(IsolationMode),
   /** Per-mutant timeout in ms (default: 4× the baseline run plus 2 s, capped at the server's timeout). */
-  timeoutMs: Schema.optionalKey(Schema.Number),
+  timeoutMs: Schema.optionalKey(TimeoutMs),
 });
 export type MutateDiffRequest = typeof MutateDiffRequest.Type;
 

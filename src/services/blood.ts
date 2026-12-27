@@ -5,6 +5,7 @@
  */
 import * as Fs from "node:fs";
 import * as Path from "node:path";
+import { optionValue } from "./args.ts";
 import type { ParsedTestCounts } from "./detector.ts";
 
 const MANIFESTS = ["workspace.blood", "package.blood"];
@@ -36,7 +37,7 @@ export const bloodCommand = (opts: {
   "--db",
   ".testfaf/blood",
   "test",
-  ...(opts.filter ? ["-k", opts.filter] : []),
+  ...(opts.filter ? optionValue("-k", "-k", opts.filter) : []),
   ...(opts.allFiles ? [] : opts.files.map((f) => `./${f.replace(/^(?:\.\/)+/, "")}`)),
 ];
 
