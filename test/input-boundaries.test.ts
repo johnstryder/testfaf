@@ -175,7 +175,7 @@ describe("patches", () => {
     expect((await server.modify({ workspaceId, patch })).status).toBe(200);
     expect((await server.run({ workspaceId })).json.ok).toBe(false);
     // Git lists a patch's files for the link check, and must not skip them either.
-    expect((await server.modify({ workspaceId, patch: linkPatch("out", "/etc") })).status).toBe(400);
+    expect((await server.modify({ workspaceId, patch: linkPatch("out", "/etc") })).json.error).toContain("outside the project");
   });
 
   test("names git quotes are read as the names they stand for", () => {
