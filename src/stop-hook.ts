@@ -38,6 +38,8 @@ interface LastCheck {
   /** Absent when the server holds no usable copy. */
   readonly workspaceId?: string;
   readonly revisionId?: string;
+  /** The server cannot see this folder, so it has no git-ignored files. */
+  readonly inline?: boolean;
 }
 
 /** Git's id of the empty tree. */
@@ -50,7 +52,8 @@ const HEALTH_TIMEOUT_MS = 3_000;
 class ApiError extends Error {}
 
 const git = (cwd: string, args: ReadonlyArray<string>, env: Record<string, string> = {}): Buffer => {
-  const res = Bun.spawnSync(["git", ...args], {
+  // A split index would put a shared part in the user's .git.
+  const res = Bun.spawnSync(["git", "-c", "core.splitIndex=false", ...args], {
     cwd,
     env: { ...process.env, ...env },
     stdout: "pipe",
@@ -90,9 +93,16 @@ const snapshotTree = (root: string, objects: string): { readonly tree: string; r
       // Git re-reads files as new as the index; a newer copy would hide an edit from that second.
       const written = Math.floor(Fs.statSync(current).mtimeMs / 1000);
       Fs.utimesSync(index, written, written);
-      // `git add` skips files marked assume-unchanged (lower-case tags), even when they did change.
-      const assumed = git(root, ["ls-files", "-v", "-z"], env).toString().split("\0").filter((l) => /^[a-z] /.test(l));
-      if (assumed.length > 0) git(root, ["update-index", "--no-assume-unchanged", "--", ...assumed.map((l) => l.slice(2))], env);
+      // `git add` skips files marked assume-unchanged (lower-case tags) or skip-worktree (S), even
+      // when they did change. An absent S file is a sparse checkout's, and stays marked.
+      const tagged = git(root, ["ls-files", "-v", "-z"], env).toString().split("\0");
+      const unmark = (flag: string, tag: RegExp) => {
+        const files = tagged.filter((l) => tag.test(l)).map((l) => l.slice(2));
+        const present = files.filter((f) => Fs.lstatSync(Path.join(root, f), { throwIfNoEntry: false }));
+        if (present.length > 0) git(root, ["update-index", flag, "--", ...present], env);
+      };
+      unmark("--no-assume-unchanged", /^[a-z] /);
+      unmark("--no-skip-worktree", /^s /i);
     }
     git(root, ["add", "-A"], env);
     return {
@@ -107,13 +117,13 @@ const snapshotTree = (root: string, objects: string): { readonly tree: string; r
 /** Folders the server links to instead of copying, so only what sits directly inside can be stale. */
 const LINKED = new Set(["node_modules", ".venv", "venv", ".pixi", "target", "build"]);
 
-/** Hash of the names, sizes and times of the files git ignores: a diff leaves them out, but tests may read them. */
+/** Hash of the names, modes, sizes and times of the files git ignores: a diff leaves them out, but tests may read them. */
 const ignoredFingerprint = (root: string): string => {
   const hash = Crypto.createHash("sha256");
   const visit = (rel: string, depth: number) => {
     const stat = Fs.lstatSync(Path.join(root, rel), { throwIfNoEntry: false });
     if (!stat) return;
-    hash.update(`${rel}\0${stat.isDirectory() && depth !== 0 ? "" : `${stat.size}:${stat.mtimeMs}`}\0`);
+    hash.update(`${rel}\0${stat.isDirectory() && depth !== 0 ? "" : `${stat.mode}:${stat.size}:${stat.mtimeMs}`}\0`);
     if (!stat.isDirectory() || depth === 0) return;
     const linked = LINKED.has(Path.basename(rel));
     for (const name of Fs.readdirSync(Path.join(root, rel)).sort()) {
@@ -127,15 +137,25 @@ const ignoredFingerprint = (root: string): string => {
   return hash.digest("hex");
 };
 
-/** The diff between two trees, or undefined when it cannot be sent as JSON text. */
+/** The diff between two trees, or undefined when it would not give the server the bytes on disk. */
 const diffTrees = (root: string, objects: string, from: string, to: string): string | undefined => {
+  const env = objectEnv(root, objects);
+  const diff = (...args: Array<string>) =>
+    git(root, ["-c", "core.quotePath=false", "diff", "--no-renames", "--no-ext-diff", ...args, from, to], env);
   try {
-    const diff = git(root, [
-      "-c", "core.quotePath=false",
-      "diff", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
-      "--src-prefix=a/", "--dst-prefix=b/", from, to,
-    ], objectEnv(root, objects));
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(diff);
+    // Line-ending settings and filters such as Git LFS store other bytes than the file has.
+    const raw = diff("--raw", "--no-abbrev", "-z").toString().split("\0");
+    const files = raw.flatMap((entry, i) => {
+      const [, mode, , id] = entry.split(" ");
+      return entry.startsWith(":") && mode?.startsWith("100") ? [{ id, path: raw[i + 1]! }] : [];
+    });
+    for (let i = 0; i < files.length; i += 500) {
+      const part = files.slice(i, i + 500);
+      const ids = git(root, ["hash-object", "--no-filters", "--", ...part.map((f) => f.path)]).toString().trim().split("\n");
+      if (part.some((f, k) => f.id !== ids[k])) return undefined;
+    }
+    const patch = diff("--binary", "--full-index", "--no-color", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(patch);
   } catch {
     return undefined;
   }
@@ -228,6 +248,8 @@ export const runStopHook = async (
     // Port 8787 is also another tool's default, so make sure it is testfaf before sending code.
     if (((await res.json()) as { service?: string } | null)?.service !== "testfaf") return undefined;
   } catch (err) {
+    // Without a server no full upload comes by to empty this.
+    Fs.rmSync(objects, { recursive: true, force: true });
     if ((err as Error).name !== "TimeoutError") return undefined;
     return { systemMessage: `testfaf: tests were not checked, ${baseUrl} did not answer in time.` };
   }
@@ -242,28 +264,33 @@ export const runStopHook = async (
   const ignored = ignoredFingerprint(root);
   if (last?.tree === tree) {
     if (last.verdict !== "red") return undefined;
-    // Claude was already sent back for this exact code. Within that turn it runs again only if
-    // something git ignores changed, such as an install that may have fixed it.
-    if (!input.stop_hook_active || last.ignored === ignored) {
+    // Something git ignores, such as an install, may have fixed it. If not, this exact code
+    // already sent Claude back once, so the user is told and Claude is not blocked again.
+    if (last.ignored === ignored) {
       return { systemMessage: `${last.summary} (Not run again: the code has not changed since.)` };
     }
   }
+  const blockedBefore = last?.tree === tree;
+
   const dropWorkspace = (id: string) =>
     call("DELETE", `/v0/workspaces/${encodeURIComponent(id)}`, undefined, AbortSignal.timeout(5_000)).catch(() => undefined);
-  const saveCheck = (check: Omit<LastCheck, "tree" | "ignored">) =>
+  const saveCheck = (check: Omit<LastCheck, "tree" | "ignored">) => {
     save(checkFile, JSON.stringify({ tree, ignored, ...check } satisfies LastCheck));
+    // From here on the last check says what is new; going back to the first snapshot is a change.
+    save(startFile, "");
+  };
 
   if (submodules) {
     // A diff names a submodule's commit but not its files, so a result could be about old ones.
     if (last?.workspaceId) await dropWorkspace(last.workspaceId);
-    const summary = "testfaf: tests were not checked, projects with git submodules are not supported.";
+    const summary = "testfaf: tests were not checked, git submodules and nested repositories are not supported.";
     saveCheck({ verdict: "none", summary });
     return { systemMessage: summary };
   }
 
   const sendDiff = async (from: string, workspaceId: string, baseRevisionId: string, mode: "affected" | "all") => {
     const diff = diffTrees(root, objects, from, tree);
-    if (!diff) throw new ApiError("the changes could not be written as a UTF-8 diff");
+    if (!diff) throw new ApiError("git cannot send these files unchanged (line endings, filters or encoding).");
     return (await call<SendCodeDiffResponse>("POST", "/v0/send_code_diff", { workspaceId, baseRevisionId, diff, mode })).run;
   };
 
@@ -297,6 +324,7 @@ export const runStopHook = async (
         if (err instanceof ApiError) return undefined;
         throw err;
       });
+      if (run) inline = last.inline ?? false;
     }
     if (!run) {
       run = await uploadAll();
@@ -305,7 +333,7 @@ export const runStopHook = async (
       Fs.rmSync(objects, { recursive: true, force: true });
     }
 
-    if (snapshotTree(root, objects).tree !== tree || ignoredFingerprint(root) !== ignored) {
+    if (snapshotTree(root, objects).tree !== tree) {
       // Another process edited the checkout, so this result is not about the current code.
       await dropWorkspace(run.workspaceId);
       Fs.rmSync(checkFile, { force: true });
@@ -314,15 +342,22 @@ export const runStopHook = async (
 
     const red = run.shards.filter((s) => !s.ok);
     const noTests = run.totalTestsInRepo === 0 && run.shards.length === 0;
-    const timedOut = red.length > 0 && red.every((s) => s.flakeStatus === "timeout");
+    const timedOut = red.filter((s) => s.flakeStatus === "timeout");
+    // Exit 127 with testfaf's own message: the server lacks the test tool, which no edit can fix.
+    const noTool = red.filter((s) => s.exitCode === 127 && /not (found|installed)/i.test(s.stderr));
+    const noResult = red.length > 0 && red.every((s) => timedOut.includes(s) || noTool.includes(s));
+    const names = (shards: typeof red) => shards.flatMap((s) => s.files).slice(0, 5).join(", ");
     const summary = noTests
       ? "testfaf: found no tests, so nothing was checked."
-      : timedOut
-        ? `testfaf: no result for the current code, tests timed out: ${red.flatMap((s) => s.files).slice(0, 5).join(", ")}.`
-        : `${describe(run)}${inline ? " The server got a copy without git-ignored files, such as installed packages." : ""}`;
-    const verdict = run.ok ? "green" : noTests || timedOut ? "none" : "red";
-    saveCheck({ verdict, summary, workspaceId: run.workspaceId, revisionId: run.revisionId });
-    if (verdict !== "red" || input.stop_hook_active) return { systemMessage: summary };
+      : [
+          noResult ? "testfaf: no full result for the current code." : describe(run),
+          ...(timedOut.length > 0 ? [`Timed out: ${names(timedOut)}.`] : []),
+          ...(noTool.length > 0 ? [`The server lacks a test tool: ${noTool[0]!.stderr.trim().slice(0, 200)}`] : []),
+          ...(inline ? ["The server got a copy without git-ignored files, such as installed packages."] : []),
+        ].join(" ");
+    const verdict = run.ok ? "green" : noTests || noResult ? "none" : "red";
+    saveCheck({ verdict, summary, workspaceId: run.workspaceId, revisionId: run.revisionId, inline });
+    if (verdict !== "red" || blockedBefore || input.stop_hook_active) return { systemMessage: summary };
     return {
       decision: "block",
       reason: `${summary}\nFix the code, or tell the user plainly that the tests do not pass. Do not say they pass.`,

@@ -231,9 +231,59 @@ describe("stop hook", () => {
     expect(calls).toEqual([]);
   });
 
+  test("checks code that went back to the red start of the session", async () => {
+    fn("add", "-");
+    await start();
+    fn("add", "+");
+    expect((await hook())?.systemMessage).toContain("green");
+    fn("add", "-");
+    expect((await hook())?.decision).toBe("block");
+  });
+
+  test("checks edits to files hidden with skip-worktree or assume-unchanged", async () => {
+    await start();
+    git("update-index", "--skip-worktree", "src/add.ts");
+    git("update-index", "--assume-unchanged", "src/mul.ts");
+    fn("add", "-");
+    fn("mul", "+");
+    expect((await hook())?.reason).toContain("0 passed, 2 failed");
+  });
+
+  test("does not block when the server only lacks the test tool or timed out", async () => {
+    await start();
+    fn("add", "-");
+    let shard: object = { exitCode: 127, stderr: "[testfaf] cmake is not installed" };
+    intercept = async (path, req) => {
+      if (path !== "/v0/run_test" && path !== "/v0/send_code_diff") return undefined;
+      const body = await (await app.handler(req)).json();
+      const run = body.run ?? body;
+      run.shards = run.shards.map((s: { ok: boolean }) => (s.ok ? s : { ...s, ...shard }));
+      return Response.json(body);
+    };
+    const noTool = await hook();
+    expect(noTool?.decision).toBeUndefined();
+    expect(noTool?.systemMessage).toContain("cmake is not installed");
+    shard = { flakeStatus: "timeout" };
+    write("notes.txt", "hi\n");
+    const timeout = await hook();
+    expect(timeout?.decision).toBeUndefined();
+    expect(timeout?.systemMessage).toContain("Timed out: test/add.test.ts.");
+  });
+
+  test("does not vouch for files git stores with other bytes", async () => {
+    await start();
+    write(".gitattributes", "*.txt text eol=lf\n");
+    write("crlf.txt", "a\r\n");
+    intercept = async (path, req) =>
+      path === "/v0/upload_test" && (await req.clone().text()).includes('"sourceDir"')
+        ? new Response("{}", { status: 400 })
+        : undefined;
+    expect((await hook())?.systemMessage).toContain("git cannot send these files unchanged");
+  });
+
   test("says that submodules are not checked", async () => {
     git("-c", "protocol.file.allow=always", "submodule", "add", "-q", repo, "sub");
-    expect((await hook())?.systemMessage).toContain("submodules are not supported");
+    expect((await hook())?.systemMessage).toContain("git submodules and nested repositories are not supported");
     expect(calls).toEqual([]);
   });
 

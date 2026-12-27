@@ -27,7 +27,7 @@ If the server sets `TESTFAF_API_TOKEN`, add the token as a header: `"headers": {
 **No MCP? Use the CLI.** It is an equal way to run the tests, and exits `1` when they are red:
 
 - `bunx testfaf run .` tests this folder on this machine, with its installed packages. It needs no server.
-- `bunx testfaf ci . --url http://127.0.0.1:8787` sends the files git does not ignore to a running server. Add `--json` for the full result: its `run` has the same fields as `run_test`.
+- `bunx testfaf ci . --url http://127.0.0.1:8787` sends the files git does not ignore to a running server, except binary files, links and files over 2 MB. Add `--json` for the full result: its `run` has the same fields as `run_test`.
 
 Both run the full suite, and tests that already passed on the same content come from the cache.
 
