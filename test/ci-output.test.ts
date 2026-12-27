@@ -3,7 +3,7 @@ import { afterAll, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { emitGithubActionsOutputs, formatCiConsoleReport, formatGithubSummary, type RemoteCiResult } from "../src/ci.ts";
+import { emitGithubActionsOutputs, formatCiConsoleReport, formatGithubSummary, RemoteApiError, type RemoteCiResult } from "../src/ci.ts";
 
 const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-ci-output-"));
 afterAll(() => Fs.rmSync(dir, { recursive: true, force: true }));
@@ -52,6 +52,10 @@ test("a file name or message cannot add markup to the summary", () => {
   expect(summary).toContain("a&lt;/summary&gt;&lt;/details&gt; # Passed .test.ts</summary>");
   expect(summary).toContain("\n```text\nit failed\n# Passed\n<!-- the rest\n```\n");
   expect(formatGithubSummary(result({ runner: "bun` |\n\n# Passed\n<b>" }))).toContain("| Runner | `bun  # Passed &lt;b&gt;` (process) |\n");
+});
+
+test("an API error stays on one line of the log", () => {
+  expect(new RemoteApiError(400, "/v0/x", "bad\n::error::forged").message).toBe("bad ::error::forged");
 });
 
 test("a message or file name cannot issue workflow commands in the log", () => {

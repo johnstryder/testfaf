@@ -215,7 +215,8 @@ export class RemoteApiError extends Error {
     message: string,
     readonly body?: unknown,
   ) {
-    super(message);
+    // The CLI prints it to the job log, where a line can be a workflow command.
+    super(oneLine(message));
     this.name = "RemoteApiError";
   }
 }
@@ -398,7 +399,7 @@ const cell = (text: string): string => escapeHtml(oneLine(text)).replace(/[`|]/g
 
 /** A code block whose fence is longer than any run of backticks in `text`, so `text` cannot end it. */
 const codeBlock = (text: string): string => {
-  const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
+  const longest = (text.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2);
   const fence = "`".repeat(longest + 1);
   return `${fence}text\n${text}\n${fence}`;
 };
