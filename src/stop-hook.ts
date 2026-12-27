@@ -70,7 +70,12 @@ const snapshotTree = (root: string): string => {
     const index = Path.join(dir, "index");
     const current = Path.resolve(root, git(root, ["rev-parse", "--git-path", "index"]).toString().trim());
     // Starting from the real index, git only reads the files that changed.
-    if (Fs.existsSync(current)) Fs.copyFileSync(current, index);
+    if (Fs.existsSync(current)) {
+      Fs.copyFileSync(current, index);
+      // Git re-reads files as new as the index; a newer copy would hide an edit from that second.
+      const written = Math.floor(Fs.statSync(current).mtimeMs / 1000);
+      Fs.utimesSync(index, written, written);
+    }
     git(root, ["add", "-A"], { GIT_INDEX_FILE: index });
     return git(root, ["write-tree"], { GIT_INDEX_FILE: index }).toString().trim();
   } finally {

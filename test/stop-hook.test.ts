@@ -137,6 +137,19 @@ describe("stop hook", () => {
     expect(git("status", "--porcelain")).toBe(before);
   });
 
+  test("sees a same-length edit made in the same second as the commit", async () => {
+    const second = Math.floor(Date.now() / 1000) - 3600;
+    const file = Path.join(repo, "src/add.ts");
+    git("config", "core.trustctime", "false");
+    Fs.utimesSync(file, second, second);
+    git("add", "-A");
+    Fs.utimesSync(Path.join(repo, ".git/index"), second, second);
+    await start();
+    fn("add", "-");
+    Fs.utimesSync(file, second, second);
+    expect((await hook())?.decision).toBe("block");
+  });
+
   test("does nothing when the session changed nothing, even in a dirty checkout", async () => {
     fn("add", "-");
     await start();
