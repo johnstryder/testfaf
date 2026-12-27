@@ -101,6 +101,9 @@ if (command === "ci") {
     }
     process.exit(1);
   }
+} else if (command === "stop-hook") {
+  const { stopHookMain } = await import("./stop-hook.ts");
+  await stopHookMain();
 } else if (command === "serve") {
   const [Effect, Layer, { defaultTestfafConfig }, { makeServerLayer }] = await Promise.all([
     import("effect/Effect"),
@@ -193,6 +196,7 @@ if (command === "ci") {
         passed: run.passed,
         failed: run.failed,
         skipped: run.skipped,
+        ...(run.failedTests && run.failedTests.length > 0 ? { failedTests: run.failedTests } : {}),
         shards: run.shards.length,
         cachedShards: run.cachedShards,
         wallTimeMs: run.wallTimeMs,
@@ -206,6 +210,9 @@ if (command === "ci") {
       2,
     ),
   );
+  for (const shard of run.shards) {
+    if (!shard.ok) console.error(`\n--- failed: ${shard.files.join(", ")} ---\n${(shard.stderr.trim() || shard.stdout.trim()).slice(-4000)}`);
+  }
   if (!run.ok) process.exit(1);
 } else {
   console.log(`testfaf v0 — fast, sharded, snapshot-cached test API & MCP
@@ -215,5 +222,6 @@ Commands:
   testfaf serve [--host 127.0.0.1] [--port 8787] [--data-dir <path>]
   testfaf upload <dir> [--runner <kind>]
   testfaf run <dir> [--shards N] [--runner <kind>] [--no-cache] [--filter <pat>]
+  testfaf stop-hook   (Claude Code hook: reads the hook JSON on stdin, blocks once when the current code is red)
 `);
 }

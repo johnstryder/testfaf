@@ -1,13 +1,13 @@
 ---
 name: testfaf
-description: Run a repo's tests through the testfaf MCP server, affected tests first and the full suite last. Use when changing code, fixing a bug, writing a regression test, or checking a branch before a pull request, if the testfaf tools are connected.
+description: Run a repo's tests with testfaf (MCP or CLI), affected tests first and the full suite last. Use when changing code, fixing a bug, writing a regression test, or checking a branch before a pull request, if the testfaf tools are connected or the `testfaf` command runs.
 ---
 
 # Test changes with testfaf
 
 testfaf snapshots a repo once, then runs the tests each diff can affect.
 
-If the testfaf tools are missing, the server is not running. Ask the user to start it with `bunx testfaf serve` (needs Bun 1.3+), which listens on `http://127.0.0.1:8787/mcp`.
+If the testfaf tools are missing, use the CLI (needs Bun 1.3+). It is an equal way to run the tests: `bunx testfaf run .` runs the full suite on this machine without a server, exits 1 when red, and prints the failures. Use it in place of steps 1 to 4: fix the code until it exits 0, then tell the user the pass and fail counts it printed. For the MCP tools, ask the user to start `bunx testfaf serve`, which listens on `http://127.0.0.1:8787/mcp`.
 
 ## 1. Upload once
 
@@ -34,5 +34,7 @@ Fix the code and repeat until `ok` is true.
 1. Call `run_test` with `mode: "all"`. This is the gate; an `affected` pass is not.
 2. For JS/TS changes, call `mutate_diff`. Each surviving mutant is a change no test notices. Add the missing assertions.
 3. Tell the user the final `revisionId`, the pass and fail counts, and any flaky tests or integrity notes.
+
+In Claude Code, the plugin's Stop hook also tests the current code when you finish, and sends you back once if it is red. Fix the code, or say plainly that the tests fail.
 
 Never skip, delete or loosen a test, or mock the code under test, to turn a run green.
