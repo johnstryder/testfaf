@@ -55,8 +55,7 @@ RUN bun install --frozen-lockfile && \
 RUN install -d -o shard -g shard /ms-playwright; \
     setpriv --reuid=shard --regid=shard --clear-groups env HOME=/home/shard \
       bun run bench/run-language-benchmarks.ts --files 2 --shards 2 --work-dir /tmp/warm > /tmp/warm.json || true; \
-    head -c 6000 /tmp/warm.json; rm -rf /tmp/warm /tmp/warm.json; \
-    chown -R root:root /ms-playwright
+    head -c 6000 /tmp/warm.json; rm -rf /tmp/warm /tmp/warm.json
 
 # Firecracker guest rootfs (Alpine + bun + vsock init), built against this image's bun.
 # The script skips its own download when this file is there. SHA-256 from the .sha256 file next to it.
