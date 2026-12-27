@@ -393,6 +393,9 @@ const oneLine = (text: string): string => text.replace(/[\r\n]+/g, " ");
 const escapeHtml = (text: string): string =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+/** A server's value in a table: one line, with nothing that ends the cell or its code span. */
+const cell = (text: string): string => escapeHtml(oneLine(text)).replace(/[`|]/g, "");
+
 /** A code block whose fence is longer than any run of backticks in `text`, so `text` cannot end it. */
 const codeBlock = (text: string): string => {
   const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
@@ -412,7 +415,7 @@ export const formatGithubSummary = (result: RemoteCiResult): string => {
     "",
     `| Metric | Value |`,
     `| --- | --- |`,
-    `| Runner | \`${run.runner}\` (${run.isolation}) |`,
+    `| Runner | \`${cell(run.runner)}\` (${cell(run.isolation)}) |`,
     `| Tests | **${run.passed} passed**, ${run.failed} failed, ${run.skipped} skipped |`,
     `| Shards | ${run.shards.length} total (${run.cachedShards} cached, ${run.executedShards} executed) |`,
     `| Wall time | **${formatMs(run.wallTimeMs)}** (summed ${formatMs(run.summedShardMs)}, ${speedup}) |`,
@@ -420,7 +423,7 @@ export const formatGithubSummary = (result: RemoteCiResult): string => {
   ];
 
   if (run.message) {
-    lines.push("", ...run.message.split(/\r\n?|\n/).map((line) => `> ${escapeHtml(line)}`));
+    lines.push("", codeBlock(run.message));
   }
 
   const failingShards = run.shards.filter((s) => !s.ok);
@@ -499,7 +502,7 @@ export const emitGithubActionsOutputs = (
 };
 
 /**
- * Raw test output, kept from being read as workflow commands under GitHub Actions: a test that
+ * Text from tests or the server, kept from being read as workflow commands under GitHub Actions: a test that
  * prints `::error::` or `::add-mask::` must not create annotations or change the job.
  */
 const rawOutput = (text: string, env: Record<string, string | undefined>): string => {
@@ -532,8 +535,9 @@ export const formatCiConsoleReport = (
     if (shard.ok) continue;
     lines.push(
       `\n--- shard ${shard.shardIndex + 1}/${shard.shardCount} (exit ${shard.exitCode}) [${shard.files.join(", ")}] ---`,
-      rawOutput(shardLogSnippet(shard), env),
+      shardLogSnippet(shard),
     );
   }
-  return lines.join("\n");
+  // All of it: the message and the file names come from the server and the project too.
+  return rawOutput(lines.join("\n"), env);
 };

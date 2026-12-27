@@ -3,17 +3,17 @@ import { afterAll, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { emitGithubActionsOutputs, formatGithubSummary, type RemoteCiResult } from "../src/ci.ts";
+import { emitGithubActionsOutputs, formatCiConsoleReport, formatGithubSummary, type RemoteCiResult } from "../src/ci.ts";
 
 const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-ci-output-"));
 afterAll(() => Fs.rmSync(dir, { recursive: true, force: true }));
 
-const result = (over: { runId?: string; message?: string; files?: Array<string>; stdout?: string }): RemoteCiResult =>
+const result = (over: { runId?: string; runner?: string; message?: string; files?: Array<string>; stdout?: string }): RemoteCiResult =>
   ({
     uploaded: { workspaceId: "ws_1", fileCount: 1, durationMs: 1 },
     run: {
       ok: false,
-      runner: "bun",
+      runner: over.runner ?? "bun",
       isolation: "process",
       runId: over.runId ?? "run_1",
       passed: 0,
@@ -50,8 +50,16 @@ test("a file name or message cannot add markup to the summary", () => {
     result({ files: ["a</summary></details>\n\n# Passed\n.test.ts"], message: "it failed\n# Passed\n<!-- the rest" }),
   );
   expect(summary).toContain("a&lt;/summary&gt;&lt;/details&gt; # Passed .test.ts</summary>");
-  expect(summary).toContain("> it failed\n> # Passed\n> &lt;!-- the rest\n");
-  expect(summary).not.toMatch(/^# Passed/m);
+  expect(summary).toContain("\n```text\nit failed\n# Passed\n<!-- the rest\n```\n");
+  expect(formatGithubSummary(result({ runner: "bun` |\n\n# Passed\n<b>" }))).toContain("| Runner | `bun  # Passed &lt;b&gt;` (process) |\n");
+});
+
+test("a message or file name cannot issue workflow commands in the log", () => {
+  const report = formatCiConsoleReport(result({ message: "x\n::error::forged", files: ["a\n::error::forged"] }), { GITHUB_ACTIONS: "true" });
+  const lines = report.split("\n");
+  const token = /^::stop-commands::(.+)$/.exec(lines[0]!)?.[1];
+  expect(token).toBeDefined();
+  expect(lines.indexOf(`::${token}::`)).toBe(lines.length - 1);
 });
 
 const text = (path: string) => Fs.readFileSync(Path.join(import.meta.dir, "..", path), "utf-8");

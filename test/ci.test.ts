@@ -349,7 +349,7 @@ describe("GitHub Actions outputs & CLI zero-dependency execution", () => {
     expect(stop).toBeDefined();
     const start = report.indexOf(`::stop-commands::${stop}`);
     const resume = report.indexOf(`\n::${stop}::`);
-    expect(start).toBeGreaterThan(0);
+    expect(start).toBe(0);
     expect(report.indexOf("::error title=x::y")).toBeGreaterThan(start);
     expect(report.indexOf("::error title=x::y")).toBeLessThan(resume);
     expect(formatCiConsoleReport(failedResult, { GITHUB_ACTIONS: "true" })).not.toContain(`::stop-commands::${stop}`);
