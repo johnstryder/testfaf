@@ -12,11 +12,11 @@ export interface TestfafConfigData {
   readonly maxConcurrency: number;
   readonly defaultIsolation: IsolationMode;
   readonly defaultTimeoutMs: number;
+  /** Extra environment variables tests get: names, prefixes such as `AWS_*`, or `*` for all. */
+  readonly passEnv: ReadonlyArray<string>;
   readonly apiToken: string;
   /** Browser origins allowed to call /mcp besides loopback ("*" allows any). */
   readonly mcpAllowedOrigins: ReadonlyArray<string>;
-  /** Extra environment variables tests get: names, prefixes such as `AWS_*`, or `*` for all. */
-  readonly passEnv: ReadonlyArray<string>;
   readonly maxInlineFileBytes: number;
   readonly firecrackerBin: string;
   readonly firecrackerKernelPath: string;
@@ -84,18 +84,18 @@ export const defaultTestfafConfig = (
     defaultTimeoutMs:
       overrides?.defaultTimeoutMs ??
       Number(process.env.TESTFAF_TIMEOUT_MS ?? "60000"),
+    passEnv:
+      overrides?.passEnv ??
+      (process.env.TESTFAF_PASS_ENV ?? "")
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean),
     apiToken: overrides?.apiToken ?? process.env.TESTFAF_API_TOKEN ?? "",
     mcpAllowedOrigins:
       overrides?.mcpAllowedOrigins ??
       (process.env.TESTFAF_MCP_ALLOWED_ORIGINS ?? "")
         .split(",")
         .map((o) => o.trim())
-        .filter(Boolean),
-    passEnv:
-      overrides?.passEnv ??
-      (process.env.TESTFAF_PASS_ENV ?? "")
-        .split(",")
-        .map((v) => v.trim())
         .filter(Boolean),
     maxInlineFileBytes:
       overrides?.maxInlineFileBytes ??
