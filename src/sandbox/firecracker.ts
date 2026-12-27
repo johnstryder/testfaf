@@ -423,6 +423,12 @@ export const ensureBaseFirecrackerSnapshot = async (
     // Renamed when complete, so that no other server on this data folder sees half a snapshot.
     const parent = Path.dirname(snapshotDir);
     Fs.mkdirSync(parent, { recursive: true });
+    // Left by a server that was killed in this function. Each can hold the VM's whole memory.
+    for (const name of Fs.readdirSync(parent).filter((n) => n.startsWith("new-"))) {
+      const old = Path.join(parent, name);
+      const age = Date.now() - (Fs.statSync(old, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
+      if (age > 3_600_000) Fs.rmSync(old, { recursive: true, force: true });
+    }
     const buildDir = Fs.mkdtempSync(Path.join(parent, "new-"));
     const apiSock = Path.join(buildDir, "create-api.sock");
     const vsockRel = "vsock.sock";
@@ -471,6 +477,8 @@ export const ensureBaseFirecrackerSnapshot = async (
       });
       Fs.rmSync(apiSock, { force: true });
       Fs.rmSync(Path.join(buildDir, vsockRel), { force: true });
+      // Incomplete now means damaged: only finished folders get this name.
+      if (!isMade()) Fs.rmSync(snapshotDir, { recursive: true, force: true });
       try {
         Fs.renameSync(buildDir, snapshotDir);
       } catch (err) {

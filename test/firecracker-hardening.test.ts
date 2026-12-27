@@ -175,6 +175,18 @@ describe("Firecracker host side (no KVM needed)", () => {
     expect(Fs.readdirSync(snapshotDir).sort()).toEqual(["mem.snap", "vmstate.snap"]);
   });
 
+  test("a damaged snapshot is made again, and old leftovers are deleted", async () => {
+    const fake = fakeFirecracker();
+    const { snapshotDir, memPath } = await Fc.ensureBaseFirecrackerSnapshot(fake.cfg);
+    Fs.rmSync(memPath);
+    const leftover = Path.join(Path.dirname(snapshotDir), "new-killed");
+    Fs.mkdirSync(leftover);
+    Fs.utimesSync(leftover, 1_700_000_000, 1_700_000_000);
+    await Fc.ensureBaseFirecrackerSnapshot(fake.cfg);
+    expect(Fs.existsSync(memPath)).toBe(true);
+    expect(Fs.existsSync(leftover)).toBe(false);
+  });
+
   test("a rootfs with the old init is refused with the rebuild command", async () => {
     const fake = fakeFirecracker({ ready: "TESTFAF_GUEST_READY" });
     await expect(fake.run()).rejects.toThrow(/build-firecracker-rootfs\.sh/);
