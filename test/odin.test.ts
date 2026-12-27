@@ -116,7 +116,7 @@ echo "Finished 2 tests in 1ms. All tests were successful." >&2
       if (before.LOG === undefined) delete process.env.LOG;
       else process.env.LOG = before.LOG;
     });
-    const web = makeWebHandler({ dataDir: project({}), maxConcurrency: 4 });
+    const web = makeWebHandler({ passEnv: ["LOG"], dataDir: project({}), maxConcurrency: 4 });
     cleanups.push(() => web.dispose());
     const post = async (path: string, body: unknown) =>
       (await (
