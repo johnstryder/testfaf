@@ -58,7 +58,7 @@ testfaf used `process` isolation and 20 shards. Medians of 3 runs, after one sto
 ## Cloudflare Containers (2026-12-16)
 
 Same 11-language suite (16 files, 4 shards, `process` isolation) run inside one Cloudflare Container
-(4 vCPU) via `deploy/cloudflare` (`POST /v0/bench`).
+(4 vCPU) via `deploy/cloudflare`.
 
 | Suite | Serial | 4-shard | Speedup | Warm cache |
 |---|---|---|---|---|

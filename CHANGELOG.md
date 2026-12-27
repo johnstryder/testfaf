@@ -29,7 +29,7 @@ The first release.
 - Optional bearer auth on `/v0/*` and `/mcp` via `TESTFAF_API_TOKEN`.
 - Workspace management (`GET /v0/workspaces`, `GET /v0/workspaces/:id`, `DELETE /v0/workspaces/:id`) and workspace garbage collection.
 - An import-graph cache, and a CI workflow that type-checks and tests every push and pull request.
-- Cloudflare: the 11-language benchmark on Cloudflare Containers (`POST /v0/bench`, `GET /v0/bench/:id`), Firecracker microVMs inside Cloudflare Containers, and shards pinned to warm container slots.
+- Cloudflare: Firecracker microVMs inside Cloudflare Containers, and shards pinned to warm container slots.
 - `testfaf ci` command and a GitHub Action (`action.yml`) that upload a checked-out working tree to your own testfaf server (or, with no `url`, to one the Action starts inside the runner), run it across shards, and write Job Summaries and failure annotations.
 - `send_code_diff` (`POST /v0/send_code_diff` and an MCP tool): applies a unified diff onto a new revision and runs the tests it can affect, in one call. ([#13](https://github.com/johnstryder/testfaf/pull/13))
 - `mutate_diff` (`POST /v0/mutate_diff` and an MCP tool): mutates only the JS/TS lines a revision changed, runs the suite against each mutant, and returns the mutation score and the mutants that survived. ([#44](https://github.com/johnstryder/testfaf/pull/44))
@@ -63,6 +63,18 @@ The first release.
 - The README and `AGENTS.md` set out the boundary between open-source testfaf and the separate hosted testfaf.dev. ([#10](https://github.com/johnstryder/testfaf/pull/10))
 - Cloudflare: each shard now takes one container exec, and an optional small Bun-only image (`TESTFAF_CF_IMAGE=bun`) cuts cold starts.
 - A runner that is not installed fails its shard with exit code 127 instead of failing the request with a 500. ([#15](https://github.com/johnstryder/testfaf/pull/15))
+
+### Security
+
+If you ran testfaf from a checkout before 0.1.0, these can need a change on your side:
+
+- A server without a token refuses requests from web pages on other sites, and requests to a `Host` name it does not know. A web page could run code through `/v0` before. To reach such a server by name, set `TESTFAF_ALLOWED_HOSTS` or use a token. ([#162](https://github.com/johnstryder/testfaf/pull/162))
+- A server that listens beyond its own machine, as in Docker, refuses `sourceDir` unless the folder is inside `TESTFAF_SOURCE_ROOTS`, and refuses local paths in `gitUrl`. Patches with links that lead outside the project are refused, and such links are removed from cloned repos. A refused path, patch or URL now gets a 400 that says why. ([#163](https://github.com/johnstryder/testfaf/pull/163))
+- Under `process` and `namespace` isolation, tests no longer get the server's whole environment. Name the extra variables they need in `TESTFAF_PASS_ENV`. The GitHub Action's local mode still passes everything. ([#166](https://github.com/johnstryder/testfaf/pull/166))
+- Firecracker: rebuild `rootfs.ext4` with `bash scripts/build-firecracker-rootfs.sh`. Firecracker 1.16.2+ (1.16 line) or 1.17.0+ is now required. Its seccomp filters are on, and a test can no longer report a false result through the guest runner's socket. ([#168](https://github.com/johnstryder/testfaf/pull/168))
+- Run requests refuse file names outside the workspace or starting with `-`, numbers below 1, and timeouts above one day. ([#169](https://github.com/johnstryder/testfaf/pull/169))
+- `testfaf ci`: text from tests or the server can no longer set step outputs or break out of the job summary. The GitHub Action uses a fixed Bun version, 1.5.0. ([#170](https://github.com/johnstryder/testfaf/pull/170))
+- Cloudflare: the Worker needs `SANDBOX_TOKEN`, runs tests as a non-root user, cleans warm slots between runs, and no longer has `/v0/bench`. `TESTFAF_CF_SANDBOX_URL` must be `https://`, except on localhost. Push the images again when you update. ([#171](https://github.com/johnstryder/testfaf/pull/171))
 
 ### Fixed
 

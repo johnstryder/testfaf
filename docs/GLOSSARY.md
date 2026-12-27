@@ -92,7 +92,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 
 | Term | Status | Meaning |
 |---|---|---|
-| **Worker** | main | HTTP front door: `GET /health`, `POST /v0/exec` (one shard), `POST /v0/bench` + `GET /v0/bench/:runId` (the 11-language bench in one container). Bearer auth via `SANDBOX_TOKEN`. |
+| **Worker** | main | HTTP front door: `GET /health` and `POST /v0/exec` (one shard). Bearer auth via `SANDBOX_TOKEN`, which is required. |
 | **`Sandbox` Durable Object** | main | One per container. Owns the container's lifecycle and runs shards in it. |
 | **slot** / **pool id** | main | `shardIndex` is sent as `slot`, and the Durable Object name `pool-<image>-<instance>-<slot>` pins each shard to the **same warm container** every run. With no slot, a one-off `shard-<id>` is used. |
 | **instance** (`TESTFAF_CF_INSTANCE`) | main | Container size: `lite`, `basic`, `standard-1`…`4`. The default is `standard-2`, which the config comment describes as 1 vCPU. The Worker's own default is `standard-4`. |
