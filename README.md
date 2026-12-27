@@ -100,7 +100,7 @@ curl -s http://127.0.0.1:8787/mcp -H 'content-type: application/json' \
 | [Bun](https://bun.sh) | 1.3 | Everything, except the Docker image, which includes it |
 | `git` | any recent version | `patch` / `diff` edits, `gitUrl` uploads, and for `testfaf ci` to respect `.gitignore` |
 | Linux with `unshare` | - | `namespace` isolation |
-| [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) | 1.17 | `firecracker` isolation. Has the fix for [CVE-2026-122192](https://github.com/firecracker-microvm/firecracker/security/advisories/GHSA-48ww-rqpp-2mgm), which 1.16.2 also has |
+| [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) | 1.17, or 1.16.2 on the 1.16 line | `firecracker` isolation. Older versions lack the fix for [CVE-2026-122192](https://github.com/firecracker-microvm/firecracker/security/advisories/GHSA-48ww-rqpp-2mgm) |
 | Guest kernel (`vmlinux`) | 5.18 on x86_64, built with `CONFIG_VMGENID` | `firecracker` isolation. Without it, Linux can hand [the same random numbers](https://github.com/firecracker-microvm/firecracker/blob/main/docs/snapshotting/random-for-clones.md) to microVMs restored from one snapshot |
 
 testfaf does not check the guest kernel version for you. Each test runner also needs its own toolchain (Node.js, Python, Go, ...) on the machine; see [SUPPORT.md](./SUPPORT.md).
@@ -173,7 +173,7 @@ Install whatever else you need the same way (`cargo`, a JDK with `gradle` / `mav
 
 - **`process`** works with no extra flags.
 - **`namespace`** runs each shard in fresh user and PID namespaces with its own `/proc`, which Docker's default seccomp and AppArmor profiles and its masked `/proc` paths forbid. Start the container with `--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined` (rootless Podman: `--security-opt unmask=ALL`). On Ubuntu 24.04 hosts also allow unprivileged user namespaces: `sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
-- **`firecracker`** needs KVM in the container and the guest artifacts, which the image does not include. On an x86_64 host with Bun, `gcc` (able to link statically) and `mkfs.ext4`, build the rootfs with `bash scripts/build-firecracker-rootfs.sh` from a checkout. Put the binary at `.testfaf/firecracker/bin/firecracker` and the kernel at `.testfaf/firecracker/images/vmlinux` (see [Requirements](#requirements) for versions), then run:
+- **`firecracker`** needs KVM in the container and the guest artifacts, which the image does not include. On an x86_64 host with Bun, `curl`, `gcc` (able to link statically) and `mkfs.ext4`, build the rootfs with `bash scripts/build-firecracker-rootfs.sh` from a checkout. Put the binary at `.testfaf/firecracker/bin/firecracker` and the kernel at `.testfaf/firecracker/images/vmlinux` (see [Requirements](#requirements) for versions), then run:
 
   ```bash
   docker run -d -p 127.0.0.1:8787:8787 -v testfaf-data:/data \
@@ -228,7 +228,7 @@ TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 | Backend | Best For | Setup |
 |---|---|---|
 | `cloudflare` | **More machines on demand**, scaling to zero when idle (needs Cloudflare's Workers Paid plan) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) & set `TESTFAF_CF_SANDBOX_URL` |
-| `firecracker` | **A fresh microVM per shard**, restored from a RAM snapshot (Linux with access to `/dev/kvm`) | From a checkout: `bash scripts/build-firecracker-rootfs.sh`, then add `bin/firecracker` (1.17+) and `images/vmlinux` (5.18+) under `.testfaf/firecracker/`. Running through `bunx`? Set the `TESTFAF_FIRECRACKER_*` paths instead |
+| `firecracker` | **A fresh microVM per shard**, restored from a RAM snapshot (Linux with access to `/dev/kvm`) | From a checkout: `bash scripts/build-firecracker-rootfs.sh`, then add `bin/firecracker` and `images/vmlinux` under `.testfaf/firecracker/` (versions in [Requirements](#requirements)). Running through `bunx`? Set the `TESTFAF_FIRECRACKER_*` paths instead |
 | `namespace` | Local Linux PID/mount isolation | Built-in (`unshare`) |
 | `process` | Zero-setup local dev & CI | Default |
 

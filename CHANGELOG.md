@@ -4,9 +4,11 @@ All notable changes to testfaf are recorded in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
 ## [0.1.0]
 
-The first release. This list is backfilled from the git history up to 2026-12-18.
+The first release.
 
 ### Added
 
@@ -28,8 +30,9 @@ The first release. This list is backfilled from the git history up to 2026-12-18
 - Workspace management (`GET /v0/workspaces`, `GET /v0/workspaces/:id`, `DELETE /v0/workspaces/:id`) and workspace garbage collection.
 - An import-graph cache, and a CI workflow that type-checks and tests every push and pull request.
 - Cloudflare: the 11-language benchmark on Cloudflare Containers (`POST /v0/bench`, `GET /v0/bench/:id`), Firecracker microVMs inside Cloudflare Containers, and shards pinned to warm container slots.
-- `testfaf ci` command and a GitHub Action (`action.yml`) that upload a checked-out working tree to your own testfaf server, run it across shards, and write Job Summaries and failure annotations.
+- `testfaf ci` command and a GitHub Action (`action.yml`) that upload a checked-out working tree to your own testfaf server (or, with no `url`, to one the Action starts inside the runner), run it across shards, and write Job Summaries and failure annotations.
 - `send_code_diff` (`POST /v0/send_code_diff` and an MCP tool): applies a unified diff onto a new revision and runs the tests it can affect, in one call. ([#13](https://github.com/johnstryder/testfaf/pull/13))
+- `mutate_diff` (`POST /v0/mutate_diff` and an MCP tool): mutates only the JS/TS lines a revision changed, runs the suite against each mutant, and returns the mutation score and the mutants that survived. ([#44](https://github.com/johnstryder/testfaf/pull/44))
 - `run_test` responses carry `selection: { coverage, reason }`, which says how the run chose its tests. ([#14](https://github.com/johnstryder/testfaf/pull/14))
 - `all` and `affected` runs cover every detected suite, not only the primary one, and report each in `suites[]`. ([#15](https://github.com/johnstryder/testfaf/pull/15))
 - Every `run_test` suite is logged to a `runs` table. A failing unfiltered `all` run reports test files that a green `affected` run of the same revision skipped, as `suites[].escape`. ([#20](https://github.com/johnstryder/testfaf/pull/20))
@@ -55,7 +58,7 @@ The first release. This list is backfilled from the git history up to 2026-12-18
 ### Changed
 
 - Releases publish to npm with [trusted publishing](https://docs.npmjs.com/trusted-publishers) instead of an `NPM_TOKEN` secret, the Docker image is published only when the tag matches `package.json`, and pull requests that touch the packaging dry-run the npm package and both image platforms.
-- The README lists minimum versions: Bun 1.3, and for `firecracker` isolation Firecracker 1.17 and guest kernel 5.18. It also corrects the Firecracker file paths, the tool count, and speed and cost claims.
+- The README lists minimum versions: Bun 1.3, and for `firecracker` isolation Firecracker 1.17 (or 1.16.2) and guest kernel 5.18. It also corrects the Firecracker file paths, the tool count, and speed and cost claims.
 - The project was renamed from snaptest to testfaf.
 - The README and `AGENTS.md` set out the boundary between open-source testfaf and the separate hosted testfaf.dev. ([#10](https://github.com/johnstryder/testfaf/pull/10))
 - Cloudflare: each shard now takes one container exec, and an optional small Bun-only image (`TESTFAF_CF_IMAGE=bun`) cuts cold starts.
@@ -85,4 +88,5 @@ The first release. This list is backfilled from the git history up to 2026-12-18
 - **Runs that ran no tests**: a run in which no test ran is not green. Outputs from dotnet, phpunit and Playwright in which nothing ran count no tests.
 - **CI**: test output can no longer issue GitHub Actions workflow commands, and the API token is passed through the environment.
 
+[Unreleased]: https://github.com/johnstryder/testfaf/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/johnstryder/testfaf/commits/v0.1.0
