@@ -257,7 +257,8 @@ export const safeRelativePath = (
     normalized.startsWith("/") ||
     normalized.startsWith("../") ||
     normalized.includes("/../") ||
-    normalized === ".."
+    normalized === ".." ||
+    normalized.includes("\0")
   ) {
     return Effect.fail(
       new InvalidPathError({
@@ -452,26 +453,67 @@ const own = (
           }),
   });
 
+/** Git quotes names with unusual characters as C strings: `"b/t\303\251.txt"`. */
+const unquoteGitPath = (path: string): string => {
+  const m = /^"((?:[^"\\]|\\.)*)"$/.exec(path);
+  if (!m) return path;
+  const escapes: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" };
+  // Octal escapes are bytes of the UTF-8 name, so everything goes through bytes.
+  const bytes = m[1]!.replace(/[^\x00-\x7f]+/g, (s) => Buffer.from(s, "utf-8").toString("latin1"));
+  return Buffer.from(
+    bytes.replace(/\\([0-7]{3}|.)/g, (_, e: string) =>
+      e.length === 3 ? String.fromCharCode(Number.parseInt(e, 8)) : (escapes[e] ?? e),
+    ),
+    "latin1",
+  ).toString("utf-8");
+};
+
+/**
+ * Whether a link at `rel` that holds `target` stays inside the project. Only `..` at the start is
+ * accepted: after another link's name, `..` could lead anywhere.
+ */
+const linkStaysInside = (rel: string, target: string): boolean => {
+  if (Path.isAbsolute(target)) return false;
+  const parts = target.split("/").filter((p) => p !== "" && p !== ".");
+  const down = parts.findIndex((p) => p !== "..");
+  const ups = down === -1 ? parts.length : down;
+  return ups <= rel.split("/").length - 1 && !parts.slice(ups).includes("..");
+};
+
+/** Removes the links of a cloned repo that lead to this machine's own files. */
+const dropOutsideLinks = (rootDir: string, dir = ""): void => {
+  for (const entry of Fs.readdirSync(Path.join(rootDir, dir), { withFileTypes: true })) {
+    const rel = dir ? `${dir}/${entry.name}` : entry.name;
+    const abs = Path.join(rootDir, rel);
+    if (entry.isDirectory()) dropOutsideLinks(rootDir, rel);
+    else if (entry.isSymbolicLink() && !linkStaysInside(rel, Fs.readlinkSync(abs))) Fs.unlinkSync(abs);
+  }
+};
+
 /** Every path a git diff touches, including deleted, renamed and mode-only files. */
 export const pathsInPatch = (patch: string): ReadonlyArray<string> => {
   const paths = new Set<string>();
   const add = (p: string | undefined) => {
-    const path = p?.trim();
+    const path = p === undefined ? undefined : unquoteGitPath(p.trim()).replace(/^[ab]\//, "");
     if (path && path !== "/dev/null") paths.add(path);
   };
-  for (const m of patch.matchAll(/^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t\r\n]+)/gm)) add(m[1]);
-  for (const m of patch.matchAll(/^(?:rename|copy) (?:from|to) (.+)$/gm)) add(m[1]);
+  for (const m of patch.matchAll(/^(?:\+\+\+|---)\s+([^\t\r\n]+)/gm)) add(m[1]);
+  // These have no a/ or b/ in front, so one that starts that way is a folder's name.
+  for (const m of patch.matchAll(/^(?:rename|copy) (?:from|to) (.+)$/gm)) paths.add(unquoteGitPath(m[1]!.trim()));
   // Same name on both sides: covers mode-only and binary changes, which have no ---/+++ lines.
-  for (const m of patch.matchAll(/^diff --git a\/(.+) b\/\1$/gm)) add(m[1]);
+  for (const m of patch.matchAll(/^diff --git a\/(.+) b\/\1$/gm)) paths.add(m[1]!);
+  for (const m of patch.matchAll(/^diff --git "a\/(.+)" "b\/\1"$/gm)) paths.add(unquoteGitPath(`"${m[1]}"`));
   return [...paths];
 };
 const runCmdSync = (
   cmd: ReadonlyArray<string>,
   cwd?: string,
   stdinText?: string,
+  env?: Record<string, string>,
 ): { exitCode: number; stdout: string; stderr: string } => {
   const proc = Bun.spawnSync([...cmd], {
     ...(cwd !== undefined ? { cwd } : {}),
+    ...(env !== undefined ? { env: { ...process.env, ...env } } : {}),
     ...(stdinText !== undefined ? { stdin: Buffer.from(stdinText, "utf-8") } : {}),
     stdout: "pipe",
     stderr: "pipe",
@@ -785,108 +827,124 @@ export const LocalSnapshotStoreLive = Layer.effect(
           const revDir = Path.join(workspacesRoot, workspaceId, revisionId);
           Fs.mkdirSync(revDir, { recursive: true });
 
-          const name =
-            opts.name ??
-            (opts.sourceDir
-              ? Path.basename(Path.resolve(opts.sourceDir))
-              : opts.gitUrl
-                ? Path.basename(opts.gitUrl, ".git")
-                : workspaceId);
+          // Nothing of an upload that failed half-way is left behind.
+          return yield* Effect.gen(function* () {
+            const name =
+              opts.name ??
+              (opts.sourceDir
+                ? Path.basename(Path.resolve(opts.sourceDir))
+                : opts.gitUrl
+                  ? Path.basename(opts.gitUrl, ".git")
+                  : workspaceId);
 
-          if (opts.sourceDir) {
-            const absSrc = Path.resolve(opts.sourceDir);
-            if (!Fs.existsSync(absSrc) || !Fs.statSync(absSrc).isDirectory()) {
-              return yield* new InvalidInputError({
-                message: `sourceDir does not exist or is not a directory: ${opts.sourceDir}`,
-              });
-            }
-            yield* Effect.try({
-              try: () => cloneDirFast(absSrc, revDir, true),
-              catch: (e) =>
-                new SnapshotStoreError({
-                  operation: "cloneDirFast",
-                  message: e instanceof Error ? e.message : String(e),
-                }),
-            });
-          }
-
-          if (opts.gitUrl) {
-            const cloneArgs = [
-              "git",
-              "clone",
-              "--depth",
-              "1",
-              ...(opts.ref ? ["--branch", opts.ref] : []),
-              opts.gitUrl,
-              revDir,
-            ];
-            const res = runCmdSync(cloneArgs);
-            if (res.exitCode !== 0) {
-              return yield* new SnapshotStoreError({
-                operation: "git clone",
-                message: res.stderr.trim() || `git clone failed (${res.exitCode})`,
-              });
-            }
-            Fs.rmSync(Path.join(revDir, ".git"), { recursive: true, force: true });
-          }
-
-          if (opts.files) {
-            for (const [rawPath, content] of Object.entries(opts.files)) {
-              const safe = yield* safeRelativePath(rawPath);
-              if (Buffer.byteLength(content, "utf-8") > cfg.maxInlineFileBytes) {
+            if (opts.sourceDir) {
+              const absSrc = Path.resolve(opts.sourceDir);
+              if (!Fs.existsSync(absSrc) || !Fs.statSync(absSrc).isDirectory()) {
                 return yield* new InvalidInputError({
-                  message: `File ${safe} exceeds maxInlineFileBytes (${cfg.maxInlineFileBytes})`,
+                  message: `sourceDir does not exist or is not a directory: ${opts.sourceDir}`,
                 });
               }
-              const abs = Path.join(revDir, safe);
-              Fs.mkdirSync(Path.dirname(abs), { recursive: true });
-              Fs.writeFileSync(abs, content, "utf-8");
+              yield* Effect.try({
+                try: () => cloneDirFast(absSrc, revDir, true),
+                catch: (e) =>
+                  new SnapshotStoreError({
+                    operation: "cloneDirFast",
+                    message: e instanceof Error ? e.message : String(e),
+                  }),
+              });
             }
-          }
 
-          const { hash: snapshotHash, fileCount } = computeSnapshotHash(revDir);
-          const detected = yield* detector.detect(revDir, opts.runnerOverride);
-          const now = new Date().toISOString();
-          const repoId = repoIdFor({
-            ...(opts.repo !== undefined ? { repo: opts.repo } : {}),
-            ...(opts.gitUrl !== undefined ? { gitUrl: opts.gitUrl } : {}),
-            name,
-          });
+            if (opts.gitUrl) {
+              const cloneArgs = [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                ...(opts.ref ? ["--branch", opts.ref] : []),
+                "--",
+                opts.gitUrl,
+                revDir,
+              ];
+              // No transports that run a command (`ext::`), and no password prompt to wait on.
+              const res = runCmdSync(cloneArgs, undefined, undefined, {
+                GIT_ALLOW_PROTOCOL: "https:http:ssh:git:file",
+                GIT_TERMINAL_PROMPT: "0",
+              });
+              if (res.exitCode !== 0) {
+                return yield* new SnapshotStoreError({
+                  operation: "git clone",
+                  message: res.stderr.trim() || `git clone failed (${res.exitCode})`,
+                });
+              }
+              Fs.rmSync(Path.join(revDir, ".git"), { recursive: true, force: true });
+              dropOutsideLinks(revDir);
+            }
 
-          db.query(
-            `INSERT INTO workspaces (id, name, repo_id, latest_revision_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)`,
-          ).run(workspaceId, name, repoId, revisionId, now);
+            if (opts.files) {
+              for (const [rawPath, content] of Object.entries(opts.files)) {
+                const safe = yield* safeRelativePath(rawPath);
+                if (Buffer.byteLength(content, "utf-8") > cfg.maxInlineFileBytes) {
+                  return yield* new InvalidInputError({
+                    message: `File ${safe} exceeds maxInlineFileBytes (${cfg.maxInlineFileBytes})`,
+                  });
+                }
+                const abs = Path.join(revDir, safe);
+                // With `sourceDir`, `node_modules` is a link to the user's own folder.
+                yield* own(revDir, safe);
+                Fs.mkdirSync(Path.dirname(abs), { recursive: true });
+                Fs.rmSync(abs, { force: true });
+                Fs.writeFileSync(abs, content, "utf-8");
+              }
+            }
 
-          db.query(
-            `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7)`,
-          ).run(
-            revisionId,
-            workspaceId,
-            revDir,
-            snapshotHash,
-            JSON.stringify([]),
-            JSON.stringify(detected),
-            now,
-          );
+            const { hash: snapshotHash, fileCount } = computeSnapshotHash(revDir);
+            const detected = yield* detector.detect(revDir, opts.runnerOverride);
+            const now = new Date().toISOString();
+            const repoId = repoIdFor({
+              ...(opts.repo !== undefined ? { repo: opts.repo } : {}),
+              ...(opts.gitUrl !== undefined ? { gitUrl: opts.gitUrl } : {}),
+              name,
+            });
 
-          return {
-            workspaceId,
-            name,
-            repoId,
-            fileCount,
-            revision: {
-              workspaceId,
+            db.query(
+              `INSERT INTO workspaces (id, name, repo_id, latest_revision_id, created_at, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?5)`,
+            ).run(workspaceId, name, repoId, revisionId, now);
+
+            db.query(
+              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
+               VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7)`,
+            ).run(
               revisionId,
-              parentRevisionId: null,
-              rootDir: revDir,
+              workspaceId,
+              revDir,
               snapshotHash,
-              changedFiles: [],
-              detected,
-              createdAt: now,
-            },
-          };
+              JSON.stringify([]),
+              JSON.stringify(detected),
+              now,
+            );
+
+            return {
+              workspaceId,
+              name,
+              repoId,
+              fileCount,
+              revision: {
+                workspaceId,
+                revisionId,
+                parentRevisionId: null,
+                rootDir: revDir,
+                snapshotHash,
+                changedFiles: [],
+                detected,
+                createdAt: now,
+              },
+            };
+          }).pipe(
+            Effect.onError(() =>
+              Effect.sync(() => Fs.rmSync(Path.join(workspacesRoot, workspaceId), { recursive: true, force: true })),
+            ),
+          );
         }),
 
       modifyWorkspace: (opts) =>
@@ -940,6 +998,16 @@ export const LocalSnapshotStoreLive = Layer.effect(
                   message: "Failed to apply unified diff patch",
                   stderr: patchRes.stderr.trim(),
                 });
+              }
+              // Git's own list, as it may read a name differently than pathsInPatch does.
+              const applied = runCmdSync(["git", "apply", "--numstat", "-z", "-"], revDir, opts.patch);
+              for (const line of applied.stdout.split("\0")) {
+                const path = line.split("\t").slice(2).join("\t");
+                const abs = Path.join(revDir, path);
+                if (!path || !Fs.lstatSync(abs, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+                if (!linkStaysInside(path, Fs.readlinkSync(abs))) {
+                  return yield* new InvalidPathError({ path, reason: "The patch adds a link that leads outside the project" });
+                }
               }
               for (const p of pathsInPatch(opts.patch)) {
                 const path = landed.get(p) ?? p;

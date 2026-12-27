@@ -17,6 +17,8 @@ export interface TestfafConfigData {
   readonly mcpAllowedOrigins: ReadonlyArray<string>;
   /** `Host` names answered without a token, besides loopback and IP addresses ("*" allows any). */
   readonly allowedHosts: ReadonlyArray<string>;
+  /** Folders `sourceDir` may name over HTTP and MCP; empty means any, on a loopback server only. */
+  readonly sourceRoots: ReadonlyArray<string>;
   readonly maxInlineFileBytes: number;
   readonly firecrackerBin: string;
   readonly firecrackerKernelPath: string;
@@ -98,6 +100,7 @@ export const defaultTestfafConfig = (
     mcpAllowedOrigins:
       overrides?.mcpAllowedOrigins ?? envList(process.env.TESTFAF_MCP_ALLOWED_ORIGINS),
     allowedHosts: overrides?.allowedHosts ?? envList(process.env.TESTFAF_ALLOWED_HOSTS),
+    sourceRoots: overrides?.sourceRoots ?? envList(process.env.TESTFAF_SOURCE_ROOTS),
     maxInlineFileBytes:
       overrides?.maxInlineFileBytes ??
       Number(process.env.TESTFAF_MAX_FILE_BYTES ?? String(10 * 1024 * 1024)),

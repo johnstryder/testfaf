@@ -19,6 +19,7 @@ import {
   type McpReply,
   methodNotAllowed,
 } from "./mcp-protocol.ts";
+import { checkSource } from "./source-guard.ts";
 
 const MCP_TOOLS = [
   {
@@ -237,7 +238,10 @@ export const McpRoutesLive = HttpRouter.use((router) =>
     ): Effect.Effect<unknown, unknown> | null => {
       switch (toolName) {
         case "upload_test":
-          return decodeUpload(args).pipe(Effect.flatMap((p) => orchestrator.uploadTest(p)));
+          return decodeUpload(args).pipe(
+            Effect.tap((p) => checkSource(cfg, p)),
+            Effect.flatMap((p) => orchestrator.uploadTest(p)),
+          );
         case "modify_test":
           return decodeModify(args).pipe(Effect.flatMap((p) => orchestrator.modifyTest(p)));
         case "run_test":
