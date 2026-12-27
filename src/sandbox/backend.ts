@@ -14,6 +14,7 @@ import type { IsolationMode } from "../schema.ts";
 import { cloneDirFast } from "../services/snapshot-store.ts";
 import { executeInCloudflareSandbox } from "./cloudflare.ts";
 import { executeInFirecrackerSnapshot } from "./firecracker.ts";
+import { testEnv } from "./test-env.ts";
 
 export interface SandboxExecRequest {
   readonly rootDir: string;
@@ -48,12 +49,22 @@ export class SandboxBackend extends Context.Service<
   SandboxBackendService
 >()("SandboxBackend") {}
 
-const MAX_OUTPUT_BYTES = 128 * 1024;
+const MAX_OUTPUT_CHARS = 128 * 1024;
 
-const truncateOutput = (text: string): string =>
-  text.length <= MAX_OUTPUT_BYTES
-    ? text
-    : `${text.slice(0, MAX_OUTPUT_BYTES)}\n... [truncated ${text.length - MAX_OUTPUT_BYTES} chars]`;
+/** Reads all of `stream` but keeps only its start, so a noisy test can't fill the server's memory. */
+const readCapped = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
+  const decoder = new TextDecoder();
+  let text = "";
+  let dropped = 0;
+  const take = (chunk: string) => {
+    const kept = chunk.slice(0, MAX_OUTPUT_CHARS - text.length);
+    text += kept;
+    dropped += chunk.length - kept.length;
+  };
+  for await (const bytes of stream) take(decoder.decode(bytes, { stream: true }));
+  take(decoder.decode());
+  return dropped === 0 ? text : `${text}\n... [truncated ${dropped} chars]`;
+};
 
 const runSpawnWithTimeout = async (
   cmd: ReadonlyArray<string>,
@@ -66,7 +77,7 @@ const runSpawnWithTimeout = async (
   try {
     proc = Bun.spawn([...cmd], {
       cwd,
-      env: { ...process.env, ...env },
+      env,
       stdout: "pipe",
       stderr: "pipe",
       detached: true, // Its own process group, so a timeout also stops what it started.
@@ -96,16 +107,14 @@ const runSpawnWithTimeout = async (
 
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+      readCapped(proc.stdout),
+      readCapped(proc.stderr),
       proc.exited,
     ]);
     return {
       exitCode: timedOut ? 124 : exitCode,
-      stdout: truncateOutput(stdout),
-      stderr: truncateOutput(
-        timedOut ? `${stderr}\n[testfaf] shard timed out after ${timeoutMs}ms` : stderr,
-      ),
+      stdout,
+      stderr: timedOut ? `${stderr}\n[testfaf] shard timed out after ${timeoutMs}ms` : stderr,
       durationMs: Math.round(performance.now() - startedAt),
       timedOut,
       readyAt,
@@ -238,6 +247,7 @@ export const SandboxBackendLive = Layer.effect(
           });
         }
 
+        const env = { ...testEnv(process.env, cfg.passEnv), ...req.env };
         return Effect.tryPromise({
           try: async () => {
             if (req.isolation === "namespace") {
@@ -255,7 +265,7 @@ export const SandboxBackendLive = Layer.effect(
                   "--",
                   ...req.cmd,
                 ];
-                return runSpawnWithTimeout(nsCmd, workDir, req.env, req.timeoutMs);
+                return runSpawnWithTimeout(nsCmd, workDir, env, req.timeoutMs);
               });
             }
             // Fast path for process mode: run directly against immutable revision dir
@@ -270,7 +280,7 @@ export const SandboxBackendLive = Layer.effect(
               return await runSpawnWithTimeout(
                 req.cmd,
                 req.rootDir,
-                { ...req.env, TMPDIR: shardTmp },
+                { ...env, TMPDIR: shardTmp },
                 req.timeoutMs,
               );
             } finally {

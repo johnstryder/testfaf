@@ -125,6 +125,8 @@ runs:
       env:
         # Through the environment, so the token never appears in a command line.
         TESTFAF_API_TOKEN: ${{ inputs.token || env.TESTFAF_API_TOKEN }}
+        # Local mode: tests get the job's variables, as they would from a plain `run` step.
+        TESTFAF_PASS_ENV: ${{ env.TESTFAF_PASS_ENV || '*' }}
         INPUT_URL: ${{ inputs.url }}
         INPUT_DIRECTORY: ${{ inputs.directory }}
         INPUT_NAME: ${{ inputs.name }}

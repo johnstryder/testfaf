@@ -15,6 +15,8 @@ export interface TestfafConfigData {
   readonly apiToken: string;
   /** Browser origins allowed to call /mcp besides loopback ("*" allows any). */
   readonly mcpAllowedOrigins: ReadonlyArray<string>;
+  /** Extra environment variables tests get: names, prefixes such as `AWS_*`, or `*` for all. */
+  readonly passEnv: ReadonlyArray<string>;
   readonly maxInlineFileBytes: number;
   readonly firecrackerBin: string;
   readonly firecrackerKernelPath: string;
@@ -88,6 +90,12 @@ export const defaultTestfafConfig = (
       (process.env.TESTFAF_MCP_ALLOWED_ORIGINS ?? "")
         .split(",")
         .map((o) => o.trim())
+        .filter(Boolean),
+    passEnv:
+      overrides?.passEnv ??
+      (process.env.TESTFAF_PASS_ENV ?? "")
+        .split(",")
+        .map((v) => v.trim())
         .filter(Boolean),
     maxInlineFileBytes:
       overrides?.maxInlineFileBytes ??
