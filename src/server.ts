@@ -8,10 +8,11 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
-import { TestfafApi } from "./api/http-api.ts";
+import { ApiBadRequest, TestfafApi } from "./api/http-api.ts";
 import { McpRoutesLive } from "./api/mcp.ts";
 import { forbidden } from "./api/mcp-protocol.ts";
 import { refusal } from "./api/request-guard.ts";
+import { checkSource } from "./api/source-guard.ts";
 import {
   defaultTestfafConfig,
   isFirecrackerAvailable,
@@ -20,6 +21,7 @@ import {
   TestfafConfig,
   type TestfafConfigData,
 } from "./config.ts";
+import type { InvalidInputError, InvalidPathError, PatchApplyError, SnapshotStoreError } from "./errors.ts";
 import { SandboxBackendLive } from "./sandbox/backend.ts";
 import { ResultCache, SqliteResultCacheLive } from "./services/cache.ts";
 import { RunnerDetectorLive } from "./services/detector.ts";
@@ -34,6 +36,18 @@ import {
   SnapshotStore,
   TestfafDbLive,
 } from "./services/snapshot-store.ts";
+
+const badRequest = (e: InvalidInputError | InvalidPathError | PatchApplyError | SnapshotStoreError) =>
+  Effect.fail(
+    new ApiBadRequest({
+      error:
+        e._tag === "InvalidPathError"
+          ? `${e.reason}: ${e.path}`
+          : e._tag === "PatchApplyError"
+            ? `${e.message}: ${e.stderr}`
+            : e.message,
+    }),
+  );
 
 export const TestfafHandlersLive = HttpApiBuilder.group(
   TestfafApi,
@@ -67,14 +81,15 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
       .handle("uploadTest", ({ payload }) =>
         Effect.gen(function* () {
           const orchestrator = yield* TestOrchestrator;
-          return yield* orchestrator.uploadTest(payload).pipe(
+          const cfg = yield* TestfafConfig;
+          return yield* checkSource(cfg, payload).pipe(
+            Effect.andThen(orchestrator.uploadTest(payload)),
             Effect.catchTags({
-              InvalidInputError: () =>
-                Effect.fail(new HttpApiError.BadRequest()),
-              InvalidPathError: () =>
-                Effect.fail(new HttpApiError.BadRequest()),
-              SnapshotStoreError: () =>
-                Effect.fail(new HttpApiError.InternalServerError()),
+              InvalidInputError: badRequest,
+              InvalidPathError: badRequest,
+              // Nearly always the URL, the ref or access to it.
+              SnapshotStoreError: (e): Effect.Effect<never, ApiBadRequest | HttpApiError.InternalServerError> =>
+                e.operation === "git clone" ? badRequest(e) : Effect.fail(new HttpApiError.InternalServerError()),
             }),
           );
         }),
@@ -86,11 +101,9 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             Effect.catchTags({
               WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
               RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
-              InvalidInputError: () =>
-                Effect.fail(new HttpApiError.BadRequest()),
-              InvalidPathError: () =>
-                Effect.fail(new HttpApiError.BadRequest()),
-              PatchApplyError: () => Effect.fail(new HttpApiError.BadRequest()),
+              InvalidInputError: badRequest,
+              InvalidPathError: badRequest,
+              PatchApplyError: badRequest,
               SnapshotStoreError: () =>
                 Effect.fail(new HttpApiError.InternalServerError()),
             }),
@@ -117,11 +130,9 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             Effect.catchTags({
               WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
               RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
-              InvalidInputError: () =>
-                Effect.fail(new HttpApiError.BadRequest()),
-              InvalidPathError: () =>
-                Effect.fail(new HttpApiError.BadRequest()),
-              PatchApplyError: () => Effect.fail(new HttpApiError.BadRequest()),
+              InvalidInputError: badRequest,
+              InvalidPathError: badRequest,
+              PatchApplyError: badRequest,
               SnapshotStoreError: () =>
                 Effect.fail(new HttpApiError.InternalServerError()),
               SandboxError: () =>
@@ -137,8 +148,7 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             Effect.catchTags({
               WorkspaceNotFound: () => Effect.fail(new HttpApiError.NotFound()),
               RevisionNotFound: () => Effect.fail(new HttpApiError.NotFound()),
-              InvalidInputError: () =>
-                Effect.fail(new HttpApiError.BadRequest()),
+              InvalidInputError: badRequest,
               SandboxError: () =>
                 Effect.fail(new HttpApiError.InternalServerError()),
             }),

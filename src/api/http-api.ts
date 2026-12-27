@@ -20,6 +20,12 @@ import {
   WorkspaceSummary,
 } from "../schema.ts";
 
+/** A 400 that says what was wrong with the request. */
+export class ApiBadRequest extends Schema.Error<ApiBadRequest>("ApiBadRequest")(
+  { error: Schema.String },
+  { httpApiStatus: 400 },
+) {}
+
 export const HealthEndpoint = HttpApiEndpoint.get("health", "/health", {
   success: HealthResponse,
 });
@@ -30,7 +36,7 @@ export const UploadTestEndpoint = HttpApiEndpoint.post(
   {
     payload: UploadTestRequest,
     success: UploadTestResponse,
-    error: [HttpApiError.BadRequest, HttpApiError.InternalServerError],
+    error: [ApiBadRequest, HttpApiError.InternalServerError],
   },
 );
 
@@ -41,7 +47,7 @@ export const ModifyTestEndpoint = HttpApiEndpoint.post(
     payload: ModifyTestRequest,
     success: ModifyTestResponse,
     error: [
-      HttpApiError.BadRequest,
+      ApiBadRequest,
       HttpApiError.NotFound,
       HttpApiError.InternalServerError,
     ],
@@ -69,7 +75,7 @@ export const SendCodeDiffEndpoint = HttpApiEndpoint.post(
     payload: SendCodeDiffRequest,
     success: SendCodeDiffResponse,
     error: [
-      HttpApiError.BadRequest,
+      ApiBadRequest,
       HttpApiError.NotFound,
       HttpApiError.InternalServerError,
     ],
@@ -83,7 +89,7 @@ export const MutateDiffEndpoint = HttpApiEndpoint.post(
     payload: MutateDiffRequest,
     success: MutateDiffResponse,
     error: [
-      HttpApiError.BadRequest,
+      ApiBadRequest,
       HttpApiError.NotFound,
       HttpApiError.InternalServerError,
     ],
