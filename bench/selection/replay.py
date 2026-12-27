@@ -413,8 +413,8 @@ def run(repo: str) -> None:
     state = json.loads(state_file.read_text()) if state_file.exists() else {
         "done": [], "shards": [[] for _ in range(SHARDS)], "shard_trace": {}, "file_trace": {}, "cost": {}}
     if state.get("started") not in (None, *state["done"]):
-        # testmon's data files may already know that commit, so a retry would flatter testmon.
-        sys.exit(f"{repo}: {state['started'][:8]} was cut short. Delete {state_file.parent}/state.json and {out}, then run again.")
+        # testmon's data files may already know that commit, and the checkouts hold saved hypothesis examples.
+        sys.exit(f"{repo}: {state['started'][:8]} was cut short. Set SELBENCH_DIR to a new folder, then run setup and start again.")
     if not state["done"]:
         for old in (ROOT / repo).glob("testmon-*.db*"):
             old.unlink()

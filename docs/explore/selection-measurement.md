@@ -16,7 +16,7 @@ Status: measured 2026-12-27 for the plan in [runtime-trace-selection.md](./runti
 A minus sign means slower than running every test each time.
 
 - **As written, the plan does not pay.** With its own strace command it was slower than running everything on all three repos. pytest-testmon beat it on all three, even if tracing were free.
-- **Looser rules look good only when no Python changed.** They saved 56.3% on strawberry, because 13 of its 20 commits touch no Python. On the commits that do, they saved 11.9% and testmon saved 63.1%.
+- **With today's strace, the looser rules save much only when no Python changed.** They saved 56.3% on strawberry, because 13 of its 20 commits touch no Python. On the commits that do, they saved 11.9% and testmon saved 63.1%.
 - **The best evidence against this answer:** on strawberry, the looser rules beat testmon even with today's strace (56.3% against 31.9%). One testmon setting should reverse that, to about 67%, but I tried it on only one of the four commits it affects ([details](#why-tracing-skips-so-little)). With a free tracer, the looser rules would also beat testmon on narwhals. No faster tracer was tested here, and the looser rules are less safe than the plan's.
 - **If Python selection is still wanted, try pytest-testmon inside each shard first.** It tracks which code a test ran, not which files it opened. It has its own problems, listed below.
 
@@ -87,7 +87,7 @@ This says nothing about other languages. Only Python was measured.
 ## Why tracing skips so little
 
 1. **Importing the package opens most of it.** In narwhals and marimo nearly every test file opens the same core modules, so a one-line fix in one of them reruns everything. A better tracer does not help with this. testmon gets past it by looking inside files.
-2. **pytest looks at every file in the repo's top folder.** The plan counts a lookup as a read, so an edit to `CONTRIBUTING.md` or `AGENTS.md` reran all of narwhals. This one is fixable.
+2. **pytest looks at every file in the repo's top folder.** The plan counts a lookup as a read, so in narwhals an edit to only `.pre-commit-config.yaml` (`62c2e3bd`) reran all 305 test files. This one is fixable.
 3. **Release commits edit `pyproject.toml`**, which is on the plan's full-run list. Seven of the 20 strawberry commits are releases that change only a version number and notes. The plan reran everything on all seven. testmon reran everything on four of them, because it treats the project's own version as a package upgrade. Adding `-o testmon_ignore_dependencies=strawberry-graphql` avoids that. I tried it by hand on the last release (`9bb680d9`): testmon ran 0 tests in 68 s of machine time, instead of all 6,976 in 806 s. If all four cost about 75 s like that, testmon saves about 67% on strawberry. With a full run on every other package change, that would be about 59%.
 4. **Shards share traces.** In marimo, commit `b492c182` needed 1 test file, and its shard ran 41.
 
@@ -101,7 +101,7 @@ One process per test file selects better, but starting Python and importing the 
 | strawberry | +41% | +18% | +265% | +84% |
 | marimo | +168% | +101% | +189% | +41% |
 
-These are against the same tests untraced, with 32 processes on a 28-core machine. Reading the logs is extra: 3.3%, 2.8% and 9.4% of a full run for shards, and 23.1%, 18.1% and 14.5% for single files. This table leaves it out. The savings tables count it, except in the free tracing rows.
+These are against the same tests untraced, with 32 processes on a 28-core machine. Reading the logs is extra: 3.3%, 2.8% and 9.4% of a full run for shards, and 23.1%, 18.1% and 14.5% for single files. This table leaves it out. The savings tables count it, except in the free tracing rows. It was measured with this script's own reader on the replay's logs, and the plan's strace command writes different logs, so it is only a rough figure for that row. No savings table includes the first run, which has to learn everything.
 
 One trap for anyone using strace 6.8: leaving `mmap` out of the syscall list made it far slower, as if `--seccomp-bpf` were off. Cause not known.
 
@@ -115,7 +115,7 @@ One trap for anyone using strace 6.8: leaving `mmap` out of the syscall list mad
 
 One test changed result and was skipped by every way. It is random, so it is not counted as a real miss.
 
-- **The test:** marimo `f55f933e`, `test_print_code_result_matches_actual_transform_ibis` in `tests/_plugins/ui/_impl/dataframes/test_print_code.py`. It passed before the commit and failed as expected (xfail) after it.
+- **The test:** marimo `f55f933e`, `test_print_code_result_matches_actual_transform_ibis` in `tests/_plugins/ui/_impl/dataframes/test_print_code.py`. It is marked as expected to fail. It passed by surprise before the commit and failed as expected (xfail) after it.
 - **Why it is random:** it tries random inputs, and the commit changed no Python. Two runs of an earlier commit, `06b000b7`, already gave both results. Once it finds a failing input it saves it, so every later run in that folder is xfail. That includes my three reruns on each side.
 - **Everything else:** across the 60 commits, 20 existing tests changed result and 504 were new. All the others were in test files that the commit itself edited.
 
@@ -131,7 +131,7 @@ One test changed result and was skipped by every way. It is random, so it is not
 - marimo has no lockfile, so its packages were fixed once for all 20 commits. No package upgrade was tested there.
 - The machine was shared with other jobs. All ways ran mixed together, so they were slowed alike. Small differences mean nothing.
 - The replay itself traced with the slow strace list described above, so its own tracing times are not used. That affects speed, not which files a test opens.
-- One marimo test, `test_non_windows_does_not_change_event_loop_policy`, fails in full runs and passes under tracing. Not looked into.
+- Three tests gave a different result under one way than in the full run of the same commit. None was a missed test, and none was looked into. marimo's `test_non_windows_does_not_change_event_loop_policy` fails in full runs and passes under tracing. In strawberry, `test_returns_errors_and_data[SyncChannelsHttpClient-get]` failed once and `test_subsciption_cancel_finalization_delay[LitestarHttpClient]` was xfail twice under testmon, and both passed in full runs.
 - pytest credits 164 marimo tests to a helper file, `tests/_server/mocks.py`, instead of their own files. A reviewer corrected for this and no rounded skip rate changed.
 - Merged commits stand in for daily use. An agent checking small edits would change less each time.
 - Only Python 3.13, three repos and 60 commits. A repo whose tests import small, separate parts would do better.
@@ -150,6 +150,6 @@ done
 python3 bench/selection/report.py               # every table here, plus one row per commit
 ```
 
-If a run is cut off in the middle of a commit, the script stops and says which files to delete, and that repo starts over. testmon's data would otherwise be ahead.
+If a run is cut off in the middle of a commit, the script refuses to go on, because testmon's data may be ahead. Start over in a new folder by setting `SELBENCH_DIR`. Do the same for a fresh rerun: old checkouts keep saved random-test inputs that can change a result.
 
 It needs Linux, Python 3.11 or newer, git, uv, strace and about 5 GB in `~/testfaf-selbench`. It takes `/tmp/testfaf-heavy.lock` for one commit at a time. The commits are pinned in the script.
