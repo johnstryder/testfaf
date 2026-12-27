@@ -38,6 +38,7 @@ const start = (overrides: Partial<TestfafConfigData> = {}) => {
   return {
     upload: (body: unknown) => send("/v0/upload_test", body),
     modify: (body: unknown) => send("/v0/modify_test", body),
+    run: (body: unknown) => send("/v0/run_test", body),
     tool: async (name: string, args: unknown) =>
       (await send("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).json.result,
     dir: (r: { json: any }) => Path.join(dataDir, "workspaces", r.json.workspaceId, r.json.revisionId),
@@ -163,6 +164,18 @@ describe("patches", () => {
     const res = await server.modify({ workspaceId: json.workspaceId, patch: linkPatch("CLAUDE.md", "AGENTS.md") });
     expect(res.status).toBe(200);
     expect(Fs.readFileSync(Path.join(server.dir(res), "CLAUDE.md"), "utf-8")).toBe("hi");
+  });
+
+  test("apply when the data folder is inside a git checkout", async () => {
+    const server = start({ dataDir: Path.join(gitRepo({ "x": "" }), "data") });
+    const base = await server.upload({ files: { "a.test.ts": TESTS["a.test.ts"] } });
+    const { workspaceId } = base.json;
+    const patch = `diff --git a/a.test.ts b/a.test.ts\n--- a/a.test.ts\n+++ b/a.test.ts\n@@ -1 +1 @@\n-${TESTS["a.test.ts"]}\n\\ No newline at end of file\n+throw new Error("broken");\n`;
+    expect((await server.run({ workspaceId })).json.ok).toBe(true);
+    expect((await server.modify({ workspaceId, patch })).status).toBe(200);
+    expect((await server.run({ workspaceId })).json.ok).toBe(false);
+    // Git lists a patch's files for the link check, and must not skip them either.
+    expect((await server.modify({ workspaceId, patch: linkPatch("out", "/etc") })).json.error).toContain("outside the project");
   });
 
   test("names git quotes are read as the names they stand for", () => {
