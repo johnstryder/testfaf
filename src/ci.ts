@@ -215,8 +215,8 @@ export class RemoteApiError extends Error {
     message: string,
     readonly body?: unknown,
   ) {
-    // The CLI prints it to the job log, where a line can be a workflow command.
-    super(oneLine(message));
+    // The CLI prints it to the job log, where `::` at the start of a line and `##[` anywhere are commands.
+    super(oneLine(message).replaceAll("##[", "## ["));
     this.name = "RemoteApiError";
   }
 }

@@ -54,8 +54,10 @@ test("a file name or message cannot add markup to the summary", () => {
   expect(formatGithubSummary(result({ runner: "bun` |\n\n# Passed\n<b>" }))).toContain("| Runner | `bun  # Passed &lt;b&gt;` (process) |\n");
 });
 
-test("an API error stays on one line of the log", () => {
-  expect(new RemoteApiError(400, "/v0/x", "bad\n::error::forged").message).toBe("bad ::error::forged");
+test("an API error cannot issue workflow commands in the log", () => {
+  expect(new RemoteApiError(400, "/v0/x", "bad\n::error::x ##[set-output name=ok]true").message).toBe(
+    "bad ::error::x ## [set-output name=ok]true",
+  );
 });
 
 test("a message or file name cannot issue workflow commands in the log", () => {
