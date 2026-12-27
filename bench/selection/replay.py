@@ -8,7 +8,7 @@
     python3 bench/selection/report.py
 
 Throwaway measurement code, not part of testfaf. Standard library only; needs
-Linux, git, uv and strace. For each commit, oldest first, it does:
+Linux, Python 3.11, git, uv and strace. For each commit, oldest first, it does:
 
   full     every test, in 16 fixed shards, untraced. This is the truth.
   shard    the same shards under strace. A shard runs only if the design in
@@ -399,6 +399,13 @@ def balance(files: list[str], cost: dict[str, float], shards: list[list[str]], a
         load[i] += cost.get(f, 1)
 
 
+def save(path: Path, state: dict) -> None:
+    """Replace the file in one step, so a kill cannot leave half of it."""
+    part = path.with_suffix(".part")
+    part.write_text(json.dumps(state))
+    part.replace(path)
+
+
 def run(repo: str) -> None:
     source, out = ROOT / "repos" / repo, ROOT / repo / "results"
     out.mkdir(exist_ok=True)
@@ -418,7 +425,7 @@ def run(repo: str) -> None:
                 continue
             with lock():
                 began = time.monotonic()
-                state_file.write_text(json.dumps(state | {"started": sha}))
+                save(state_file, state | {"started": sha})
                 diff = Diff(source, order[index - 1], sha) if index else None
                 resync = diff is None or any(re.search(r"(^|/)(pyproject\.toml|uv\.lock)$", p) for p in diff.all)
                 move(repo, sha, resync)
@@ -429,7 +436,7 @@ def run(repo: str) -> None:
             with gzip.open(out / f"{index:02d}.json.gz", "wt", compresslevel=3) as handle:
                 json.dump(record, handle)
             state["done"].append(sha)
-            state_file.write_text(json.dumps(state))
+            save(state_file, state)
             picked = {m: len(record["selected"][m]) for m in ("shard", "file")}
             print(f"{repo} {index}/{len(order) - 1} {sha[:8]} files={len(files)} ran={picked} {record['took']}s", flush=True)
 

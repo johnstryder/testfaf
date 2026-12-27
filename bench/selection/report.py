@@ -37,7 +37,7 @@ def load(repo: str) -> list[dict]:
 
 
 def best_case(records: list[dict]) -> None:
-    """Looser rules than the plan's: rerun only for a changed file the test opened.
+    """Looser rules than the plan's: rerun only for a changed file the test opened, and never for pyproject.toml itself.
 
     Lookups, directory listings and the full-run list are ignored. Everything reruns
     only if the installed packages or the pytest settings changed, not on a version bump.
@@ -117,10 +117,15 @@ def verdict(miss: dict, answers: dict) -> str:
     return "real" if before != after else "not repeatable"
 
 
-def totals(records: list[dict], cost: dict, first: dict) -> tuple[dict[str, Counter], Counter]:
-    """Add up the time each way would take. Tracing times are estimates: this commit's untraced time x the shard's own slowdown."""
+def totals(records: list[dict], cost: dict, first: dict, parse: dict) -> tuple[dict[str, Counter], Counter]:
+    """Add up the time each way would take. Tracing times are estimates.
+
+    A shard costs this commit's untraced time x its own slowdown at the last commit. A file costs its
+    traced time at the last commit. Both add the mean time the replay took to read that trace.
+    """
     rows, full = {w: Counter() for w in WAYS}, Counter()
     typical = statistics.median(cost["file"].values())  # for files deleted before the last commit
+    parse_typical = statistics.median(v for k, v in parse.items() if k.startswith("file:"))
     slower = lambda way, i: cost[way][i] / cost["full"][i]  # noqa: E731
     for record in records:
         plain = {r["id"].split(":")[1]: r["wall"] for r in record["runs"] if r["mode"] == "full"}
@@ -136,10 +141,10 @@ def totals(records: list[dict], cost: dict, first: dict) -> tuple[dict[str, Coun
             elif way.startswith("shard"):
                 picked = {str(i): plain[str(i)] for i, s in enumerate(record["shards"]) if files.intersection(s)}
                 row["free"] += sum(picked.values())
-                row["design"] += sum(t * slower("design", i) for i, t in picked.items())
-                times = [t * slower("shard", i) for i, t in picked.items()]
+                row["design"] += sum(t * slower("design", i) + parse[f"shard:{i}"] for i, t in picked.items())
+                times = [t * slower("shard", i) + parse[f"shard:{i}"] for i, t in picked.items()]
             else:
-                times = [cost["file"].get(f, typical) for f in files]
+                times = [cost["file"].get(f, typical) + parse.get(f"file:{f}", parse_typical) for f in files]
             row["time"] += sum(times); row["wall"] += wall(times)
             row["skipped"] += len(base - files); row["of"] += len(base)
             row["all"] += base <= files; row["none"] += not files & base
@@ -155,7 +160,11 @@ def summarize(repo: str) -> None:
     cost = {way: {k: statistics.mean(v) for k, v in t.items()} for way, t in json.loads((ROOT / repo / "cost.json").read_text()).items()}
     slower = {way: sum(cost[way].values()) / sum(cost["full"].values()) for way in ("shard", "design", "file")}
     first = {m: sum(r["wall"] for r in records[0]["runs"] if r["mode"] == m) for m in ("full", "testmon")}
-    rows, full = totals(replayed, cost, first)
+    reads: dict[str, list[float]] = {}
+    for r in (r for rec in records for r in rec["runs"] if "parse" in r):
+        reads.setdefault(r["id"], []).append(r["parse"])
+    parse = {k: statistics.mean(v) for k, v in reads.items()}
+    rows, full = totals(replayed, cost, first, parse)
     answers_file = ROOT / repo / "confirm.json"
     answers = json.loads(answers_file.read_text()) if answers_file.exists() else None
     missed = misses(records)
@@ -177,14 +186,14 @@ def summarize(repo: str) -> None:
           f"One traced process per file costs {slower['file'] - 1:+.0%}. testmon's first run costs {first['testmon'] / first['full'] - 1:+.0%}.")
     print("\n| Machine time saved | All commits | Commits that touch Python | Other commits |\n|---|---:|---:|---:|")
     touch = [r for r in replayed if any(p.endswith(".py") for p in r["changed"])]
-    groups = [totals(g, cost, first) for g in (replayed, touch, [r for r in replayed if r not in touch])]
+    groups = [totals(g, cost, first, parse) for g in (replayed, touch, [r for r in replayed if r not in touch])]
     for name, way, key in (("The plan, its own strace", "shard", "design"), ("The plan, lighter strace", "shard", "time"), ("The plan, free tracing", "shard", "free"),
                            ("Looser rules, lighter strace", "shard_best", "time"), ("Looser rules, free tracing", "shard_best", "free"), ("pytest-testmon", "testmon", "time")):
         print(f"| {name} | " + " | ".join(f"{1 - r[way][key] / f['time']:.1%}" for r, f in groups) + " |")
     print(f"\nThe plan's full-run list fired on {sum(bool(r['full_run']) for r in replayed)}/{n} commits. "
           f"testmon took longer than a full run on {rows['testmon']['slower']}/{n}.")
-    parse = sum(r.get("parse", 0) for rec in replayed for r in rec["runs"] if r["mode"] == "shard")
-    print(f"Reading the shard traces took another {parse / full['time']:.1%} of full-run time, not counted above.")
+    each = {m: sum(v for k, v in parse.items() if k.startswith(m)) / first["full"] for m in ("shard:", "file:")}
+    print(f"Reading every trace once takes {each['shard:']:.1%} of a full run per shard and {each['file:']:.1%} per file. The tables include it, except where tracing is free.")
     why = Counter()
     for r in replayed:
         why.update(w.split(":")[0] + ": " + w.split(": ")[1] if w.startswith("full-run") else w for w in set(r["selected"]["shard"].values()))
