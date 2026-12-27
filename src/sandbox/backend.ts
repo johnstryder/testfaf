@@ -203,7 +203,7 @@ const executeFirecracker = (
       return yield* new SandboxError({
         isolation: "firecracker",
         message:
-          "Firecracker backend requires Linux `/dev/kvm`, `firecracker` binary, kernel (`vmlinux`), and rootfs (`rootfs.ext4`). Run `scripts/build-firecracker-rootfs.sh` or set TESTFAF_FIRECRACKER_*.",
+          "Firecracker backend requires Linux `/dev/kvm`, a `firecracker` binary (1.16.2+ on the 1.16 line, or 1.17.0+), kernel (`vmlinux`), and rootfs (`rootfs.ext4`). Run `scripts/build-firecracker-rootfs.sh` or set TESTFAF_FIRECRACKER_*. Firecracker runs with its seccomp filters but without its jailer.",
       });
     }
     return yield* Effect.tryPromise({

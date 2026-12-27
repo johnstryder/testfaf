@@ -11,9 +11,19 @@ rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}"
 
 # 1. Fetch tiny Alpine minirootfs (~3.5MB) for /bin/sh, rm, standard POSIX layout
-ALPINE_TGZ="${FC_DIR}/alpine-minirootfs.tar.gz"
+# The hash is from the .sha256 file next to the tarball on dl-cdn.alpinelinux.org.
+# When bumping: pick a supported release from https://alpinelinux.org/releases/ and update both.
+ALPINE_VERSION="3.25.1"
+ALPINE_SHA256="b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53"
+ALPINE_FILE="alpine-minirootfs-${ALPINE_VERSION}-x86_64.tar.gz"
+ALPINE_TGZ="${FC_DIR}/${ALPINE_FILE}"
 if [ ! -f "${ALPINE_TGZ}" ]; then
-  curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz" -o "${ALPINE_TGZ}"
+  curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/x86_64/${ALPINE_FILE}" -o "${ALPINE_TGZ}"
+fi
+if ! echo "${ALPINE_SHA256}  ${ALPINE_TGZ}" | sha256sum -c - >/dev/null; then
+  rm -f "${ALPINE_TGZ}"
+  echo "${ALPINE_FILE} does not match its pinned SHA-256. Deleted it; nothing was built." >&2
+  exit 1
 fi
 tar -xzf "${ALPINE_TGZ}" -C "${STAGE_DIR}"
 

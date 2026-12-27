@@ -1,13 +1,79 @@
 import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
 import * as Net from "node:net";
+import * as Os from "node:os";
 import * as Path from "node:path";
 import type { TestfafConfigData } from "../config.ts";
 import { walkFiles } from "../services/detector.ts";
 import { collectShardClosure } from "../services/graph.ts";
 import type { SandboxExecRequest, SandboxExecResult } from "./backend.ts";
 
+// Firecracker runs here with its default seccomp filters, as the user running testfaf.
+// Its jailer (chroot, cgroups, separate uid) needs root and is NOT used.
+
 const GUEST_VSOCK_PORT = 5200;
+/** First word of every request. Keep in step with guest/init.c. */
+const REQUEST_MAGIC = 0x54464632;
+const GUEST_READY = "TESTFAF_GUEST_READY";
+const GUEST_PROTOCOL = "v2";
+/** guest/init.c keeps at most 256 KiB each of stdout and stderr, after 16 header bytes. */
+const MAX_RESPONSE_BYTES = 16 + 2 * 256 * 1024;
+const VSOCK_GRACE_MS = 5000;
+/** Timers fire at once when given more than a signed 32-bit number of milliseconds. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1 - VSOCK_GRACE_MS;
+const MACHINE_CONFIG = {
+  vcpu_count: 2,
+  mem_size_mib: 512,
+  smt: false,
+  track_dirty_pages: false,
+};
+const BOOT_ARGS =
+  "console=ttyS0 reboot=k panic=1 pci=off quiet init=/sbin/testfaf-init";
+
+/**
+ * Whether this Firecracker has the fix for GHSA-48ww-rqpp-2mgm: 1.16.2 and later 1.16
+ * patches, or 1.17.0 and up. A pre-release such as `1.17.0-dev` may predate the fix.
+ */
+export const isPatchedFirecracker = (version: string): boolean => {
+  const m = /^(\d+)\.(\d+)\.(\d+)(-.+)?$/.exec(version);
+  if (!m) return false;
+  const [major, minor, patch] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (major !== 1) return major > 1;
+  if (minor === 16) return patch > 2 || (patch === 2 && !m[4]);
+  return minor > 17 || (minor === 17 && (patch > 0 || !m[4]));
+};
+
+const versionChecks = new Map<string, Promise<string>>();
+
+/** Version of the Firecracker binary, or a clear error when it is too old or unreadable. */
+const checkFirecrackerVersion = (bin: string): Promise<string> => {
+  const file = Fs.realpathSync(Bun.which(bin) ?? bin);
+  const st = Fs.statSync(file);
+  // Size and mtime, so replacing the binary under a running server is noticed.
+  const key = `${file}:${st.size}:${st.mtimeMs}`;
+  const known = versionChecks.get(key);
+  if (known) return known;
+  const check = (async () => {
+    const proc = Bun.spawn([file, "--version"], {
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: 5000,
+      killSignal: "SIGKILL",
+    });
+    const out = await new Response(proc.stdout).text();
+    await proc.exited;
+    const version = /Firecracker v(\S+)/.exec(out)?.[1];
+    if (!version || !isPatchedFirecracker(version)) {
+      throw new Error(
+        `Firecracker 1.16.2+ (1.16 line) or 1.17.0+ is required (GHSA-48ww-rqpp-2mgm), but ${bin} --version reported ${version ?? "no version"}. Install a newer release or set TESTFAF_FIRECRACKER_BIN.`,
+      );
+    }
+    return version;
+  })();
+  versionChecks.set(key, check);
+  check.catch(() => versionChecks.delete(key));
+  return check;
+};
 
 /**
  * HTTP over Unix domain socket helper for the Firecracker management API.
@@ -54,11 +120,11 @@ const waitForFile = async (
   throw new Error(`Timed out waiting for ${filePath}`);
 };
 
-const waitForStdoutMarker = async (
+/** Reads the console until guest/init.c says it is listening, and checks it is our init. */
+const waitForGuestReady = async (
   stream: ReadableStream<Uint8Array>,
-  marker: string,
   timeoutMs: number,
-): Promise<string> => {
+): Promise<void> => {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let acc = "";
@@ -71,15 +137,17 @@ const waitForStdoutMarker = async (
         reader.read(),
         Bun.sleep(remaining).then(() => ({ timeout: true as const })),
       ]);
-      if ("timeout" in chunk) break;
-      if (chunk.done) break;
-      if (chunk.value) {
-        acc += decoder.decode(chunk.value, { stream: true });
-        if (acc.includes(marker)) return acc;
-      }
+      if ("timeout" in chunk || chunk.done) break;
+      acc += decoder.decode(chunk.value, { stream: true });
+      const ready = new RegExp(`${GUEST_READY}([^\\n]*)\\n`).exec(acc);
+      if (!ready) continue;
+      if (ready[1]!.trim() === GUEST_PROTOCOL) return;
+      throw new Error(
+        "rootfs.ext4 was built by a different testfaf version. Run `bash scripts/build-firecracker-rootfs.sh` again.",
+      );
     }
     throw new Error(
-      `Timed out waiting for Firecracker guest marker "${marker}". Console output:\n${acc.slice(-2000)}`,
+      `Timed out waiting for the Firecracker guest to start. Console output:\n${acc.slice(-2000)}`,
     );
   } finally {
     reader.releaseLock();
@@ -124,7 +192,17 @@ const isSmallWorkspace = (rootDir: string, limit: number): Array<string> | null 
   return out.sort();
 };
 
-const buildWirePayload = (req: SandboxExecRequest): Buffer => {
+/** Built at send time: the guest sets its clock from this. */
+const requestHeader = (): Buffer => {
+  const now = Date.now();
+  return Buffer.concat([
+    u32be(REQUEST_MAGIC),
+    u32be(Math.floor(now / 2 ** 32)),
+    u32be(now),
+  ]);
+};
+
+const buildWirePayload = (req: SandboxExecRequest, timeoutMs: number): Buffer => {
   const parts: Array<Buffer> = [];
 
   // argv
@@ -141,7 +219,7 @@ const buildWirePayload = (req: SandboxExecRequest): Buffer => {
   }
 
   // timeout_ms
-  parts.push(u32be(req.timeoutMs));
+  parts.push(u32be(timeoutMs));
 
   // workspace files: stream minimal transitive import closure when shardFiles are given
   // on large monorepos (avoids walking/pushing 1GB+ over vsock), else stream full workspace.
@@ -174,81 +252,95 @@ const buildWirePayload = (req: SandboxExecRequest): Buffer => {
  * `CONNECT <port>\n` -> `OK <host_port>\n` handshake, sends the binary execution
  * request, and decodes the structured guest response.
  */
-const execOverVsock = async (
+export const execOverVsock = async (
   vsockPath: string,
   req: SandboxExecRequest,
 ): Promise<SandboxExecResult> => {
-  const wirePayload = buildWirePayload(req);
+  const timeoutMs = Math.min(req.timeoutMs, MAX_TIMEOUT_MS);
+  const wirePayload = buildWirePayload(req, timeoutMs);
   const startedAt = performance.now();
 
   return new Promise<SandboxExecResult>((resolve, reject) => {
     const sock = Net.createConnection(vsockPath);
     let handshakeDone = false;
-    let buf = Buffer.alloc(0);
+    // The guest is untrusted: this never grows, whatever it sends.
+    const buf = Buffer.allocUnsafe(MAX_RESPONSE_BYTES);
+    let len = 0;
     let settled = false;
 
-    const finishErr = (err: Error) => {
-      if (settled) return;
+    const settle = (): boolean => {
+      if (settled) return false;
       settled = true;
+      clearTimeout(timer);
       sock.destroy();
-      reject(err);
+      return true;
+    };
+    const finishErr = (message: string) => {
+      if (settle()) reject(new Error(message));
     };
 
     const timer = setTimeout(() => {
       finishErr(
-        new Error(
-          `Firecracker vsock execution timed out after ${req.timeoutMs + 5000}ms`,
-        ),
+        `Firecracker vsock execution timed out after ${timeoutMs + VSOCK_GRACE_MS}ms`,
       );
-    }, req.timeoutMs + 5000);
+    }, timeoutMs + VSOCK_GRACE_MS);
 
-    sock.on("error", (err) => {
-      clearTimeout(timer);
-      finishErr(err);
-    });
+    sock.on("error", (err) => finishErr(err.message));
 
     sock.on("connect", () => {
       sock.write(`CONNECT ${GUEST_VSOCK_PORT}\n`);
     });
 
     sock.on("data", (chunk: Buffer) => {
-      buf = Buffer.concat([buf, chunk]);
+      if (settled) return;
+      if (len + chunk.length > MAX_RESPONSE_BYTES) {
+        finishErr(`Firecracker guest sent more than ${MAX_RESPONSE_BYTES} bytes`);
+        return;
+      }
+      chunk.copy(buf, len);
+      len += chunk.length;
 
       if (!handshakeDone) {
-        const nl = buf.indexOf(0x0a);
+        const nl = buf.subarray(0, len).indexOf(0x0a);
         if (nl < 0) return;
-        const line = buf.subarray(0, nl).toString("utf-8").trim();
-        buf = buf.subarray(nl + 1);
+        const line = buf.toString("utf-8", 0, nl).trim();
+        buf.copyWithin(0, nl + 1, len);
+        len -= nl + 1;
         if (!line.startsWith("OK ")) {
-          clearTimeout(timer);
-          finishErr(new Error(`Firecracker vsock handshake failed: ${line}`));
+          finishErr(`Firecracker vsock handshake failed: ${line}`);
           return;
         }
         handshakeDone = true;
+        sock.write(requestHeader());
         sock.write(wirePayload);
       }
 
       // Response format:
       // [4B exit_code][4B dur_ms][4B stdout_len][stdout][4B stderr_len][stderr]
-      if (buf.length < 12) return;
+      if (len < 12) return;
+      const stdoutEnd = 12 + buf.readUInt32BE(8);
+      if (stdoutEnd + 4 <= MAX_RESPONSE_BYTES && len < stdoutEnd + 4) return;
+      const totalLen =
+        stdoutEnd + 4 <= MAX_RESPONSE_BYTES
+          ? stdoutEnd + 4 + buf.readUInt32BE(stdoutEnd)
+          : stdoutEnd + 4;
+      if (totalLen > MAX_RESPONSE_BYTES) {
+        finishErr(
+          `Firecracker guest announced a ${totalLen} byte response; the limit is ${MAX_RESPONSE_BYTES}`,
+        );
+        return;
+      }
+      if (len < totalLen) return;
+
       const exitCode = buf.readInt32BE(0);
       const guestDurMs = buf.readUInt32BE(4);
-      const stdoutLen = buf.readUInt32BE(8);
-      if (buf.length < 12 + stdoutLen + 4) return;
-      const stderrLen = buf.readUInt32BE(12 + stdoutLen);
-      const totalLen = 12 + stdoutLen + 4 + stderrLen;
-      if (buf.length < totalLen) return;
-
-      const stdout = buf
-        .subarray(12, 12 + stdoutLen)
-        .toString("utf-8");
-      const stderr = buf
-        .subarray(16 + stdoutLen, totalLen)
-        .toString("utf-8");
-
-      clearTimeout(timer);
-      settled = true;
-      sock.end();
+      const stdout = buf.toString("utf-8", 12, stdoutEnd);
+      const stderr = buf.toString("utf-8", stdoutEnd + 4, totalLen);
+      if (exitCode < 0) {
+        finishErr(`Firecracker guest could not run the shard: ${stderr}`);
+        return;
+      }
+      settle();
       resolve({
         exitCode,
         stdout,
@@ -259,14 +351,9 @@ const execOverVsock = async (
     });
 
     sock.on("end", () => {
-      if (!settled) {
-        clearTimeout(timer);
-        finishErr(
-          new Error(
-            `Firecracker vsock closed early (got ${buf.length} bytes, handshake=${handshakeDone})`,
-          ),
-        );
-      }
+      finishErr(
+        `Firecracker vsock closed early (got ${len} bytes, handshake=${handshakeDone})`,
+      );
     });
   });
 };
@@ -280,11 +367,28 @@ interface SnapshotFiles {
 
 const snapshotInFlight = new Map<string, Promise<SnapshotFiles>>();
 
-const computeImageStamp = (kernelPath: string, rootfsPath: string): string => {
-  const ks = Fs.statSync(kernelPath);
-  const rs = Fs.statSync(rootfsPath);
+/** Everything a snapshot depends on: change any of it and a new snapshot is made. */
+const computeSnapshotStamp = (
+  cfg: TestfafConfigData,
+  firecrackerVersion: string,
+): string => {
+  // ctime as well as mtime: `cp -p` and `touch -r` keep the mtime of an older image.
+  const image = (path: string) => {
+    const st = Fs.statSync(path);
+    return [Path.resolve(path), st.size, st.mtimeMs, st.ctimeMs, st.ino];
+  };
   return Crypto.createHash("sha256")
-    .update(`${kernelPath}:${ks.size}:${ks.mtimeMs}:${rootfsPath}:${rs.size}:${rs.mtimeMs}`)
+    .update(
+      JSON.stringify([
+        firecrackerVersion,
+        GUEST_PROTOCOL,
+        Os.release(),
+        MACHINE_CONFIG,
+        BOOT_ARGS,
+        image(cfg.firecrackerKernelPath),
+        image(cfg.firecrackerRootfsPath),
+      ]),
+    )
     .digest("hex")
     .slice(0, 12);
 };
@@ -298,9 +402,9 @@ const computeImageStamp = (kernelPath: string, rootfsPath: string): string => {
 export const ensureBaseFirecrackerSnapshot = async (
   cfg: TestfafConfigData,
 ): Promise<SnapshotFiles> => {
-  const stamp = computeImageStamp(
-    cfg.firecrackerKernelPath,
-    cfg.firecrackerRootfsPath,
+  const stamp = computeSnapshotStamp(
+    cfg,
+    await checkFirecrackerVersion(cfg.firecrackerBin),
   );
   const snapshotDir = Path.join(cfg.dataDir, "fc-snapshots", `base-${stamp}`);
   const vmstatePath = Path.join(snapshotDir, "vmstate.snap");
@@ -322,29 +426,20 @@ export const ensureBaseFirecrackerSnapshot = async (
     Fs.rmSync(apiSock, { force: true });
     Fs.rmSync(vsockAbs, { force: true });
 
-    const fc = Bun.spawn(
-      [cfg.firecrackerBin, "--api-sock", apiSock, "--no-seccomp"],
-      {
-        cwd: snapshotDir,
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
+    const fc = Bun.spawn([cfg.firecrackerBin, "--api-sock", apiSock], {
+      cwd: snapshotDir,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
 
     try {
       await waitForFile(apiSock, 5000);
 
-      await fcApiMustOk(apiSock, "PUT", "/machine-config", {
-        vcpu_count: 2,
-        mem_size_mib: 512,
-        smt: false,
-        track_dirty_pages: false,
-      });
+      await fcApiMustOk(apiSock, "PUT", "/machine-config", MACHINE_CONFIG);
 
       await fcApiMustOk(apiSock, "PUT", "/boot-source", {
         kernel_image_path: Path.resolve(cfg.firecrackerKernelPath),
-        boot_args:
-          "console=ttyS0 reboot=k panic=1 pci=off quiet init=/sbin/testfaf-init",
+        boot_args: BOOT_ARGS,
       });
 
       await fcApiMustOk(apiSock, "PUT", "/drives/rootfs", {
@@ -364,7 +459,7 @@ export const ensureBaseFirecrackerSnapshot = async (
       });
 
       // Wait until PID 1 has mounted tmpfs + bound AF_VSOCK:5200
-      await waitForStdoutMarker(fc.stdout, "TESTFAF_GUEST_READY", 15000);
+      await waitForGuestReady(fc.stdout, 15000);
 
       // Pause VM and capture full RAM + vCPU state snapshot
       await fcApiMustOk(apiSock, "PATCH", "/vm", { state: "Paused" });
@@ -419,14 +514,13 @@ export const executeInFirecrackerSnapshot = async (
   const apiSock = Path.join(shardDir, "api.sock");
   const vsockAbs = Path.join(shardDir, "vsock.sock");
 
-  const fc = Bun.spawn(
-    [cfg.firecrackerBin, "--api-sock", apiSock, "--no-seccomp"],
-    {
-      cwd: shardDir,
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+  // stdout is the guest's console, which tests can write to without end. An unread pipe
+  // would collect it in this process's memory.
+  const fc = Bun.spawn([cfg.firecrackerBin, "--api-sock", apiSock], {
+    cwd: shardDir,
+    stdout: "ignore",
+    stderr: "ignore",
+  });
 
   try {
     await waitForFile(apiSock, 5000);

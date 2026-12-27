@@ -801,12 +801,7 @@ describe("testfaf HTTP + MCP end-to-end", () => {
       return;
     }
 
-    const dataDir = Path.resolve(
-      import.meta.dir,
-      "..",
-      ".testfaf",
-      "fc-data",
-    );
+    const dataDir = makeTempDir("testfaf-fc");
     const web = makeWebHandler({ dataDir, maxConcurrency: 4 });
 
     try {
