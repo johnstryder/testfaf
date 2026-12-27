@@ -33,7 +33,8 @@ export const checkSource = (
 ): Effect.Effect<void, InvalidInputError> => {
   if (cfg.sourceRoots.length === 0 && isLoopbackHost(cfg.host)) return Effect.void;
   const refuse = (message: string) => Effect.fail(new InvalidInputError({ message }));
-  if (source.gitUrl !== undefined && !isRemoteGitUrl(source.gitUrl)) {
+  // Git prefers a folder of that very name over the address it looks like.
+  if (source.gitUrl !== undefined && (!isRemoteGitUrl(source.gitUrl) || Fs.existsSync(source.gitUrl))) {
     return refuse("gitUrl must be an https, http, ssh or git URL on this server");
   }
   if (source.sourceDir !== undefined) {

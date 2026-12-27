@@ -80,6 +80,17 @@ describe("sourceDir on a server other machines can reach", () => {
     }
   });
 
+  test("cannot be reached through a folder named like a git address", async () => {
+    const cwd = process.cwd();
+    process.chdir(tempDir({ "git@host:/repo/a.txt": "x" }));
+    try {
+      const res = await start({ host: "0.0.0.0" }).upload({ gitUrl: "git@host:/repo" });
+      expect(res.json.error).toContain("gitUrl must be");
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
   test("works inside TESTFAF_SOURCE_ROOTS, not beside it or through a link", async () => {
     const root = tempDir({ "app/a.test.ts": TESTS["a.test.ts"] });
     Fs.symlinkSync(secret, Path.join(root, "link"));
