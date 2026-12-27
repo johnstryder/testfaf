@@ -7,6 +7,10 @@ import type { SandboxExecRequest, SandboxExecResult } from "./backend.ts";
 
 const MAX_INLINE_FILES = 250;
 const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+/** The Worker sends at most 4 MiB each of stdout and stderr, which JSON escapes can make 6 times longer. */
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+/** Time on top of the test timeout: waiting for a busy slot, then a cold container start. */
+const GRACE_MS = 60_000;
 
 export interface CloudflareSandboxPayload {
   readonly shardId: string;
@@ -59,6 +63,33 @@ const listBoundedFiles = (rootDir: string, limit: number): Array<string> | null 
 };
 
 /**
+ * The Worker's exec URL. Plain http would show the code, the env and the token to the network,
+ * so it is only allowed on this machine (`wrangler dev`).
+ */
+const execUrl = (base: string): string => {
+  const url = `${base.replace(/\/+$/, "")}/v0/exec`;
+  const { protocol, hostname } = new URL(url);
+  const local = hostname === "localhost" || hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(hostname);
+  if (protocol !== "https:" && !(protocol === "http:" && local)) {
+    throw new Error("TESTFAF_CF_SANDBOX_URL must start with https:// (http:// only works for localhost).");
+  }
+  return url;
+};
+
+/** Reads the body as text, and stops the download once it is over `max` bytes. */
+const readTextUpTo = async (res: Response, max: number): Promise<string> => {
+  const decoder = new TextDecoder();
+  let text = "";
+  let size = 0;
+  for await (const chunk of res.body ?? []) {
+    size += chunk.length;
+    if (size > max) throw new Error(`Cloudflare Sandbox Worker response exceeded ${max} bytes.`);
+    text += decoder.decode(chunk, { stream: true });
+  }
+  return text + decoder.decode();
+};
+
+/**
  * Executes a test shard inside a Cloudflare Container, run by the Worker and Durable
  * Object in deploy/cloudflare/ (one plain container exec per shard; no KVM needed).
  *
@@ -74,6 +105,7 @@ export const executeInCloudflareSandbox = async (
       "Cloudflare Sandbox backend requires TESTFAF_CF_SANDBOX_URL (see deploy/cloudflare/ to deploy your Worker + Sandbox).",
     );
   }
+  const url = execUrl(cfg.cloudflareSandboxUrl);
 
   const relFiles =
     req.shardFiles && req.shardFiles.length > 0
@@ -109,7 +141,6 @@ export const executeInCloudflareSandbox = async (
     files,
   };
 
-  const url = `${cfg.cloudflareSandboxUrl.replace(/\/+$/, "")}/v0/exec`;
   const headers: Record<string, string> = {
     "content-type": "application/json",
   };
@@ -120,7 +151,7 @@ export const executeInCloudflareSandbox = async (
   const controller = new AbortController();
   const abortTimer = setTimeout(
     () => controller.abort(),
-    req.timeoutMs + 15000,
+    req.timeoutMs + GRACE_MS,
   );
 
   const startedAt = performance.now();
@@ -130,9 +161,10 @@ export const executeInCloudflareSandbox = async (
       headers,
       body: JSON.stringify(payload),
       signal: controller.signal,
+      redirect: "error", // A redirect would send the code to another address.
     });
 
-    const text = await res.text();
+    const text = await readTextUpTo(res, MAX_RESPONSE_BYTES);
     if (!res.ok) {
       throw new Error(
         `Cloudflare Sandbox Worker HTTP ${res.status}: ${text.slice(0, 500)}`,
@@ -140,6 +172,9 @@ export const executeInCloudflareSandbox = async (
     }
 
     const parsed = JSON.parse(text) as CloudflareSandboxResponse;
+    if (typeof parsed?.exitCode !== "number") {
+      throw new Error("Cloudflare Sandbox Worker sent a response without an exit code.");
+    }
     return {
       exitCode: parsed.exitCode,
       stdout: parsed.stdout ?? "",

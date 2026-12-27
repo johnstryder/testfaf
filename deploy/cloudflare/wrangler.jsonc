@@ -7,12 +7,16 @@
   "durable_objects": {
     "bindings": [{ "name": "SANDBOX", "class_name": "Sandbox" }]
   },
+  // `wrangler deploy` stops if this is missing. See the top of worker.ts for how to set it.
+  "secrets": { "required": ["SANDBOX_TOKEN"] },
+  // "off" cuts tests off from the internet. Leave it on if they download Go, Cargo or Maven dependencies.
+  "vars": { "SANDBOX_INTERNET": "on" },
   "containers": [
     {
       "class_name": "Sandbox",
       "scheduling_policy": "durable_object",
       // Built from ./Dockerfile (sandbox) and ./Dockerfile.bun (bun) with podman and pushed digest-pinned by push-image.sh,
-      // which also fills in your CLOUDFLARE_ACCOUNT_ID;
+      // which also fills in your CLOUDFLARE_ACCOUNT_ID (do not commit that change);
       // wrangler's own build step can't read podman's pushed digest.
       "images": {
         "sandbox": { "image": "registry.cloudflare.com/YOUR_CLOUDFLARE_ACCOUNT_ID/testfaf-sandbox@sha256:618ca5e8412a162011fa9808683dde3b647bba878b2ee7581f7dbaf49e5a843e" },

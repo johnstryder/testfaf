@@ -1,8 +1,10 @@
 # Small shard image for 1-vCPU fan-out: Bun only (~100 MB vs ~4 GB full image), so cold starts are short.
-ARG SANDBOX_TOOLS_IMAGE=docker.io/cloudflare/sandbox:1.0.3
+ARG SANDBOX_TOOLS_IMAGE=docker.io/cloudflare/sandbox:1.0.3@sha256:fc1740c3cba26461f0ab1771287c84018ab2cca43a70ebb823087c85d780aaec
 FROM ${SANDBOX_TOOLS_IMAGE} AS sandbox-tools
 
-FROM docker.io/oven/bun:1-debian
+FROM docker.io/oven/bun:1.4.5-debian@sha256:3dddea58e1f8f2240eca906b023fedb944f9a8352515a35309fd0c879fe00aaa
 COPY --from=sandbox-tools /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
-RUN mkdir -p /workspace
-CMD ["sleep", "infinity"]
+# Tests run as this user (see SHARD_SCRIPT in worker.ts).
+RUN useradd --create-home --shell /bin/bash shard && install -d -o shard -g shard /workspace
+# bash, not a bare sleep, as process 1: it clears away the dead processes that runs leave behind.
+CMD ["/bin/bash", "-c", "sleep infinity & wait"]
