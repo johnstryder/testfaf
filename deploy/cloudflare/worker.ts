@@ -30,7 +30,8 @@ const MAX_ARG_BYTES = 128 * 1024 - 1;
 const MAX_ARGS_BYTES = 1024 * 1024;
 /** Kept of stdout and of stderr. The rest is read and dropped. */
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
-const MAX_SLOT = 1023;
+/** Slots above this one get a container of their own, like runs without a slot. */
+const MAX_WARM_SLOT = 1023;
 /** How long a run waits for a busy slot before it gets a container of its own. */
 const SLOT_WAIT_MS = 5000;
 const SHARD_PATH =
@@ -136,8 +137,8 @@ const payloadError = (p: unknown): string | null => {
     return `\`timeoutMs\` must be above 0 and at most ${MAX_TIMEOUT_MS}`;
   }
   if (shardId !== undefined && !(typeof shardId === "string" && NAME.test(shardId))) return "bad `shardId`";
-  if (slot !== undefined && !(Number.isInteger(slot) && (slot as number) >= 0 && (slot as number) <= MAX_SLOT)) {
-    return `\`slot\` must be a whole number from 0 to ${MAX_SLOT}`;
+  if (slot !== undefined && !(Number.isSafeInteger(slot) && (slot as number) >= 0)) {
+    return "`slot` must be a whole number, 0 or more";
   }
   if (instance !== undefined && !INSTANCES.has(instance as string)) return "bad `instance`";
   if (image !== undefined && !(typeof image === "string" && NAME.test(image))) return "bad `image`";
@@ -306,7 +307,7 @@ export default {
       const error = payloadError(body);
       if (error) return json({ error }, 400);
       const payload = body as ExecPayload;
-      if (payload.slot === undefined) {
+      if (payload.slot === undefined || payload.slot > MAX_WARM_SLOT) {
         return json(await env.SANDBOX.getByName(`shard-${crypto.randomUUID()}`).runOnce(payload));
       }
       // A slot pins the shard to a warm container (one per slot + instance type).

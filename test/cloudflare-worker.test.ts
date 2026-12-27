@@ -327,7 +327,7 @@ test("bad payloads are refused before a container starts", async () => {
     { cmd: ["true"], shardId: "a b" },
     { cmd: ["true"], shardId: 5 },
     { cmd: ["true"], slot: 1.5 },
-    { cmd: ["true"], slot: 1e9 },
+    { cmd: ["true"], slot: -1 },
     { cmd: ["true"], instance: "huge" },
     { cmd: ["true"], image: "../x" },
     { cmd: ["true"], env: { "A;id": "1" } },
