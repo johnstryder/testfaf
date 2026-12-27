@@ -13,5 +13,30 @@
       "url": "${TESTFAF_URL:-http://127.0.0.1:8787}/mcp",
       "headers": { "Authorization": "Bearer ${TESTFAF_API_TOKEN:-}" }
     }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PATH=\"$PATH:$HOME/.bun/bin\"; if command -v bun >/dev/null 2>&1; then bun \"${CLAUDE_PLUGIN_ROOT}/src/cli.ts\" stop-hook; else echo '{\"systemMessage\":\"testfaf: Bun 1.3+ is not on PATH, so tests will not be checked when Claude stops.\"}'; fi",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PATH=\"$PATH:$HOME/.bun/bin\"; if command -v bun >/dev/null 2>&1; then bun \"${CLAUDE_PLUGIN_ROOT}/src/cli.ts\" stop-hook; fi",
+            "timeout": 600,
+            "statusMessage": "Checking the current code on testfaf"
+          }
+        ]
+      }
+    ]
   }
 }

@@ -24,9 +24,18 @@ Register the Streamable HTTP MCP server in your agent client:
 
 If the server sets `TESTFAF_API_TOKEN`, add the token as a header: `"headers": { "Authorization": "Bearer <token>" }`, or `"X-API-Key": "<token>"` for clients that only take a key header. See the [README quickstart](./README.md#2-connect-your-agent) for exact Claude Code, Cursor and Codex configs.
 
+**No MCP? Use the CLI.** It is an equal way to run the tests, and exits `1` when they are red:
+
+- `bunx testfaf run .` tests this folder on this machine, with its installed packages. It needs no server.
+- `bunx testfaf ci . --url http://127.0.0.1:8787` sends the files git does not ignore to a running server. Add `--json` for the full result: its `run` has the same fields as `run_test`.
+
+Both run the full suite, and tests that already passed on the same content come from the cache.
+
+**Claude Code plugin:** its Stop hook tests your current code when you finish a turn that changed it. If the result is red, it sends you back once with the failing tests. It says when only affected tests ran. With no server running or nothing changed, it does nothing.
+
 ## 2. The Agent Loop
 
-Only these tools exist — **never guess test runner flags or shell out to slow CI**:
+Over MCP, only these tools exist — **never guess test runner flags or shell out to slow CI**:
 
 1. **`upload_test`** *(once per repo/session)* — Snapshots the repo and auto-detects the runner (see [SUPPORT.md](https://github.com/johnstryder/testfaf/blob/main/SUPPORT.md) for all supported runners) + all test files. Save the returned `workspaceId`.
 2. **`modify_test`** *(after each edit)* — Sends only your changed `files`, `deletePaths`, or unified git `patch` (works for both **app code** and **tests**). Forks an immutable `revisionId` without touching the base snapshot.
