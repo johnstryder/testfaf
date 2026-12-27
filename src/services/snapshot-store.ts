@@ -992,11 +992,10 @@ export const LocalSnapshotStoreLive = Layer.effect(
               for (const p of pathsInPatch(opts.patch)) {
                 landed.set(p, yield* own(revDir, yield* safeRelativePath(p)));
               }
-              const patchRes = runCmdSync(
-                ["git", "apply", "--whitespace=nowarn", "-"],
-                revDir,
-                opts.patch,
-              );
+              const gitApply = (...args: string[]) =>
+                // In a folder inside a git checkout, git skips the patch and still exits 0. No repo, no skipping.
+                runCmdSync(["git", "apply", ...args, "-"], revDir, opts.patch, { GIT_DIR: "/dev/null" });
+              const patchRes = gitApply("--whitespace=nowarn");
               if (patchRes.exitCode !== 0) {
                 Fs.rmSync(revDir, { recursive: true, force: true });
                 return yield* new PatchApplyError({
@@ -1005,7 +1004,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 });
               }
               // Git's own list, as it may read a name differently than pathsInPatch does.
-              const applied = runCmdSync(["git", "apply", "--numstat", "-z", "-"], revDir, opts.patch);
+              const applied = gitApply("--numstat", "-z");
               for (const line of applied.stdout.split("\0")) {
                 const path = line.split("\t").slice(2).join("\t");
                 const abs = Path.join(revDir, path);
