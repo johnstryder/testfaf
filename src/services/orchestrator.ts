@@ -359,6 +359,7 @@ export const TestOrchestratorLive = Layer.effect(
               allFiles,
               ...(partition !== undefined ? { partition } : {}),
               ...(crosses && req.externalRef !== undefined ? { externalRef: req.externalRef } : {}),
+              passEnv: cfg.passEnv,
             });
           };
 

@@ -20,6 +20,8 @@ export interface ResultCacheService {
     readonly partition?: string;
     /** Version of what the shard's boundary tests reach outside the workspace. */
     readonly externalRef?: string;
+    /** `TESTFAF_PASS_ENV`: tests can depend on a variable that is no longer passed. */
+    readonly passEnv?: ReadonlyArray<string>;
   }) => string;
   readonly get: (cacheKey: string) => Effect.Effect<ShardResult | null>;
   readonly put: (cacheKey: string, result: ShardResult) => Effect.Effect<void>;
@@ -45,7 +47,7 @@ export const SqliteResultCacheLive = Layer.effect(
     const db = yield* TestfafDb;
 
     return {
-      computeKey: ({ snapshotHash, linked, runner, files, filter, isolation, allFiles, partition, externalRef }) => {
+      computeKey: ({ snapshotHash, linked, runner, files, filter, isolation, allFiles, partition, externalRef, passEnv }) => {
         const hasher = Crypto.createHash("sha256");
         hasher.update(
           JSON.stringify({
@@ -61,6 +63,7 @@ export const SqliteResultCacheLive = Layer.effect(
             allFiles,
             partition: partition ?? "",
             ...(externalRef !== undefined ? { externalRef } : {}),
+            passEnv,
           }),
         );
         return hasher.digest("hex");

@@ -5,7 +5,7 @@ import * as Path from "node:path";
 import * as Effect from "effect/Effect";
 import type { TestfafConfigData } from "../src/config.ts";
 import { SandboxBackend } from "../src/sandbox/backend.ts";
-import { makeCoreServicesLayer } from "../src/server.ts";
+import { makeCoreServicesLayer, makeWebHandler } from "../src/server.ts";
 
 const dataDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-env-"));
 const rootDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-env-root-"));
@@ -95,5 +95,28 @@ describe("test output", () => {
     const res = await exec(["sh", "-c", "printf '\\303'; sleep 0.05; printf '\\251 ok'; echo err >&2"]);
     expect(res.stdout).toBe("é ok");
     expect(res.stderr).toBe("err\n");
+  });
+});
+
+test("a pass is not reused once its variable is no longer passed", async () => {
+  const run = async (passEnv: ReadonlyArray<string>, body: object) => {
+    const web = makeWebHandler({ dataDir, apiToken: "", passEnv });
+    const post = async (path: string, json: object): Promise<any> => {
+      const headers = { "content-type": "application/json" };
+      return (await web.handler(new Request(`http://local${path}`, { method: "POST", headers, body: JSON.stringify(json) }))).json();
+    };
+    try {
+      const { workspaceId } = "files" in body ? await post("/v0/upload_test", body) : (body as { workspaceId: string });
+      return { workspaceId, ...(await post("/v0/run_test", { workspaceId })) };
+    } finally {
+      await web.dispose();
+    }
+  };
+  await withEnv({ DATABASE_URL: "postgres://x" }, async () => {
+    const files = { "a.test.ts": `import { expect, test } from "bun:test";\ntest("db", () => expect(process.env.DATABASE_URL).toBeDefined());\n` };
+    const first = await run(["DATABASE_URL"], { files });
+    expect(first.ok).toBe(true);
+    expect((await run(["DATABASE_URL"], { workspaceId: first.workspaceId })).cachedShards).toBe(1);
+    expect((await run([], { workspaceId: first.workspaceId })).ok).toBe(false);
   });
 });
