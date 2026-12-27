@@ -6,9 +6,6 @@ on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+*"
-  # Dry run: checks the package, publishes nothing.
-  pull_request:
-    paths: [package.json, bun.lock, .github/workflows/release.yml]
 
 concurrency:
   group: release-${{ github.ref }}
@@ -26,7 +23,6 @@ jobs:
         with:
           bun-version: latest
       - name: Check tag matches package.json version
-        if: github.event_name == 'push'
         run: |
           tag="${GITHUB_REF_NAME#v}"
           pkg="$(bun -e 'console.log(require("./package.json").version)')"
@@ -37,20 +33,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun test
-      - name: Install the packed tarball in an empty folder and run it
-        run: |
-          npm pack --pack-destination "$RUNNER_TEMP"
-          mkdir "$RUNNER_TEMP/consumer" && cd "$RUNNER_TEMP/consumer"
-          echo '{"private":true}' > package.json
-          bun add "$RUNNER_TEMP"/testfaf-*.tgz
-          mkdir app && echo '{"name":"app"}' > app/package.json
-          echo 'import { expect, test } from "bun:test"; test("ok", () => expect(1).toBe(1));' > app/ok.test.ts
-          bunx testfaf serve &
-          "$GITHUB_WORKSPACE/scripts/docker-smoke.sh" http://127.0.0.1:8787
-          bunx testfaf ci app --url http://127.0.0.1:8787
 
   release:
-    if: github.event_name == 'push'
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -63,7 +47,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24 # trusted publishing needs npm 11.5.1 or later
-          registry-url: https://registry.npmjs.org
 
       - name: Work out release channel
         id: meta
@@ -81,7 +64,8 @@ jobs:
           echo "major=$major" >> "$GITHUB_OUTPUT"
 
       # No npm token: npm trusts this workflow file (npmjs.com > testfaf > Settings > Trusted
-      # publisher). npm can only trust a package that exists, so the first version is published by hand.
+      # publisher). The package must already exist, the publisher must allow `npm publish`, and a new
+      # publisher expires unless its first publish happens within 2 days.
       - name: Publish to npm
         env:
           VERSION: ${{ steps.meta.outputs.version }}

@@ -1,6 +1,6 @@
 # testfaf
 
-Give your coding agent a fast, honest test loop. `testfaf` is an open-source, self-hosted MCP server and HTTP API that snapshots your repo once, then re-runs tests after each edit across parallel shards with content-addressed caching. For `bun`, `vitest`, `jest`, `node-test` and `rstest` it runs only the tests the edit can affect; other runners run in full. It all happens on **your own hardware** (local processes, Linux namespaces, Firecracker KVM microVM snapshots, or your own Cloudflare account). It auto-detects 35 runners across polyglot monorepos, so your agent never has to guess test flags.
+Give your coding agent a fast, honest test loop. `testfaf` is an open-source, self-hosted MCP server and HTTP API that snapshots your repo once, then re-runs tests after each edit across parallel shards with content-addressed caching. For `bun`, `vitest`, `jest`, `node-test` and `rstest` it runs only the tests the edit can affect, once the full suite has passed; other runners run in full. It all happens on **your own hardware** (local processes, Linux namespaces, Firecracker KVM microVM snapshots, or your own Cloudflare account). It auto-detects 35 runners across polyglot monorepos, so your agent never has to guess test flags.
 
 ## Quickstart: your agent runs tests through testfaf
 
@@ -98,10 +98,10 @@ curl -s http://127.0.0.1:8787/mcp -H 'content-type: application/json' \
 | What | Minimum | Needed for |
 |---|---|---|
 | [Bun](https://bun.sh) | 1.3 | Everything, except the Docker image, which includes it |
-| `git` | any recent version | `patch` / `diff` edits and `gitUrl` uploads |
+| `git` | any recent version | `patch` / `diff` edits, `gitUrl` uploads, and for `testfaf ci` to respect `.gitignore` |
 | Linux with `unshare` | - | `namespace` isolation |
-| [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) | 1.17 | `firecracker` isolation. Versions up to 1.16.1 have a [guest-to-host memory flaw](https://github.com/firecracker-microvm/firecracker/security/advisories/GHSA-48ww-rqpp-2mgm) (CVE-2026-122192) |
-| Guest kernel (`vmlinux`) | 5.18 | `firecracker` isolation. Older kernels can hand [the same random numbers](https://github.com/firecracker-microvm/firecracker/blob/main/docs/snapshotting/random-for-clones.md) to microVMs restored from one snapshot |
+| [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) | 1.17 | `firecracker` isolation. Has the fix for [CVE-2026-122192](https://github.com/firecracker-microvm/firecracker/security/advisories/GHSA-48ww-rqpp-2mgm), which 1.16.2 also has |
+| Guest kernel (`vmlinux`) | 5.18 on x86_64, built with `CONFIG_VMGENID` | `firecracker` isolation. Without it, Linux can hand [the same random numbers](https://github.com/firecracker-microvm/firecracker/blob/main/docs/snapshotting/random-for-clones.md) to microVMs restored from one snapshot |
 
 testfaf does not check the Firecracker or guest kernel version for you. Each test runner also needs its own toolchain (Node.js, Python, Go, ...) on the machine; see [SUPPORT.md](./SUPPORT.md).
 
@@ -219,7 +219,7 @@ Or run the remote CI client directly from any CI provider (GitLab CI, Buildkite,
 TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 ```
 
-`testfaf ci` uploads the checked-out working tree (respecting `.gitignore`, skipping symlinks, binaries and files over 2 MB, up to 15 MB in total — so private repos need no git tokens on the server), runs tests across parallel shards, writes GitHub Actions Job Summaries & failure annotations automatically, and deletes the temporary workspace while keeping the shard cache warm.
+`testfaf ci` uploads the checked-out working tree (respecting `.gitignore`, skipping symlinks, binaries and files over 2 MB, and stopping with an error above 15 MB or 20,000 files — so private repos need no git tokens on the server), runs tests across parallel shards, writes GitHub Actions Job Summaries & failure annotations automatically, and deletes the temporary workspace while keeping the shard cache warm.
 
 ## Isolation Backends
 
@@ -228,7 +228,7 @@ TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 | Backend | Best For | Setup |
 |---|---|---|
 | `cloudflare` | **More machines on demand**, scaling to zero when idle (needs Cloudflare's Workers Paid plan) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) & set `TESTFAF_CF_SANDBOX_URL` |
-| `firecracker` | **A fresh microVM per shard**, restored from a RAM snapshot (Linux with access to `/dev/kvm`) | From a checkout: `bash scripts/build-firecracker-rootfs.sh`, then add `bin/firecracker` (1.17+) and `images/vmlinux` (5.18+) under `.testfaf/firecracker/` |
+| `firecracker` | **A fresh microVM per shard**, restored from a RAM snapshot (Linux with access to `/dev/kvm`) | From a checkout: `bash scripts/build-firecracker-rootfs.sh`, then add `bin/firecracker` (1.17+) and `images/vmlinux` (5.18+) under `.testfaf/firecracker/`. Running through `bunx`? Set the `TESTFAF_FIRECRACKER_*` paths instead |
 | `namespace` | Local Linux PID/mount isolation | Built-in (`unshare`) |
 | `process` | Zero-setup local dev & CI | Default |
 
