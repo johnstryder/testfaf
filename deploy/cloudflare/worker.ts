@@ -21,7 +21,8 @@ const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const DEFAULT_TIMEOUT_MS = 60_000;
-const MAX_TIMEOUT_MS = 60 * 60 * 1000;
+/** The same as testfaf's own limit for `timeoutMs`. */
+const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 /** A Durable Object call takes 32 MiB at most. */
 const MAX_BODY_BYTES = 31 * 1024 * 1024;
 /** Linux takes 128 KiB per argument and about 2 MiB for all of them. */
@@ -68,6 +69,9 @@ const json = (body: unknown, status = 200) => Response.json(body, { status });
 const encoder = new TextEncoder();
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
+/** Part of a slot's name too, since a running container keeps the setting it started with. */
+const internetOn = (env: Env): boolean => (env.SANDBOX_INTERNET ?? "on") === "on";
+
 /** Unpacks the `path<TAB>base64` lines on stdin into the current folder. */
 const STAGE_SCRIPT = `
 while IFS=$'\\t' read -r p b; do
@@ -88,8 +92,10 @@ id -u shard > /dev/null 2>&1 || { echo "[testfaf] this image has no user 'shard'
 drop="setpriv --reuid=shard --regid=shard --clear-groups --no-new-privs"
 stop_all() { $drop bash -c 'kill -KILL -1' 2> /dev/null; }
 stop_all
-find /workspace /tmp /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -user shard -exec rm -rf -- {} +
 h=/home/shard
+# A run owns both folders, so it can lock the next one out.
+chmod 755 /workspace $h
+find /workspace /tmp /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -user shard -exec rm -rf -- {} +
 find $h -mindepth 1 '(' -path $h/.cache -o -path $h/.m2/repository -o -path $h/go/pkg -o -path $h/.rustup \\
   -o -path $h/.cargo/registry -o -path $h/.cargo/git -o -path $h/.bun/install/cache -o -path $h/.npm \\
   -o -path $h/.gradle/caches ')' -prune -o ! -type d -exec rm -f -- {} +
@@ -110,6 +116,7 @@ const payloadError = (p: unknown): string | null => {
   if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every((a) => typeof a === "string")) {
     return "`cmd` must be a non-empty string array";
   }
+  if (cmd[0].includes("=")) return "`cmd` must start with a program: use `env` for variables";
   if (env !== undefined && !isObject(env)) return "`env` must be an object of strings";
   for (const [k, v] of Object.entries(env ?? {})) {
     if (!ENV_NAME.test(k) || typeof v !== "string") return `\`env\` has a bad name or value: ${k.slice(0, 100)}`;
@@ -182,8 +189,7 @@ export class Sandbox extends DurableObject<Env> {
     if (!c) throw new Error("Container attachment is unavailable");
     if (!c.running) {
       const image = c.images[this.image] ?? c.images.sandbox;
-      const enableInternet = (this.env.SANDBOX_INTERNET ?? "on") === "on";
-      c.start({ image, instance: this.instance, enableInternet });
+      c.start({ image, instance: this.instance, enableInternet: internetOn(this.env) });
       await c.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
     }
     return c;
@@ -212,7 +218,7 @@ export class Sandbox extends DurableObject<Env> {
     }
   }
 
-  /** For a run whose slot was busy: nothing will use this container again, so stop paying for it. */
+  /** For a run without a slot, or whose slot was busy: nothing will use this container again, so stop paying for it. */
   async runOnce(payload: ExecPayload): Promise<ShardResult | null> {
     try {
       return await this.runShard(payload);
@@ -300,11 +306,10 @@ export default {
       if (error) return json({ error }, 400);
       const payload = body as ExecPayload;
       if (payload.slot === undefined) {
-        const stub = env.SANDBOX.getByName(`shard-${payload.shardId ?? crypto.randomUUID()}`);
-        return json(await stub.runShard(payload));
+        return json(await env.SANDBOX.getByName(`shard-${crypto.randomUUID()}`).runOnce(payload));
       }
       // A slot pins the shard to a warm container (one per slot + instance type).
-      const pool = `pool-${payload.image ?? "sandbox"}-${payload.instance ?? "standard-4"}-${payload.slot}`;
+      const pool = `pool-${payload.image ?? "sandbox"}-${payload.instance ?? "standard-4"}-${payload.slot}${internetOn(env) ? "" : "-offline"}`;
       const result = await env.SANDBOX.getByName(pool).runShard(payload, SLOT_WAIT_MS);
       return json(result ?? (await env.SANDBOX.getByName(`shard-${crypto.randomUUID()}`).runOnce(payload)));
     }

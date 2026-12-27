@@ -187,9 +187,8 @@ describe("shell injection", () => {
       { runId: "b", files: `1; touch ${pwned}; ` },
       { runId: "c", shards: `1; touch ${pwned}; ` },
     ]) {
-      await post("/v0/bench", body);
+      expect((await post("/v0/bench", body)).status).toBe(404);
     }
-    await Bun.sleep(300); // The bench ran in the background.
     expect(Fs.existsSync(pwned)).toBe(false);
   });
 
@@ -262,6 +261,16 @@ describe("warm slots", () => {
     expect(Fs.existsSync(marker)).toBe(false);
   });
 
+  test("a run cannot lock the next one out of its folders", async () => {
+    await sh(`chmod 000 ${root}/workspace ${root}/home/shard`);
+    expect((await sh("echo ok > $HOME/f && cat $HOME/f")).stdout).toBe("ok\n");
+  });
+
+  test("runs without a slot never share a container, which is stopped afterwards", async () => {
+    for (let i = 0; i < 2; i++) await run({ shardId: "same", cmd: ["true"] });
+    expect([...containers.values()].map((c) => c.destroyed)).toEqual([true, true]);
+  });
+
   test("a leftover process that holds stdout does not hang the run", async () => {
     const startedAt = Date.now();
     const r = await sh("sleep 4 & echo done");
@@ -286,11 +295,9 @@ test("output is cut, not collected without end", async () => {
 
 test("internet access can be turned off", async () => {
   await sh("true");
-  expect([...containers.values()][0]?.started?.enableInternet).toBe(true);
-  containers.get("pool-sandbox-standard-4-0")!.running = false;
-  env.SANDBOX_INTERNET = "off";
+  env.SANDBOX_INTERNET = "off"; // The first container is still warm, with internet access.
   await sh("true");
-  expect([...containers.values()][0]?.started?.enableInternet).toBe(false);
+  expect([...containers.values()].map((c) => c.started?.enableInternet)).toEqual([true, false]);
 });
 
 test("bad payloads are refused before a container starts", async () => {
@@ -299,6 +306,7 @@ test("bad payloads are refused before a container starts", async () => {
     "null",
     { cmd: [] },
     { cmd: ["echo", 1] },
+    { cmd: ["A=1", "echo"] },
     { cmd: ["a\0b"] },
     { cmd: ["x".repeat(200_000)] },
     { cmd: Array(20).fill("x".repeat(100_000)) },
@@ -342,7 +350,7 @@ describe("deploy files", () => {
     expect(accounts).toEqual(["YOUR_CLOUDFLARE_ACCOUNT_ID", "YOUR_CLOUDFLARE_ACCOUNT_ID"]);
   });
 
-  test("wrangler stops a deploy without the token", () => {
+  test("the token is listed as required, so that wrangler stops without it", () => {
     expect(read("wrangler.jsonc")).toMatch(/"secrets": \{ "required": \["SANDBOX_TOKEN"\] \}/);
   });
 
