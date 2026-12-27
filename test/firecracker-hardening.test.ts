@@ -162,9 +162,17 @@ describe("Firecracker host side (no KVM needed)", () => {
     const first = Fc.ensureBaseFirecrackerSnapshot(fake.cfg);
     while (fake.snapshotsMade() === 0) await Bun.sleep(5);
     await Bun.sleep(50);
+    // Another server on the same data folder does not know about the first one's work.
+    const script = `import { ensureBaseFirecrackerSnapshot as make } from ${JSON.stringify(Path.join(REPO, "src/sandbox/firecracker.ts"))};
+      await make(${JSON.stringify(fake.cfg)});
+      process.exit((await Bun.file(${JSON.stringify(Path.join(Path.dirname(fake.cfg.firecrackerBin), "log"))}).text()).includes('"created"') ? 0 : 1);`;
+    const other = Bun.spawn([process.execPath, "-e", script], { stdout: "ignore", stderr: "inherit" });
     await Fc.ensureBaseFirecrackerSnapshot(fake.cfg);
     expect(fake.log().some((e) => e.path === "created")).toBe(true);
-    await first;
+    const { snapshotDir } = await first;
+    expect(await other.exited).toBe(0);
+    expect(Fs.readdirSync(Path.dirname(snapshotDir))).toEqual([Path.basename(snapshotDir)]);
+    expect(Fs.readdirSync(snapshotDir).sort()).toEqual(["mem.snap", "vmstate.snap"]);
   });
 
   test("a rootfs with the old init is refused with the rebuild command", async () => {

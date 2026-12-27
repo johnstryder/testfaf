@@ -409,26 +409,26 @@ export const ensureBaseFirecrackerSnapshot = async (
   const snapshotDir = Path.join(cfg.dataDir, "fc-snapshots", `base-${stamp}`);
   const vmstatePath = Path.join(snapshotDir, "vmstate.snap");
   const memPath = Path.join(snapshotDir, "mem.snap");
+  const isMade = () => Fs.existsSync(vmstatePath) && Fs.existsSync(memPath);
   const rootfsPath = Path.resolve(cfg.firecrackerRootfsPath);
 
-  // Before the files: they exist while Firecracker is still writing them.
   const existing = snapshotInFlight.get(snapshotDir);
   if (existing) return existing;
 
-  if (Fs.existsSync(vmstatePath) && Fs.existsSync(memPath)) {
+  if (isMade()) {
     return { snapshotDir, vmstatePath, memPath, rootfsPath };
   }
 
   const task = (async (): Promise<SnapshotFiles> => {
-    Fs.mkdirSync(snapshotDir, { recursive: true });
-    const apiSock = Path.join(snapshotDir, "create-api.sock");
+    // Renamed when complete, so that no other server on this data folder sees half a snapshot.
+    const parent = Path.dirname(snapshotDir);
+    Fs.mkdirSync(parent, { recursive: true });
+    const buildDir = Fs.mkdtempSync(Path.join(parent, "new-"));
+    const apiSock = Path.join(buildDir, "create-api.sock");
     const vsockRel = "vsock.sock";
-    const vsockAbs = Path.join(snapshotDir, vsockRel);
-    Fs.rmSync(apiSock, { force: true });
-    Fs.rmSync(vsockAbs, { force: true });
 
     const fc = Bun.spawn([cfg.firecrackerBin, "--api-sock", apiSock], {
-      cwd: snapshotDir,
+      cwd: buildDir,
       stdout: "pipe",
       stderr: "ignore",
     });
@@ -466,15 +466,18 @@ export const ensureBaseFirecrackerSnapshot = async (
       await fcApiMustOk(apiSock, "PATCH", "/vm", { state: "Paused" });
       await fcApiMustOk(apiSock, "PUT", "/snapshot/create", {
         snapshot_type: "Full",
-        snapshot_path: vmstatePath,
-        mem_file_path: memPath,
+        snapshot_path: Path.join(buildDir, Path.basename(vmstatePath)),
+        mem_file_path: Path.join(buildDir, Path.basename(memPath)),
       });
+      Fs.rmSync(apiSock, { force: true });
+      Fs.rmSync(Path.join(buildDir, vsockRel), { force: true });
+      try {
+        Fs.renameSync(buildDir, snapshotDir);
+      } catch (err) {
+        if (!isMade()) throw err; // Else another server was first.
+      }
 
       return { snapshotDir, vmstatePath, memPath, rootfsPath };
-    } catch (err) {
-      Fs.rmSync(vmstatePath, { force: true });
-      Fs.rmSync(memPath, { force: true });
-      throw err;
     } finally {
       try {
         fc.kill("SIGKILL");
@@ -482,8 +485,7 @@ export const ensureBaseFirecrackerSnapshot = async (
         // already dead
       }
       await fc.exited;
-      Fs.rmSync(apiSock, { force: true });
-      Fs.rmSync(vsockAbs, { force: true });
+      Fs.rmSync(buildDir, { recursive: true, force: true });
     }
   })();
 
