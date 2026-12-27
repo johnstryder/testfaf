@@ -3,28 +3,45 @@
  * (`extends DurableObject` + `this.ctx.container`). It does not use the legacy
  * `Container` / `Sandbox` base classes, whose maintenance ends 2026-12-31.
  *
- * Routes (all except /health need `Authorization: Bearer $SANDBOX_TOKEN` when set):
+ * Routes (/v0/exec needs `Authorization: Bearer $SANDBOX_TOKEN`):
  *   GET  /health
- *   POST /v0/exec           run one shard: { shardId?, cmd[], env?, timeoutMs?, files?[] }
- *   POST /v0/bench          start the 11-language benchmark in one container
- *                           { runId?, files?, shards?, only? } -> { runId }
- *   GET  /v0/bench/:runId   { done, exitCode?, result?, log }
+ *   POST /v0/exec   run one shard: { shardId?, slot?, cmd[], env?, timeoutMs?, files?[] }
  *
- * Deploy:
- *   cd deploy/cloudflare && bun install && bun run deploy
+ * Deploy (without a token, wrangler stops and a running Worker answers 503):
+ *   cd deploy/cloudflare && bun install
+ *   echo "SANDBOX_TOKEN=$(openssl rand -hex 32)" > .dev.vars    # git ignores it
+ *   CLOUDFLARE_ACCOUNT_ID=... bun run deploy --secrets-file .dev.vars
+ * Give testfaf the same token as TESTFAF_CF_SANDBOX_TOKEN.
  */
 import { DurableObject } from "cloudflare:workers";
+import { createHash, timingSafeEqual } from "node:crypto";
 
 const INACTIVITY_TIMEOUT_MS = 20 * 60 * 1000;
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const DEFAULT_TIMEOUT_MS = 60_000;
+const MAX_TIMEOUT_MS = 60 * 60 * 1000;
+/** A Durable Object call takes 32 MiB at most. */
+const MAX_BODY_BYTES = 31 * 1024 * 1024;
+/** Linux takes 128 KiB per argument and about 2 MiB for all of them. */
+const MAX_ARG_BYTES = 128 * 1024 - 1;
+const MAX_ARGS_BYTES = 1024 * 1024;
+/** Kept of stdout and of stderr. The rest is read and dropped. */
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+const MAX_SLOT = 1023;
+/** How long a run waits for a busy slot before it gets a container of its own. */
+const SLOT_WAIT_MS = 5000;
 const SHARD_PATH =
-  "/usr/local/go/bin:/root/.cargo/bin:/root/.bun/bin:/usr/local/zig:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  "/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/zig:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 type Instance = "lite" | "basic" | "standard-1" | "standard-2" | "standard-3" | "standard-4";
 const INSTANCES = new Set<string>(["lite", "basic", "standard-1", "standard-2", "standard-3", "standard-4"]);
 
 interface Env {
   SANDBOX: DurableObjectNamespace<Sandbox>;
   SANDBOX_TOKEN?: string;
+  /** "on" (default) or "off". Tests need it to download Go, Cargo and Maven dependencies. */
+  SANDBOX_INTERNET?: string;
 }
 
 interface ExecPayload {
@@ -39,19 +56,116 @@ interface ExecPayload {
   files?: Array<{ path: string; contentBase64: string }>;
 }
 
-interface BenchPayload {
-  runId?: string;
-  files?: number;
-  shards?: number;
-  only?: string;
+interface ShardResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut: boolean;
 }
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
-const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Unpacks the `path<TAB>base64` lines on stdin into the current folder. */
+const STAGE_SCRIPT = `
+while IFS=$'\\t' read -r p b; do
+  p="./$p"
+  mkdir -p "\${p%/*}" && printf %s "$b" | base64 -d > "$p" || exit 98
+done`;
+
+/**
+ * Runs one shard: $1 = timeout in seconds, $2 = STAGE_SCRIPT, then NAME=value pairs and the command.
+ * Values only ever arrive as arguments, never inside the script text.
+ *
+ * This script runs as root. Everything it runs for a shard is the user "shard", so the next run
+ * can stop and delete all that is left. Package caches in its home stay, to keep a slot warm.
+ */
+const SHARD_SCRIPT = `
+secs=$1 stage=$2; shift 2
+id -u shard > /dev/null 2>&1 || { echo "[testfaf] this image has no user 'shard': push the images again with push-image.sh" >&2; exit 97; }
+drop="setpriv --reuid=shard --regid=shard --clear-groups --no-new-privs"
+stop_all() { $drop bash -c 'kill -KILL -1' 2> /dev/null; }
+stop_all
+find /workspace /tmp /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -user shard -exec rm -rf -- {} +
+h=/home/shard
+find $h -mindepth 1 '(' -path $h/.cache -o -path $h/.m2/repository -o -path $h/go/pkg -o -path $h/.rustup \\
+  -o -path $h/.cargo/registry -o -path $h/.cargo/git -o -path $h/.bun/install/cache -o -path $h/.npm \\
+  -o -path $h/.gradle/caches ')' -prune -o ! -type d -exec rm -f -- {} +
+$drop mkdir /workspace/shard && cd /workspace/shard || exit 97
+$drop bash -c "$stage" || exit 98
+SECONDS=0
+timeout -k 5 "$secs" $drop env HOME=$h USER=shard "$@" < /dev/null
+code=$?
+# timeout reports 137, not 124, when the command ignored the first signal.
+if [ $code = 137 ] && [ $SECONDS -ge "$secs" ]; then code=124; fi
+stop_all
+exit $code`;
+
+/** Returns what is wrong with the payload, or null. */
+const payloadError = (p: unknown): string | null => {
+  if (!isObject(p)) return "the body must be a JSON object";
+  const { cmd, env, files, shardId, slot, instance, image, timeoutMs } = p;
+  if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every((a) => typeof a === "string")) {
+    return "`cmd` must be a non-empty string array";
+  }
+  if (env !== undefined && !isObject(env)) return "`env` must be an object of strings";
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (!ENV_NAME.test(k) || typeof v !== "string") return `\`env\` has a bad name or value: ${k.slice(0, 100)}`;
+  }
+  let argsBytes = 0;
+  for (const arg of [...(cmd as Array<string>), ...Object.entries(env ?? {}).map(([k, v]) => `${k}=${v}`)]) {
+    const bytes = encoder.encode(arg).length;
+    argsBytes += bytes;
+    if (arg.includes("\0")) return "`cmd` and `env` must not contain NUL";
+    if (bytes > MAX_ARG_BYTES || argsBytes > MAX_ARGS_BYTES) return "`cmd` and `env` are too large";
+  }
+  if (
+    timeoutMs !== undefined &&
+    !(typeof timeoutMs === "number" && timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_MS)
+  ) {
+    return `\`timeoutMs\` must be above 0 and at most ${MAX_TIMEOUT_MS}`;
+  }
+  if (shardId !== undefined && !(typeof shardId === "string" && NAME.test(shardId))) return "bad `shardId`";
+  if (slot !== undefined && !(Number.isInteger(slot) && (slot as number) >= 0 && (slot as number) <= MAX_SLOT)) {
+    return `\`slot\` must be a whole number from 0 to ${MAX_SLOT}`;
+  }
+  if (instance !== undefined && !INSTANCES.has(instance as string)) return "bad `instance`";
+  if (image !== undefined && !(typeof image === "string" && NAME.test(image))) return "bad `image`";
+  if (files !== undefined && !Array.isArray(files)) return "`files` must be an array";
+  for (const f of files ?? []) {
+    if (!isObject(f) || typeof f.path !== "string" || typeof f.contentBase64 !== "string") {
+      return "each file needs a string `path` and `contentBase64`";
+    }
+    // Tab and newline separate the manifest, and bash drops NUL. Empty segments cover absolute paths.
+    if (/[\t\n\0]/.test(f.path) || f.path.split("/").some((s) => s === "" || s === "." || s === "..")) {
+      return `bad file path: ${JSON.stringify(f.path.slice(0, 200))}`;
+    }
+    if (!BASE64.test(f.contentBase64)) return `bad base64 for ${JSON.stringify(f.path.slice(0, 200))}`;
+  }
+  return null;
+};
+
+/** Reads a stream to its end, but keeps only the first `max` bytes. */
+const readCapped = async (stream: ReadableStream | null, max: number): Promise<{ text: string; cut: boolean }> => {
+  const decoder = new TextDecoder();
+  let text = "";
+  let left = max;
+  let cut = false;
+  for await (const chunk of (stream ?? []) as AsyncIterable<Uint8Array>) {
+    if (chunk.length > left) cut = true;
+    if (left > 0) text += decoder.decode(chunk.subarray(0, left), { stream: true });
+    left = Math.max(0, left - chunk.length);
+  }
+  return { text: text + decoder.decode(), cut };
+};
 
 export class Sandbox extends DurableObject<Env> {
   private instance: Instance = "standard-4";
   private image: string = "sandbox";
+  /** Settles when every run that asked for this container before has finished. */
+  private lastRun: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -68,56 +182,72 @@ export class Sandbox extends DurableObject<Env> {
     if (!c) throw new Error("Container attachment is unavailable");
     if (!c.running) {
       const image = c.images[this.image] ?? c.images.sandbox;
-      c.start({ image, instance: this.instance, enableInternet: true });
+      const enableInternet = (this.env.SANDBOX_INTERNET ?? "on") === "on";
+      c.start({ image, instance: this.instance, enableInternet });
       await c.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
     }
     return c;
   }
 
-  private async sh(script: string, cwd = "/workspace") {
-    const c = await this.ensureRunning();
-    const p = await c.exec(["/bin/bash", "-lc", script], { cwd });
-    const out = await p.output();
-    return {
-      exitCode: out.exitCode,
-      stdout: decoder.decode(out.stdout),
-      stderr: decoder.decode(out.stderr),
-    };
+  /**
+   * Runs one shard at a time, since runs share the container's folders and processes.
+   * Returns null if the container stays busy for `maxWaitMs`.
+   */
+  async runShard(payload: ExecPayload, maxWaitMs?: number): Promise<ShardResult | null> {
+    const before = this.lastRun;
+    let done!: () => void;
+    const mine = new Promise<void>((resolve) => (done = resolve));
+    this.lastRun = before.then(() => mine);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const free = before.then(() => true);
+      const waited = new Promise<boolean>((resolve) => {
+        if (maxWaitMs !== undefined) timer = setTimeout(() => resolve(false), maxWaitMs);
+      });
+      if (!(await Promise.race([free, waited]))) return null;
+      return await this.exec(payload);
+    } finally {
+      clearTimeout(timer);
+      done();
+    }
+  }
+
+  /** For a run whose slot was busy: nothing will use this container again, so stop paying for it. */
+  async runOnce(payload: ExecPayload): Promise<ShardResult | null> {
+    try {
+      return await this.runShard(payload);
+    } finally {
+      await this.ctx.container?.destroy().catch(() => undefined);
+    }
   }
 
   /** One container exec per shard: files arrive on stdin, then the test command runs. */
-  async runShard(payload: ExecPayload) {
+  private async exec(payload: ExecPayload): Promise<ShardResult> {
     const startedAt = Date.now();
-    if (payload.instance && INSTANCES.has(payload.instance)) this.instance = payload.instance as Instance;
-    if (payload.image && NAME.test(payload.image)) this.image = payload.image;
-    const workDir = `/workspace/shard`;
+    if (payload.instance) this.instance = payload.instance as Instance;
+    if (payload.image) this.image = payload.image;
     try {
       const c = await this.ensureRunning();
-      const manifest = (payload.files ?? [])
-        .filter((f) => f.path && !f.path.startsWith("/") && !f.path.includes("..") && !/[\t\n]/.test(f.path))
-        .map((f) => `${f.path}\t${f.contentBase64}\n`)
-        .join("");
-      const envExports = Object.entries(payload.env ?? {})
-        .filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
-        .map(([k, v]) => `export ${k}=${q(v)}; `)
-        .join("");
-      const secs = Math.ceil((payload.timeoutMs ?? 60000) / 1000);
-      const script =
-        `rm -rf ${q(workDir)} && mkdir -p ${q(workDir)} && cd ${q(workDir)} || exit 97; ` +
-        `while IFS=$'\\t' read -r p b; do mkdir -p "$(dirname "$p")" && printf %s "$b" | base64 -d > "$p" || exit 98; done; ` +
-        `${envExports}exec timeout ${secs} ${payload.cmd.map(q).join(" ")}`;
-      const p = await c.exec(["/bin/bash", "-c", script], {
-        cwd: "/workspace",
-        env: { PATH: SHARD_PATH },
-        stdin: new Blob([manifest]).stream(),
-      });
-      const out = await p.output();
+      const manifest = (payload.files ?? []).map((f) => `${f.path}\t${f.contentBase64}\n`).join("");
+      const secs = Math.ceil((payload.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000);
+      const vars = Object.entries(payload.env ?? {}).map(([k, v]) => `${k}=${v}`);
+      const p = await c.exec(
+        ["/bin/bash", "-c", SHARD_SCRIPT, "shard", String(secs), STAGE_SCRIPT, ...vars, ...payload.cmd],
+        { cwd: "/", env: { PATH: SHARD_PATH }, stdin: new Blob([manifest]).stream() },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        readCapped(p.stdout, MAX_OUTPUT_BYTES),
+        readCapped(p.stderr, MAX_OUTPUT_BYTES),
+        p.exitCode,
+      ]);
+      const note = (name: string, cut: boolean) =>
+        cut ? `\n[testfaf] ${name} was cut at ${MAX_OUTPUT_BYTES} bytes` : "";
       return {
-        exitCode: out.exitCode,
-        stdout: decoder.decode(out.stdout),
-        stderr: decoder.decode(out.stderr),
+        exitCode,
+        stdout: stdout.text,
+        stderr: stderr.text + note("stdout", stdout.cut) + note("stderr", stderr.cut),
         durationMs: Date.now() - startedAt,
-        timedOut: out.exitCode === 124,
+        timedOut: exitCode === 124,
       };
     } catch (err) {
       return {
@@ -129,45 +259,26 @@ export class Sandbox extends DurableObject<Env> {
       };
     }
   }
-
-  async startBench(p: BenchPayload) {
-    const args = [
-      "--files", String(p.files ?? 16),
-      "--shards", String(p.shards ?? 4),
-      "--work-dir", "/workspace/bench",
-      ...(p.only ? ["--only", p.only] : []),
-    ];
-    // Run detached; results land in /workspace/bench.json, progress in bench.log.
-    await this.sh(
-      `rm -f /workspace/bench.* && cd /opt/testfaf && ` +
-        `(nohup bash -c 'bun run bench/run-language-benchmarks.ts ${args.map(q).join(" ")} ` +
-        `> /workspace/bench.json 2> /workspace/bench.log; echo $? > /workspace/bench.exit' ` +
-        `> /dev/null 2>&1 &)`,
-    );
-    const cpu = await this.sh("nproc; free -g | awk '/Mem:/{print $2}'");
-    return { started: true, host: cpu.stdout.trim().split("\n") };
-  }
-
-  async benchStatus() {
-    const r = await this.sh(
-      "cat /workspace/bench.exit 2>/dev/null; echo ---; tail -c 4000 /workspace/bench.log 2>/dev/null",
-    );
-    const [exitPart, log] = r.stdout.split("---\n");
-    const done = exitPart.trim() !== "";
-    let result: unknown = null;
-    if (done) {
-      const j = await this.sh("cat /workspace/bench.json");
-      try {
-        result = JSON.parse(j.stdout);
-      } catch {
-        result = j.stdout.slice(0, 4000);
-      }
-    }
-    return { done, exitCode: done ? Number(exitPart.trim()) : null, result, log };
-  }
 }
 
-const q = (arg: string): string => `'${arg.replace(/'/g, "'\\''")}'`;
+/** Compares hashes, so neither the length nor the content of the token shows in the timing. */
+const sameSecret = (a: string, b: string): boolean => {
+  const hash = (s: string) => createHash("sha256").update(s).digest();
+  return timingSafeEqual(hash(a), hash(b));
+};
+
+/** Reads the JSON body: undefined if it is too large, null if it is not JSON. */
+const readBody = async (request: Request): Promise<unknown> => {
+  if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) return undefined;
+  const chunks: Array<Uint8Array> = [];
+  let size = 0;
+  for await (const chunk of (request.body ?? []) as AsyncIterable<Uint8Array>) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) return undefined;
+    chunks.push(chunk);
+  }
+  return new Response(new Blob(chunks)).json().catch(() => null);
+};
 
 export default {
   async fetch(request, env): Promise<Response> {
@@ -175,36 +286,27 @@ export default {
     if (url.pathname === "/health" && request.method === "GET") {
       return json({ ok: true, backend: "cloudflare-containers" });
     }
-    if (env.SANDBOX_TOKEN) {
-      const auth = request.headers.get("authorization") ?? "";
-      if (auth !== `Bearer ${env.SANDBOX_TOKEN}`) return json({ error: "Unauthorized" }, 401);
+    if (!env.SANDBOX_TOKEN) {
+      return json({ error: "SANDBOX_TOKEN is not set. Run: npx wrangler secret put SANDBOX_TOKEN" }, 503);
+    }
+    if (!sameSecret(request.headers.get("authorization") ?? "", `Bearer ${env.SANDBOX_TOKEN}`)) {
+      return json({ error: "Unauthorized" }, 401);
     }
 
     if (url.pathname === "/v0/exec" && request.method === "POST") {
-      const payload = (await request.json().catch(() => null)) as ExecPayload | null;
-      if (!payload || !Array.isArray(payload.cmd) || payload.cmd.length === 0) {
-        return json({ error: "`cmd` must be a non-empty string array" }, 400);
+      const body = await readBody(request);
+      if (body === undefined) return json({ error: `the body is over ${MAX_BODY_BYTES} bytes` }, 413);
+      const error = payloadError(body);
+      if (error) return json({ error }, 400);
+      const payload = body as ExecPayload;
+      if (payload.slot === undefined) {
+        const stub = env.SANDBOX.getByName(`shard-${payload.shardId ?? crypto.randomUUID()}`);
+        return json(await stub.runShard(payload));
       }
       // A slot pins the shard to a warm container (one per slot + instance type).
-      const id =
-        typeof payload.slot === "number" && Number.isInteger(payload.slot) && payload.slot >= 0
-          ? `pool-${payload.image && NAME.test(payload.image) ? payload.image : "sandbox"}-${INSTANCES.has(payload.instance ?? "") ? payload.instance : "standard-4"}-${payload.slot}`.slice(0, 63)
-          : `shard-${(payload.shardId ?? crypto.randomUUID()).toLowerCase()}`.slice(0, 63);
-      return json(await env.SANDBOX.getByName(id).runShard(payload));
-    }
-
-    if (url.pathname === "/v0/bench" && request.method === "POST") {
-      const p = ((await request.json().catch(() => ({}))) ?? {}) as BenchPayload;
-      const runId = (p.runId ?? `bench-${Date.now()}`).toLowerCase();
-      if (!NAME.test(runId)) return json({ error: "bad runId" }, 400);
-      const r = await env.SANDBOX.getByName(runId).startBench(p);
-      return json({ runId, ...r });
-    }
-
-    const m = /^\/v0\/bench\/([^/]+)$/.exec(url.pathname);
-    if (m && request.method === "GET") {
-      if (!NAME.test(m[1])) return json({ error: "bad runId" }, 400);
-      return json(await env.SANDBOX.getByName(m[1]).benchStatus());
+      const pool = `pool-${payload.image ?? "sandbox"}-${payload.instance ?? "standard-4"}-${payload.slot}`;
+      const result = await env.SANDBOX.getByName(pool).runShard(payload, SLOT_WAIT_MS);
+      return json(result ?? (await env.SANDBOX.getByName(`shard-${crypto.randomUUID()}`).runOnce(payload)));
     }
 
     return json({ error: "Not found" }, 404);
