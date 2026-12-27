@@ -267,13 +267,13 @@ def task(job: dict) -> dict:
     with (tmp / "out").open("wb") as out:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
         while True:
-            pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+            pid, status = os.waitpid(proc.pid, os.WNOHANG)
             if pid:
                 break
-            if time.monotonic() - start > TIMEOUT:
+            if time.monotonic() - start > job.get("timeout", TIMEOUT):
                 timed_out = True
                 os.killpg(proc.pid, signal.SIGKILL)
-                _, status, usage = os.wait4(proc.pid, 0)
+                _, status = os.waitpid(proc.pid, 0)
                 break
             time.sleep(0.02)
         proc.returncode = os.waitstatus_to_exitcode(status)
@@ -282,8 +282,7 @@ def task(job: dict) -> dict:
         os.killpg(proc.pid, signal.SIGKILL)  # servers a test left behind
     result = {
         "id": job["id"], "mode": mode, "files": files, "wall": round(wall, 3),
-        "cpu": round(usage.ru_utime + usage.ru_stime, 3), "exit": proc.returncode,
-        "timed_out": timed_out, "tests": parse_junit(xml),
+        "exit": proc.returncode, "timed_out": timed_out, "tests": parse_junit(xml),
     }
     if proc.returncode not in (0, 1, 5):
         result["tail"] = (tmp / "out").read_text(errors="replace")[-1500:]
@@ -406,6 +405,9 @@ def run(repo: str) -> None:
     state_file = ROOT / repo / "state.json"
     state = json.loads(state_file.read_text()) if state_file.exists() else {
         "done": [], "shards": [[] for _ in range(SHARDS)], "shard_trace": {}, "file_trace": {}, "cost": {}}
+    if state.get("started") not in (None, *state["done"]):
+        # testmon's data files may already know that commit, so a retry would flatter testmon.
+        sys.exit(f"{repo}: {state['started'][:8]} was cut short. Delete {state_file.parent}/state.json and {out}, then run again.")
     if not state["done"]:
         for old in (ROOT / repo).glob("testmon-*.db*"):
             old.unlink()
@@ -416,6 +418,7 @@ def run(repo: str) -> None:
                 continue
             with lock():
                 began = time.monotonic()
+                state_file.write_text(json.dumps(state | {"started": sha}))
                 diff = Diff(source, order[index - 1], sha) if index else None
                 resync = diff is None or any(re.search(r"(^|/)(pyproject\.toml|uv\.lock)$", p) for p in diff.all)
                 move(repo, sha, resync)
@@ -466,8 +469,6 @@ def step(repo: str, sha: str, files: list[str], diff: Diff | None, state: dict, 
             why = diff.hits(state["shard_trace"].get(str(i)))
         if why:
             why_shard[str(i)] = why
-    # What the same shards would do with only the lockfile rule. Not run, only counted.
-    lean = [i for i, s in enumerate(shards) if diff is None or diff.deps or set(s) - before[i] or diff.hits(state["shard_trace"].get(str(i)))]
 
     jobs = list(file_jobs)
     for i, s in enumerate(shards):
@@ -493,7 +494,7 @@ def step(repo: str, sha: str, files: list[str], diff: Diff | None, state: dict, 
     return {
         "files": files, "shards": shards, "runs": results,
         "changed": diff.all if diff else [], "stale": sorted(diff.stale) if diff else [], "opened": opened, "full_run": diff.full_run if diff else [],
-        "selected": {"file": why_file, "shard": why_shard, "shard_lean": lean},
+        "selected": {"file": why_file, "shard": why_shard},
     }
 
 
@@ -523,7 +524,7 @@ def cost(repo: str) -> None:
     """Time every shard twice, untraced and traced, and every test file once, at the last commit."""
     shards = json.loads((ROOT / repo / "state.json").read_text())["shards"]
     files = [{"id": f, "repo": repo, "mode": "file", "files": [f], "trace": True} for s in shards for f in s]
-    times: dict[str, dict[str, list[float]]] = {}
+    done: list[tuple[str, dict]] = []
     with ProcessPoolExecutor(WORKERS) as pool:
         for again in range(2):
             jobs = [] if again else list(files)
@@ -534,9 +535,21 @@ def cost(repo: str) -> None:
             random.Random(again).shuffle(jobs)
             jobs.sort(key=lambda j: j["mode"] == "file")
             with lock():
-                for job, r in zip(jobs, pool.map(task, jobs)):
-                    way = "design" if job.get("design") else job["mode"]
-                    times.setdefault(way, {}).setdefault(r["id"], []).append(finished(r))
+                done += [("design" if j.get("design") else j["mode"], r)
+                         for j, r in zip(jobs, pool.map(task, [{**j, "timeout": 900} for j in jobs]))]
+    # A run that died early looks fast. Keep only runs that ended and ran every test the untraced run did.
+    every: dict[str, set[str]] = {}
+    for way, r in done:
+        for f, tests in r["tests"].items() if way == "full" else ():
+            every.setdefault(f, set()).update(tests)
+    times: dict[str, dict[str, list[float]]] = {}
+    for way, r in done:
+        seconds = finished(r)
+        short = sum(len(every.get(f, set()) - set(r["tests"].get(f, {}))) for f in r["files"])
+        if short or not (r["hung"] or r["exit"] in (0, 1, 5)):
+            print(f"{repo}: dropped {way} {r['id']}: exit {r['exit']}, {seconds:.0f} s, {short} tests missing {r.get('tail', '')[-300:]!r}", flush=True)
+        else:
+            times.setdefault(way, {}).setdefault(r["id"], []).append(seconds)
     (ROOT / repo / "cost.json").write_text(json.dumps(times))
     print(f"{repo}: " + ", ".join(f"{way} {sum(map(sum, t.values())):.0f} s" for way, t in times.items()), flush=True)
 

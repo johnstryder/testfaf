@@ -4,17 +4,38 @@ Status: measured 2026-12-27 for the plan in [runtime-trace-selection.md](./runti
 
 ## Answer: drop the plan for Python
 
-- **As designed, tracing does not pay.** With the plan's own strace command, test runs used 86% more machine time than running everything on narwhals, 20% more on strawberry and 98% more on marimo. A lighter strace command only got strawberry to break-even (1% saved).
-- **Even free tracing would leave the plan far behind testmon.** At zero cost it would save 13%, 14% and 25%.
-- **pytest-testmon beat the plan on all three repos.** It saved 32%, 32% and 82% of machine time. It tracks which code a test ran, not which files it opened.
-- **One result goes the other way.** With looser rules than the plan's, shard tracing saved 58% on strawberry, more than testmon. The same rules saved 3% on narwhals and lost 6% on marimo, and they are less safe.
-- If Python selection is still wanted, try pytest-testmon inside each shard first. That is different work from the plan's PRs 3 to 5.
+| Machine time saved | narwhals | strawberry | marimo |
+|---|---:|---:|---:|
+| The plan, its own strace | -86.0% | -22.2% | -99.4% |
+| The plan, lighter strace | -35.8% | -1.1% | -49.7% |
+| The plan, free tracing | 12.8% | 14.3% | 24.9% |
+| Looser rules, lighter strace | 2.2% | 57.3% | -8.4% |
+| Looser rules, free tracing | 37.3% | 63.6% | 45.8% |
+| pytest-testmon | 31.8% | 31.9% | 82.5% |
+
+A minus sign means slower than running every test each time.
+
+- **As written, the plan does not pay.** With its own strace command it was slower than running everything on all three repos. pytest-testmon beat it on all three, even if tracing were free.
+- **Looser rules look good only when no Python changed.** They saved 57.3% on strawberry, because 13 of its 20 commits touch no Python. On the commits that do, they saved 13.9% and testmon saved 63.1%.
+- **A free tracer with looser rules is the best case against this answer.** It would beat testmon's result on narwhals and strawberry. But those rules are less safe than the plan's, and no faster tracer was tested here. On strawberry, one testmon setting should close the gap: about 67% saved instead of 32%, an estimate explained [below](#why-tracing-skips-so-little).
+- **If Python selection is still wanted, try pytest-testmon inside each shard first.** It tracks which code a test ran, not which files it opened. It has its own problems, listed below.
+
+Only commits that touch Python (14, 7 and 14 of 20):
+
+| Machine time saved | narwhals | strawberry | marimo |
+|---|---:|---:|---:|
+| The plan, its own strace | -101.8% | -39.3% | -121.8% |
+| The plan, lighter strace | -47.3% | -15.6% | -66.5% |
+| The plan, free tracing | 5.4% | 2.0% | 16.7% |
+| Looser rules, lighter strace | -16.3% | 13.9% | -53.3% |
+| Looser rules, free tracing | 25.5% | 26.6% | 23.3% |
+| pytest-testmon | 10.3% | 63.1% | 78.6% |
 
 This says nothing about other languages. Only Python was measured.
 
 ## Results
 
-20 commits in a row per repo, each compared with its parent. 16 shards. A minus sign means slower than running everything.
+20 commits in a row per repo, each compared with its parent. 16 shards.
 
 ### narwhals
 
@@ -22,10 +43,10 @@ This says nothing about other languages. Only Python was measured.
 
 | Way | Test files skipped | Machine time saved | Wall time saved | Ran everything | Ran nothing | Real misses |
 |---|---:|---:|---:|---:|---:|---:|
-| Shard tracing, as designed | 14.3% | -35.0% | -33.2% | 17/20 | 2/20 | 0 |
-| Shard tracing, best case | 38.0% | 2.8% | -8.6% | 12/20 | 4/20 | 0 |
-| Per-file tracing, as designed | 22.3% | -308.8% | -169.7% | 11/20 | 2/20 | 0 |
-| Per-file tracing, best case | 42.1% | -203.1% | -104.0% | 8/20 | 4/20 | 0 |
+| Shard tracing, as designed | 14.3% | -35.8% | -17.0% | 17/20 | 2/20 | 0 |
+| Shard tracing, looser rules | 38.0% | 2.2% | 1.5% | 12/20 | 4/20 | 0 |
+| Per-file tracing, as designed | 22.3% | -308.0% | -169.1% | 11/20 | 2/20 | 0 |
+| Per-file tracing, looser rules | 42.1% | -202.5% | -103.7% | 8/20 | 4/20 | 0 |
 | pytest-testmon | 62.0% | 31.8% | 29.4% | 2/20 | 0/20 | 0 |
 | pytest-testmon, full run on any package change | 52.1% | 14.8% | 11.7% | 4/20 | 0/20 | 0 |
 
@@ -35,10 +56,10 @@ This says nothing about other languages. Only Python was measured.
 
 | Way | Test files skipped | Machine time saved | Wall time saved | Ran everything | Ran nothing | Real misses |
 |---|---:|---:|---:|---:|---:|---:|
-| Shard tracing, as designed | 15.6% | 1.3% | -0.8% | 16/20 | 3/20 | 0 |
-| Shard tracing, best case | 63.9% | 58.1% | 49.1% | 4/20 | 11/20 | 0 |
-| Per-file tracing, as designed | 19.5% | -205.6% | -124.3% | 16/20 | 3/20 | 0 |
-| Per-file tracing, best case | 78.4% | 17.8% | 35.4% | 4/20 | 11/20 | 0 |
+| Shard tracing, as designed | 15.6% | -1.1% | 0.9% | 16/20 | 3/20 | 0 |
+| Shard tracing, looser rules | 63.9% | 57.3% | 52.0% | 4/20 | 11/20 | 0 |
+| Per-file tracing, as designed | 19.5% | -199.8% | -120.5% | 16/20 | 3/20 | 0 |
+| Per-file tracing, looser rules | 78.4% | 19.4% | 36.6% | 4/20 | 11/20 | 0 |
 | pytest-testmon | 70.2% | 31.9% | 16.5% | 5/20 | 8/20 | 0 |
 | pytest-testmon, full run on any package change | 65.2% | 23.9% | 9.7% | 6/20 | 7/20 | 0 |
 
@@ -48,45 +69,54 @@ This says nothing about other languages. Only Python was measured.
 
 | Way | Test files skipped | Machine time saved | Wall time saved | Ran everything | Ran nothing | Real misses |
 |---|---:|---:|---:|---:|---:|---:|
-| Shard tracing, as designed | 27.2% | -47.1% | -76.8% | 13/20 | 2/20 | 0 |
-| Shard tracing, best case | 47.5% | -6.2% | -27.9% | 10/20 | 7/20 | 0 |
-| Per-file tracing, as designed | 34.7% | -97.7% | -74.6% | 13/20 | 2/20 | 0 |
-| Per-file tracing, best case | 49.9% | -51.3% | -30.3% | 10/20 | 7/20 | 0 |
+| Shard tracing, as designed | 27.2% | -49.7% | -109.8% | 13/20 | 2/20 | 0 |
+| Shard tracing, looser rules | 47.5% | -8.4% | -58.9% | 10/20 | 7/20 | 0 |
+| Per-file tracing, as designed | 34.7% | -98.3% | -75.0% | 13/20 | 2/20 | 0 |
+| Per-file tracing, looser rules | 49.9% | -51.8% | -30.6% | 10/20 | 7/20 | 0 |
 | pytest-testmon | 95.2% | 82.5% | 64.0% | 0/20 | 0/20 | 0 |
 | pytest-testmon, full run on any package change | 95.2% | 82.5% | 64.0% | 0/20 | 0/20 | 0 |
 
 - **As designed** follows the plan: per-shard traces, and lookups and folder listings count as reads.
-- **Best case** is the most any file-level trace could skip. A test reruns only if a file it really opened changed, or if the installed packages or pytest settings changed. It is less safe than the design, because it ignores new files that would change an import.
+- **Looser rules** rerun a test only if a file it really opened changed, or if the installed packages or pytest settings changed. They are less safe: they miss a new file that would change an import, and they ignore version bumps in `pyproject.toml`.
 - **Full run on any package change** is there because testmon ignores patch upgrades such as `sqlparse` 0.6.0 to 0.6.1.
 - **Machine time** adds up all processes. **Wall time** is the wait with 16 slots.
+- **Ran everything** counts commits where every test file was picked. The plan's own full-run list caused only 5, 9 and 4 of those 20. On the rest, every shard had read something that changed.
+- **Tracing times are estimates:** each commit's untraced time, multiplied by that shard's slowdown in a separate pass at the last commit. testmon and full-run times were measured during the replay.
 
 ## Why tracing skips so little
 
-1. **Importing the package opens most of it.** In narwhals and marimo nearly every test file opens the same core modules, so a one-line fix in one of them reruns everything. A better tracer does not help with this. testmon gets past it by looking inside files. It matters less in strawberry, where most commits touched no Python.
+1. **Importing the package opens most of it.** In narwhals and marimo nearly every test file opens the same core modules, so a one-line fix in one of them reruns everything. A better tracer does not help with this. testmon gets past it by looking inside files.
 2. **pytest looks at every file in the repo's top folder.** The plan counts a lookup as a read, so an edit to `CONTRIBUTING.md` or `AGENTS.md` reran all of narwhals. This one is fixable.
-3. **Release commits edit `pyproject.toml`**, which is on the plan's full-run list. Seven of the 20 strawberry commits are releases that change only a version number and notes, and the plan reran everything each time. testmon ignored the three patch releases but reran everything on the four minor ones, which is why it saved less there. The looser rules skip all seven.
+3. **Release commits edit `pyproject.toml`**, which is on the plan's full-run list. Seven of the 20 strawberry commits are releases that change only a version number and notes. The plan reran everything on all seven. testmon reran everything on four of them, because it treats the project's own version as a package upgrade. Its `testmon_ignore_dependencies` setting avoids that. I tried it by hand on the last release (`9bb680d9`): testmon ran 0 tests in 68 s of machine time, instead of all 6,976 in 806 s. If the other three behave the same, testmon saves about 67% on strawberry.
 4. **Shards share traces.** In marimo, commit `b492c182` needed 1 test file, and its shard ran 41.
 
-One process per test file selects better, but starting Python and importing the package for every file costs more than it saves, except under the looser rules on strawberry (18% saved).
+One process per test file selects better, but starting Python and importing the package for every file costs more than it saves, except under the looser rules on strawberry.
 
 ## What tracing costs
 
 | Repo | Plan's strace command | Lighter strace used here | One traced process per file | testmon's first run |
 |---|---:|---:|---:|---:|
-| narwhals | +114% | +55% | +407% | +90% |
-| strawberry | +40% | +15% | +268% | +84% |
-| marimo | +164% | +96% | +188% | +41% |
+| narwhals | +114% | +56% | +412% | +90% |
+| strawberry | +41% | +18% | +265% | +84% |
+| marimo | +168% | +101% | +189% | +41% |
 
-These are against the same tests untraced, with 32 processes on a 28-core machine. On a quieter machine the plan's command cost less on some narwhals shards (+36% on four of them).
+These are against the same tests untraced, with 32 processes on a 28-core machine. Reading the logs took a further 2.8%, 2.3% and 7.3% of full-run time, which is not in any table.
 
 One trap for anyone using strace 6.8: leaving `mmap` out of the syscall list made it far slower, as if `--seccomp-bpf` were off. Cause not known.
 
+## Problems with testmon
+
+- **It does not see data files.** marimo commit `c0afa9a4` changed `pyproject.toml` and a snapshot that `tests/test_project_dependencies.py` compares with it. testmon skipped that test. The result did not change, but a forgotten snapshot would have slipped through. It needs an extra rule for non-Python files.
+- **A big rerun costs more than a plain full run.** It was slower on 5, 5 and 0 of 20 commits, up to twice the time.
+- **It saved only 10.3% on narwhals commits that touch Python.**
+
 ## Missed tests
 
-No way skipped a test whose result really changed.
+One test changed result and was skipped by every way. It is random, so it is not counted as a real miss.
 
-- Across the 60 commits, 20 existing tests changed result and 504 tests were new. All but one were in test files that the commit itself edited.
-- The one exception was skipped by every way: marimo `f55f933e`, `test_print_code_result_matches_actual_transform_ibis` in `tests/_plugins/ui/_impl/dataframes/test_print_code.py`, passed before and an expected failure (xfail) after. It uses random inputs and the commit changed no Python. Three reruns on each side gave the same result, so it is not counted as a real miss.
+- **The test:** marimo `f55f933e`, `test_print_code_result_matches_actual_transform_ibis` in `tests/_plugins/ui/_impl/dataframes/test_print_code.py`. It passed before the commit and failed as expected (xfail) after it.
+- **Why it is random:** it tries random inputs, and the commit changed no Python. Two runs of an earlier commit, `06b000b7`, already gave both results. Once it finds a failing input it saves it, so every later run in that folder is xfail. That includes my three reruns on each side.
+- **Everything else:** across the 60 commits, 20 existing tests changed result and 504 were new. All the others were in test files that the commit itself edited.
 
 **This is weak evidence of safety.** Commits on a main branch rarely change a test's result, so there was little to miss. It does not show that any of these ways is safe.
 
@@ -99,22 +129,25 @@ No way skipped a test whose result really changed.
 - marimo's `test_cli` tests (left out in its own CI too) and its network tests were left out.
 - marimo has no lockfile, so its packages were fixed once for all 20 commits. No package upgrade was tested there.
 - The machine was shared with other jobs. All ways ran mixed together, so they were slowed alike. Small differences mean nothing.
-- Tracing times come from a separate pass at the last commit, not from the replay. The replay used the slow strace list described above. That affects speed, not which files a test opens.
-- Reading the strace logs is not included. It would make tracing slower still.
+- The replay itself traced with the slow strace list described above, so its own tracing times are not used. That affects speed, not which files a test opens.
+- One marimo test, `test_non_windows_does_not_change_event_loop_policy`, fails in full runs and passes under tracing. Not looked into.
+- Merged commits stand in for daily use. An agent checking small edits would change less each time.
 - Only Python 3.13, three repos and 60 commits. A repo whose tests import small, separate parts would do better.
 
-The study that raised the doubt ([arXiv 2605.25356](https://arxiv.org/abs/2605.25356)) found safe file-level selection skipped 7.4% of test files and saved 3.1% of time. The plan skipped more here (14% to 27%), but tracing cost about as much as it saved, or more.
+The study that raised the doubt ([arXiv 2605.25356](https://arxiv.org/abs/2605.25356)) found safe file-level selection skipped 7.4% of test files and saved 3.1% of time. The plan skipped more here (14% to 27%), but tracing cost more than that saved.
 
 ## Run it again
 
 ```sh
 for r in narwhals strawberry marimo; do
   python3 bench/selection/replay.py setup $r    # clone and install, about 2 minutes
-  python3 bench/selection/replay.py run $r      # 40 minutes to 2 hours; stops and resumes safely
+  python3 bench/selection/replay.py run $r      # 40 minutes to 2 hours; stop it only between commits
   python3 bench/selection/replay.py cost $r     # what tracing costs
   python3 bench/selection/replay.py confirm $r  # reruns possible misses 3 times on both sides
 done
 python3 bench/selection/report.py               # every table here, plus one row per commit
 ```
+
+If a run is cut off in the middle of a commit, the script stops and says which files to delete, and that repo starts over. testmon's data would otherwise be ahead.
 
 It needs Linux, git, uv, strace and about 5 GB in `~/testfaf-selbench`. It takes `/tmp/testfaf-heavy.lock` for one commit at a time. The commits are pinned in the script.
