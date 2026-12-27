@@ -54,6 +54,8 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 
 ### Changed
 
+- Releases publish to npm with [trusted publishing](https://docs.npmjs.com/trusted-publishers) instead of an `NPM_TOKEN` secret, and pull requests that touch the packaging dry-run the npm package and both Docker image platforms.
+- The README lists minimum versions: Bun 1.3, and for `firecracker` isolation Firecracker 1.17 and guest kernel 5.18. It also corrects the Firecracker file paths, the tool count, and speed and cost claims.
 - The project was renamed from snaptest to testfaf.
 - The README and `AGENTS.md` set out the boundary between open-source testfaf and the separate hosted testfaf.dev. ([#10](https://github.com/johnstryder/testfaf/pull/10))
 - Cloudflare: each shard now takes one container exec, and an optional small Bun-only image (`TESTFAF_CF_IMAGE=bun`) cuts cold starts.

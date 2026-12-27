@@ -4,6 +4,9 @@ name: Publish Docker image
 on:
   push:
     tags: ["v*.*.*"]
+  # Dry run: builds both platforms, pushes nothing.
+  pull_request:
+    paths: [Dockerfile, .dockerignore, package.json, bun.lock, .github/workflows/docker-publish.yml]
 
 permissions:
   contents: read
@@ -28,6 +31,7 @@ jobs:
           docker run -d --name testfaf -p 8787:8787 testfaf:smoke
           scripts/docker-smoke.sh http://127.0.0.1:8787
       - uses: docker/login-action@v3
+        if: github.event_name == 'push'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -47,7 +51,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

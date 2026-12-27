@@ -1,12 +1,12 @@
 # testfaf
 
-Give your coding agent a fast, honest test loop. `testfaf` is an open-source, self-hosted MCP server and HTTP API that snapshots your repo once, then runs only the tests an edit can affect, across parallel shards with content-addressed caching, on **your own hardware** (local processes, Linux namespaces, Firecracker KVM microVM snapshots, or your own Cloudflare account). It auto-detects 35 runners across polyglot monorepos, so your agent never has to guess test flags.
+Give your coding agent a fast, honest test loop. `testfaf` is an open-source, self-hosted MCP server and HTTP API that snapshots your repo once, then re-runs tests after each edit across parallel shards with content-addressed caching. For `bun`, `vitest`, `jest`, `node-test` and `rstest` it runs only the tests the edit can affect; other runners run in full. It all happens on **your own hardware** (local processes, Linux namespaces, Firecracker KVM microVM snapshots, or your own Cloudflare account). It auto-detects 35 runners across polyglot monorepos, so your agent never has to guess test flags.
 
 ## Quickstart: your agent runs tests through testfaf
 
 ### 1. Start the server
 
-Requires [Bun](https://bun.sh) (1.3 or newer):
+Requires [Bun](https://bun.sh) 1.3 or newer (see [Requirements](#requirements)):
 
 ```bash
 bunx testfaf serve
@@ -66,14 +66,14 @@ Any other MCP client works the same way: point a Streamable HTTP server at `http
 
 ### 3. The agent loop
 
-Your agent gets four tools: `upload_test`, `modify_test`, `run_test`, and `send_code_diff`. A typical session:
+Your agent gets five tools: `upload_test`, `modify_test`, `run_test`, `send_code_diff`, and `mutate_diff`. A typical session:
 
 ```jsonc
 // 1. upload_test: snapshot the repo once; save the workspaceId
 { "name": "my-app", "sourceDir": "/abs/path/to/repo" }
 // → { "workspaceId": "ws_22a3f714076a", "revisionId": "rev_d7a0…", "detected": { "kind": "bun", "testFiles": [...] } }
 
-// 2. send_code_diff: after each edit, send `git diff`; only the affected tests run
+// 2. send_code_diff: after each edit, send `git diff`; the tests it can affect run
 { "workspaceId": "ws_22a3f714076a", "diff": "diff --git a/src/add.ts b/src/add.ts\n…" }
 // → { "revisionId": "rev_7b36…", "ok": true, "run": { "selection": { "coverage": "graph", ... }, ... } }
 
@@ -92,6 +92,20 @@ curl -s http://127.0.0.1:8787/mcp -H 'content-type: application/json' \
 ```
 
 ## Install
+
+### Requirements
+
+| What | Minimum | Needed for |
+|---|---|---|
+| [Bun](https://bun.sh) | 1.3 | Everything, except the Docker image, which includes it |
+| `git` | any recent version | `patch` / `diff` edits and `gitUrl` uploads |
+| Linux with `unshare` | - | `namespace` isolation |
+| [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) | 1.17 | `firecracker` isolation. Versions up to 1.16.1 have a [guest-to-host memory flaw](https://github.com/firecracker-microvm/firecracker/security/advisories/GHSA-48ww-rqpp-2mgm) (CVE-2026-122192) |
+| Guest kernel (`vmlinux`) | 5.18 | `firecracker` isolation. Older kernels can hand [the same random numbers](https://github.com/firecracker-microvm/firecracker/blob/main/docs/snapshotting/random-for-clones.md) to microVMs restored from one snapshot |
+
+testfaf does not check the Firecracker or guest kernel version for you. Each test runner also needs its own toolchain (Node.js, Python, Go, ...) on the machine; see [SUPPORT.md](./SUPPORT.md).
+
+### Run it
 
 `testfaf` runs on [Bun](https://bun.sh) (1.3 or newer); it is not a Node.js package. Run it without installing:
 
@@ -114,7 +128,7 @@ Or run the server in Docker: `docker compose up -d` (see [Docker](#docker)).
 
 ## Docker
 
-Run the server in one command, no clone needed after an image is published:
+Run the server in one command, no clone needed:
 
 ```bash
 docker run -d --name testfaf -p 127.0.0.1:8787:8787 -v testfaf-data:/data ghcr.io/johnstryder/testfaf:latest
@@ -137,7 +151,7 @@ The container runs `testfaf serve` as the non-root `bun` user (UID 1000), listen
 | `TESTFAF_ISOLATION` | `process` | Default isolation when a request gives none: `process`, `namespace`, `firecracker`, `cloudflare`. |
 | `TESTFAF_TIMEOUT_MS` | `60000` | Default per-shard timeout. |
 | `TESTFAF_MAX_FILE_BYTES` | `10485760` | Largest inline file accepted by `upload_test` / `modify_test`. |
-| `TESTFAF_FIRECRACKER_BIN`, `_KERNEL`, `_ROOTFS` | files under `/app/.testfaf/firecracker/` if present | Firecracker binary, `vmlinux` and `rootfs.ext4`. |
+| `TESTFAF_FIRECRACKER_BIN`, `_KERNEL`, `_ROOTFS` | files under `/app/.testfaf/firecracker/` if present | Paths to the Firecracker binary, `vmlinux` and `rootfs.ext4`. The defaults are `bin/firecracker`, `images/vmlinux` and `images/rootfs.ext4` in that folder. |
 | `TESTFAF_CF_SANDBOX_URL`, `TESTFAF_CF_SANDBOX_TOKEN`, `TESTFAF_CF_INSTANCE`, `TESTFAF_CF_IMAGE` | *(empty)*, `standard-2`, `sandbox` | Your own Cloudflare sandbox Worker ([deploy/cloudflare/](./deploy/cloudflare/)). |
 
 ### Toolchains: extend the slim image
@@ -159,7 +173,7 @@ Install whatever else you need the same way (`cargo`, a JDK with `gradle` / `mav
 
 - **`process`** works with no extra flags.
 - **`namespace`** runs each shard in fresh user and PID namespaces with its own `/proc`, which Docker's default seccomp and AppArmor profiles and its masked `/proc` paths forbid. Start the container with `--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined` (rootless Podman: `--security-opt unmask=ALL`). On Ubuntu 24.04 hosts also allow unprivileged user namespaces: `sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
-- **`firecracker`** needs KVM in the container and the guest artifacts, which the image does not include. Build them on the host with `bash scripts/build-firecracker-rootfs.sh` (plus the `firecracker` binary and `vmlinux` in `.testfaf/firecracker/`), then run:
+- **`firecracker`** needs KVM in the container and the guest artifacts, which the image does not include. Build them on the host with `bash scripts/build-firecracker-rootfs.sh` from a checkout, put the binary at `.testfaf/firecracker/bin/firecracker` and the kernel at `.testfaf/firecracker/images/vmlinux` (see [Requirements](#requirements) for versions), then run:
 
   ```bash
   docker run -d -p 127.0.0.1:8787:8787 -v testfaf-data:/data \
@@ -205,7 +219,7 @@ Or run the remote CI client directly from any CI provider (GitLab CI, Buildkite,
 TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 ```
 
-`testfaf ci` uploads the checked-out working tree (respecting `.gitignore`, skipping binaries/symlinks — so private repos need no git tokens on the server), runs tests across parallel shards, writes GitHub Actions Job Summaries & failure annotations automatically, and deletes the temporary workspace while keeping the shard cache warm.
+`testfaf ci` uploads the checked-out working tree (respecting `.gitignore`, skipping symlinks, binaries and files over 2 MB, up to 15 MB in total — so private repos need no git tokens on the server), runs tests across parallel shards, writes GitHub Actions Job Summaries & failure annotations automatically, and deletes the temporary workspace while keeping the shard cache warm.
 
 ## Isolation Backends
 
@@ -213,8 +227,8 @@ TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 
 | Backend | Best For | Setup |
 |---|---|---|
-| `cloudflare` | **Scale fast with $0 idle cost** (Cloudflare Sandboxes / Firecracker containers) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) & set `TESTFAF_CF_SANDBOX_URL` |
-| `firecracker` | **Sub-200ms bare-metal RAM snapshots** (Linux `/dev/kvm`, zero sudo) | Place `firecracker` + `vmlinux` in `.testfaf/firecracker/` & run `bash scripts/build-firecracker-rootfs.sh` |
+| `cloudflare` | **More machines on demand**, scaling to zero when idle (needs Cloudflare's Workers Paid plan) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) & set `TESTFAF_CF_SANDBOX_URL` |
+| `firecracker` | **A fresh microVM per shard**, restored from a RAM snapshot (Linux with access to `/dev/kvm`) | From a checkout: `bash scripts/build-firecracker-rootfs.sh`, then add `bin/firecracker` (1.17+) and `images/vmlinux` (5.18+) under `.testfaf/firecracker/` |
 | `namespace` | Local Linux PID/mount isolation | Built-in (`unshare`) |
 | `process` | Zero-setup local dev & CI | Default |
 
@@ -227,13 +241,13 @@ TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 
 - `POST /v0/upload_test` — snapshot inline `files`, `sourceDir`, or `gitUrl`; auto-detects **all** suites in polyglot monorepos across **35 runners** (`bun`, `vitest`, `playwright`, `cypress`, `maestro` (web flows), `jest`, `node-test`, `rstest`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `tunit`, `rspec`, `minitest`, `phpunit`, `pest`, `mojo`, `dart-test`, `flutter-test`, `gleam`, `odin-test`, `deno`, `exunit`, `roc-test`, `moonbit`, `swift-test`, `lean`, `blood-test`).
 - `POST /v0/modify_test` — fork an immutable revision with updated `files`, `deletePaths`, or unified git `patch` (works for both app code and tests).
-- `POST /v0/run_test` — execute `all`, `affected` (reverse import-graph selection, plus boundary tests that reach the code over the network), or explicit `files` across parallel shards with content-addressed SQLite shard caching and pluggable isolation (`process`, `namespace`, `firecracker`).
+- `POST /v0/run_test` — execute `all`, `affected` (reverse import-graph selection, plus boundary tests that reach the code over the network), or explicit `files` across parallel shards with content-addressed SQLite shard caching and pluggable isolation (`process`, `namespace`, `firecracker`, `cloudflare`).
 - `POST /v0/send_code_diff` — apply a unified git `diff` onto a new revision and run the tests it can affect (`affected` by default, or `all`), in one call. Returns the new `revisionId` plus the full `run` result.
 - `POST /v0/mutate_diff` — mutate only the JS/TS lines a revision changed (relational, equality, arithmetic, logical, literal and statement/return operators), run the whole suite against each mutant in parallel forks of the revision, and return the mutation score plus the surviving mutants per changed hunk. Optional `minScore` gate.
 - `POST /mcp` — Streamable HTTP JSON-RPC MCP endpoint exposing `upload_test`, `modify_test`, `run_test`, `send_code_diff`, and `mutate_diff`. Speaks MCP `2026-07-28` (stateless, `server/discover`) and still accepts `initialize` from `2025-03-26`, `2025-06-18` and `2025-11-25` clients. JSON responses only, so `GET`/`DELETE /mcp` return `405`.
 - `GET /health` & `GET /openapi.json`.
 
-See [AGENT.md](./AGENT.md) for the full agent guide, [SUPPORT.md](./SUPPORT.md) for the full language & snapshot matrix, and [BENCHMARKS.md](./BENCHMARKS.md) for real 56-vCPU Dell R630 bare-metal + Firecracker KVM numbers.
+See [AGENT.md](./AGENT.md) for the full agent guide, [SUPPORT.md](./SUPPORT.md) for the full language & snapshot matrix, and [BENCHMARKS.md](./BENCHMARKS.md) for measured numbers and the hardware behind each one, including where testfaf is slower than the stock runner.
 
 ## Open-Source (`testfaf`) vs. Hosted (`testfaf.dev`)
 
