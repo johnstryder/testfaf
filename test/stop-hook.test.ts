@@ -29,10 +29,11 @@ const git = (...args: Array<string>) => {
   return res.stdout.toString();
 };
 const fn = (name: string, op: string) => write(`src/${name}.ts`, `export const ${name} = (a: number, b: number) => a ${op} b;\n`);
-const hook = (input: HookInput = {}, env: Record<string, string> = {}) =>
+const hook = (input: HookInput = {}, env: Record<string, string> = {}, timeoutMs?: number) =>
   runStopHook(
     { hook_event_name: "Stop", session_id: "s1", cwd: repo, ...input },
     { TESTFAF_URL: server.url.origin, CLAUDE_PLUGIN_DATA: state, ...env },
+    timeoutMs,
   );
 const start = () => hook({ hook_event_name: "SessionStart" });
 
@@ -91,7 +92,9 @@ describe("stop hook", () => {
     expect(first?.reason).toContain("red, 1 passed, 1 failed. The full suite ran (2 test files).");
     expect(first?.reason).toContain("test/add.test.ts::add works");
 
+    calls = [];
     const again = await hook({ stop_hook_active: true });
+    expect(calls).toEqual([]);
     expect(again?.decision).toBeUndefined();
     expect(again?.systemMessage).toContain("red");
 
@@ -191,16 +194,47 @@ describe("stop hook", () => {
     expect((await hook())?.reason).toContain("The full suite ran");
   });
 
-  test("sends file contents to a server that cannot see the folder", async () => {
+  test("sends the exact files, binary ones too, to a server that cannot see the folder", async () => {
     await start();
-    fn("add", "-");
+    write("data.bin", "\0\x01broken");
+    write("test/bin.test.ts", 'import { expect, test } from "bun:test";\ntest("bin", async () => expect(await Bun.file("data.bin").text()).toBe("ok"));\n');
     intercept = async (path, req) =>
       path === "/v0/upload_test" && (await req.clone().text()).includes('"sourceDir"')
         ? new Response('{"message":"sourceDir does not exist"}', { status: 400 })
         : undefined;
     const out = await hook();
     expect(out?.decision).toBe("block");
-    expect(out?.reason).toContain("without binary or git-ignored files");
+    expect(out?.reason).toContain("2 passed, 1 failed");
+    expect(out?.reason).toContain("test/bin.test.ts::bin");
+    expect(out?.reason).toContain("without git-ignored files");
+  });
+
+  test("uploads again when a file git ignores changed", async () => {
+    write(".gitignore", "gen/\n");
+    write("gen/v.ts", "export const v = 1;\n");
+    write("test/gen.test.ts", 'import { expect, test } from "bun:test";\nimport { v } from "../gen/v.ts";\ntest("gen", () => expect(v).toBe(1));\n');
+    expect((await hook())?.systemMessage).toContain("green");
+    write("gen/v.ts", "export const v = 22;\n");
+    write("notes.txt", "hi\n");
+    expect((await hook())?.reason).toContain("test/gen.test.ts::gen");
+  });
+
+  test("does not block on a timeout, cleans up, and does not wait again for the same code", async () => {
+    await start();
+    fn("add", "-");
+    intercept = (path) => (path === "/v0/run_test" ? Bun.sleep(3_000).then(() => undefined) : undefined);
+    const out = await hook({}, {}, 1_000);
+    expect(out).toEqual({ systemMessage: "testfaf: tests were not checked, the run took too long." });
+    expect(calls.at(-1)).toStartWith("/v0/workspaces/");
+    calls = [];
+    expect(await hook()).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  test("says that submodules are not checked", async () => {
+    git("-c", "protocol.file.allow=always", "submodule", "add", "-q", repo, "sub");
+    expect((await hook())?.systemMessage).toContain("submodules are not supported");
+    expect(calls).toEqual([]);
   });
 
   test("does not vouch for code that changed during the run", async () => {
@@ -225,6 +259,9 @@ describe("stop hook", () => {
   test("the plugin's own command blocks through the CLI, and exits 0 on bad input", async () => {
     await start();
     fn("add", "-");
+    // The project's own Bun settings must not reach the hook.
+    write("bunfig.toml", 'preload = ["./boom.ts"]\n');
+    write("boom.ts", 'throw new Error("boom");\n');
     const run = async (stdin: string) => {
       const proc = Bun.spawn(["sh", "-c", plugin.hooks.Stop[0]!.hooks[0]!.command], {
         env: {
@@ -234,6 +271,7 @@ describe("stop hook", () => {
           CLAUDE_PLUGIN_DATA: state,
           TESTFAF_URL: server.url.origin,
         },
+        cwd: repo,
         stdin: Buffer.from(stdin),
         stdout: "pipe",
       });

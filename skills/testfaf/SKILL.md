@@ -7,7 +7,7 @@ description: Run a repo's tests with testfaf (MCP or CLI), affected tests first 
 
 testfaf snapshots a repo once, then runs the tests each diff can affect.
 
-If the testfaf tools are missing, use the CLI (needs Bun 1.3+). It is an equal way to run the tests: `bunx testfaf run .` runs the full suite on this machine without a server, exits 1 when red, and prints the failures. Use it in place of steps 1, 2 and 4.1. For the MCP tools, ask the user to start `bunx testfaf serve`, which listens on `http://127.0.0.1:8787/mcp`.
+If the testfaf tools are missing, use the CLI (needs Bun 1.3+). It is an equal way to run the tests: `bunx testfaf run .` runs the full suite on this machine without a server, exits 1 when red, and prints the failures. Use it in place of steps 1 to 4: fix the code until it exits 0, then tell the user the pass and fail counts it printed. For the MCP tools, ask the user to start `bunx testfaf serve`, which listens on `http://127.0.0.1:8787/mcp`.
 
 ## 1. Upload once
 

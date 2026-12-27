@@ -9,7 +9,7 @@ import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { collectWorkspaceFiles, DEFAULT_TESTFAF_URL } from "./ci.ts";
+import { DEFAULT_TESTFAF_URL } from "./ci.ts";
 import type { RunTestResponse, SendCodeDiffResponse, UploadTestResponse } from "./schema.ts";
 
 export interface HookInput {
@@ -30,13 +30,18 @@ export interface HookOutput {
 /** The last checked snapshot of a checkout, and the server revision that holds it. */
 interface LastCheck {
   readonly tree: string;
-  readonly workspaceId: string;
-  readonly revisionId: string;
-  readonly ok: boolean;
+  /** `ignoredFingerprint` at the last full upload. A diff cannot carry changes to those files. */
+  readonly ignored: string;
+  /** `none`: the check ended without a result, e.g. a timeout. */
+  readonly verdict: "green" | "red" | "none";
   readonly summary: string;
-  /** The server cannot see this folder, so it was sent the files git does not ignore. */
-  readonly inline: boolean;
+  /** Absent when the server holds no usable copy. */
+  readonly workspaceId?: string;
+  readonly revisionId?: string;
 }
+
+/** Git's id of the empty tree. */
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /** Below the hook's 600 s timeout in plugin.json, so the user is told instead of cut off. */
 const CHECK_TIMEOUT_MS = 570_000;
@@ -63,11 +68,21 @@ const gitLine = (cwd: string, args: ReadonlyArray<string>): string | undefined =
   }
 };
 
-/** The git tree id of every file that is not ignored, as it is on disk. The user's index is not touched. */
-const snapshotTree = (root: string): string => {
+/** Git settings that keep new objects out of the user's repository. */
+const objectEnv = (root: string, objects: string): Record<string, string> => {
+  Fs.mkdirSync(objects, { recursive: true });
+  return {
+    GIT_OBJECT_DIRECTORY: objects,
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: Path.resolve(root, git(root, ["rev-parse", "--git-path", "objects"]).toString().trim()),
+  };
+};
+
+/** The git tree id of every file that is not ignored, as it is on disk. The user's repository is only read. */
+const snapshotTree = (root: string, objects: string): { readonly tree: string; readonly submodules: boolean } => {
   const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-index-"));
   try {
     const index = Path.join(dir, "index");
+    const env = { ...objectEnv(root, objects), GIT_INDEX_FILE: index };
     const current = Path.resolve(root, git(root, ["rev-parse", "--git-path", "index"]).toString().trim());
     // Starting from the real index, git only reads the files that changed.
     if (Fs.existsSync(current)) {
@@ -75,22 +90,51 @@ const snapshotTree = (root: string): string => {
       // Git re-reads files as new as the index; a newer copy would hide an edit from that second.
       const written = Math.floor(Fs.statSync(current).mtimeMs / 1000);
       Fs.utimesSync(index, written, written);
+      // `git add` skips files marked assume-unchanged (lower-case tags), even when they did change.
+      const assumed = git(root, ["ls-files", "-v", "-z"], env).toString().split("\0").filter((l) => /^[a-z] /.test(l));
+      if (assumed.length > 0) git(root, ["update-index", "--no-assume-unchanged", "--", ...assumed.map((l) => l.slice(2))], env);
     }
-    git(root, ["add", "-A"], { GIT_INDEX_FILE: index });
-    return git(root, ["write-tree"], { GIT_INDEX_FILE: index }).toString().trim();
+    git(root, ["add", "-A"], env);
+    return {
+      tree: git(root, ["write-tree"], env).toString().trim(),
+      submodules: /(^|\0)160000 /.test(git(root, ["ls-files", "-s", "-z"], env).toString()),
+    };
   } finally {
     Fs.rmSync(dir, { recursive: true, force: true });
   }
 };
 
+/** Folders the server links to instead of copying, so only what sits directly inside can be stale. */
+const LINKED = new Set(["node_modules", ".venv", "venv", ".pixi", "target", "build"]);
+
+/** Hash of the names, sizes and times of the files git ignores: a diff leaves them out, but tests may read them. */
+const ignoredFingerprint = (root: string): string => {
+  const hash = Crypto.createHash("sha256");
+  const visit = (rel: string, depth: number) => {
+    const stat = Fs.lstatSync(Path.join(root, rel), { throwIfNoEntry: false });
+    if (!stat) return;
+    hash.update(`${rel}\0${stat.isDirectory() && depth !== 0 ? "" : `${stat.size}:${stat.mtimeMs}`}\0`);
+    if (!stat.isDirectory() || depth === 0) return;
+    const linked = LINKED.has(Path.basename(rel));
+    for (const name of Fs.readdirSync(Path.join(root, rel)).sort()) {
+      // Tools rewrite their caches in here on every run.
+      if (linked && name.startsWith(".") && name !== ".bin") continue;
+      visit(Path.join(rel, name), linked ? 0 : -1);
+    }
+  };
+  const list = git(root, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
+  for (const rel of list.toString().split("\0").filter(Boolean).sort()) visit(rel, -1);
+  return hash.digest("hex");
+};
+
 /** The diff between two trees, or undefined when it cannot be sent as JSON text. */
-const diffTrees = (root: string, from: string, to: string): string | undefined => {
+const diffTrees = (root: string, objects: string, from: string, to: string): string | undefined => {
   try {
     const diff = git(root, [
       "-c", "core.quotePath=false",
       "diff", "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
       "--src-prefix=a/", "--dst-prefix=b/", from, to,
-    ]);
+    ], objectEnv(root, objects));
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(diff);
   } catch {
     return undefined;
@@ -103,9 +147,6 @@ const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 const describeScope = (run: RunTestResponse): string => {
   const partial = run.suites.some((s) => s.selection.coverage !== "full");
   if (!partial) return `The full suite ran (${plural(run.totalTestsInRepo, "test file")}).`;
-  if (run.totalTestsSelected === 0) {
-    return `No test ran: none of the ${plural(run.totalTestsInRepo, "test file")} is linked to this change.`;
-  }
   return `Only affected tests ran (${run.totalTestsSelected} of ${plural(run.totalTestsInRepo, "test file")}), not the full suite.`;
 };
 
@@ -133,6 +174,7 @@ const describe = (run: RunTestResponse): string => {
 export const runStopHook = async (
   input: HookInput,
   env: Record<string, string | undefined> = process.env,
+  timeoutMs = CHECK_TIMEOUT_MS,
 ): Promise<HookOutput | undefined> => {
   const root = gitLine(input.cwd ?? process.cwd(), ["rev-parse", "--show-toplevel"]);
   if (!root) return undefined;
@@ -143,6 +185,7 @@ export const runStopHook = async (
     Path.join(stateDir, `${kind}-${Crypto.createHash("sha256").update(id).digest("hex").slice(0, 24)}`);
   const startFile = stateFile("start", `${input.session_id ?? ""}\0${root}`);
   const checkFile = stateFile("check", `${baseUrl}\0${root}`);
+  const objects = stateFile("objects", root);
   const save = (file: string, text: string) => {
     Fs.mkdirSync(stateDir, { recursive: true });
     const tmp = `${file}.${process.pid}`;
@@ -154,19 +197,19 @@ export const runStopHook = async (
 
   if (input.hook_event_name === "SessionStart") {
     // Also fires on resume and compact: the first snapshot of the session is the one to keep.
-    if (!Fs.existsSync(startFile)) save(startFile, snapshotTree(root));
+    if (!Fs.existsSync(startFile)) save(startFile, snapshotTree(root, objects).tree);
     return undefined;
   }
 
-  const tree = snapshotTree(root);
+  const { tree, submodules } = snapshotTree(root, objects);
   const start = load(startFile) ?? gitLine(root, ["rev-parse", "HEAD^{tree}"]);
   if (tree === start) return undefined;
 
-  const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS);
-  const call = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const call = async <T>(method: string, path: string, body?: unknown, limit = signal): Promise<T> => {
     const res = await fetch(`${baseUrl}${path}`, {
       method,
-      signal,
+      signal: limit,
       // Bun drops a silent request after 5 minutes unless told not to.
       timeout: false,
       headers: {
@@ -196,99 +239,104 @@ export const runStopHook = async (
       return undefined;
     }
   })();
+  const ignored = ignoredFingerprint(root);
   if (last?.tree === tree) {
-    if (last.ok) return undefined;
-    // Claude was already sent back for this exact code. A second try in the same turn does run
-    // again, since something git ignores (an install, a config file) may have fixed it.
-    if (!input.stop_hook_active) {
+    if (last.verdict !== "red") return undefined;
+    // Claude was already sent back for this exact code. Within that turn it runs again only if
+    // something git ignores changed, such as an install that may have fixed it.
+    if (!input.stop_hook_active || last.ignored === ignored) {
       return { systemMessage: `${last.summary} (Not run again: the code has not changed since.)` };
     }
   }
-
   const dropWorkspace = (id: string) =>
-    call("DELETE", `/v0/workspaces/${encodeURIComponent(id)}`).catch(() => undefined);
+    call("DELETE", `/v0/workspaces/${encodeURIComponent(id)}`, undefined, AbortSignal.timeout(5_000)).catch(() => undefined);
+  const saveCheck = (check: Omit<LastCheck, "tree" | "ignored">) =>
+    save(checkFile, JSON.stringify({ tree, ignored, ...check } satisfies LastCheck));
 
-  const sendDiff = async (from: LastCheck): Promise<RunTestResponse | undefined> => {
-    const diff = diffTrees(root, from.tree, tree);
-    if (!diff) return undefined;
-    try {
-      const { run } = await call<SendCodeDiffResponse>("POST", "/v0/send_code_diff", {
-        workspaceId: from.workspaceId,
-        baseRevisionId: from.revisionId,
-        diff,
-      });
-      return run;
-    } catch (err) {
-      // The workspace is gone or the diff does not apply: start over from a full upload.
-      if (err instanceof ApiError) return undefined;
-      throw err;
-    }
+  if (submodules) {
+    // A diff names a submodule's commit but not its files, so a result could be about old ones.
+    if (last?.workspaceId) await dropWorkspace(last.workspaceId);
+    const summary = "testfaf: tests were not checked, projects with git submodules are not supported.";
+    saveCheck({ verdict: "none", summary });
+    return { systemMessage: summary };
+  }
+
+  const sendDiff = async (from: string, workspaceId: string, baseRevisionId: string, mode: "affected" | "all") => {
+    const diff = diffTrees(root, objects, from, tree);
+    if (!diff) throw new ApiError("the changes could not be written as a UTF-8 diff");
+    return (await call<SendCodeDiffResponse>("POST", "/v0/send_code_diff", { workspaceId, baseRevisionId, diff, mode })).run;
   };
 
   let inline = false;
+  let uploadedId: string | undefined;
   const uploadAll = async (): Promise<RunTestResponse> => {
     const upload = (source: object) =>
       call<UploadTestResponse>("POST", "/v0/upload_test", { name: Path.basename(root), ...source });
-    const uploadFiles = () => {
-      inline = true;
-      return upload({ files: collectWorkspaceFiles(root).files });
-    };
     const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(baseUrl).hostname);
     // A server in a container answers on localhost but cannot see this folder.
-    const uploaded = local
+    let uploaded = local
       ? await upload({ sourceDir: root }).catch((err) => {
-          if (err instanceof ApiError) return uploadFiles();
+          if (err instanceof ApiError) return undefined;
           throw err;
         })
-      : await uploadFiles();
-    if (last) await dropWorkspace(last.workspaceId);
-    try {
-      return await call<RunTestResponse>("POST", "/v0/run_test", {
-        workspaceId: uploaded.workspaceId,
-        revisionId: uploaded.revisionId,
-        mode: "all",
-      });
-    } catch (err) {
-      await dropWorkspace(uploaded.workspaceId);
-      throw err;
-    }
+      : undefined;
+    inline = uploaded === undefined;
+    uploaded ??= await upload({ files: {} });
+    const { workspaceId, revisionId } = uploaded;
+    uploadedId = workspaceId;
+    // As one diff from nothing, binary files, links and file modes arrive too.
+    if (inline) return sendDiff(EMPTY_TREE, workspaceId, revisionId, "all");
+    return call<RunTestResponse>("POST", "/v0/run_test", { workspaceId, revisionId, mode: "all" });
   };
 
   try {
-    const fromDiff = last && last.tree !== tree ? await sendDiff(last) : undefined;
-    if (fromDiff) inline = last?.inline ?? false;
-    const run = fromDiff ?? (await uploadAll());
+    let run: RunTestResponse | undefined;
+    if (last?.workspaceId && last.revisionId && last.tree !== tree && last.ignored === ignored) {
+      run = await sendDiff(last.tree, last.workspaceId, last.revisionId, "affected").catch((err) => {
+        // The workspace is gone or the diff does not apply: start over from a full upload.
+        if (err instanceof ApiError) return undefined;
+        throw err;
+      });
+    }
+    if (!run) {
+      run = await uploadAll();
+      if (last?.workspaceId) await dropWorkspace(last.workspaceId);
+      // Only trees from this upload on are compared again; the snapshot below writes this one anew.
+      Fs.rmSync(objects, { recursive: true, force: true });
+    }
 
-    if (snapshotTree(root) !== tree) {
+    if (snapshotTree(root, objects).tree !== tree || ignoredFingerprint(root) !== ignored) {
       // Another process edited the checkout, so this result is not about the current code.
       await dropWorkspace(run.workspaceId);
       Fs.rmSync(checkFile, { force: true });
       return { systemMessage: "testfaf: tests were not checked, the code changed while they ran." };
     }
 
+    const red = run.shards.filter((s) => !s.ok);
     const noTests = run.totalTestsInRepo === 0 && run.shards.length === 0;
+    const timedOut = red.length > 0 && red.every((s) => s.flakeStatus === "timeout");
     const summary = noTests
       ? "testfaf: found no tests, so nothing was checked."
-      : `${describe(run)}${inline ? " The server got a copy without binary or git-ignored files, such as installed packages." : ""}`;
-    save(
-      checkFile,
-      JSON.stringify({
-        tree,
-        workspaceId: run.workspaceId,
-        revisionId: run.revisionId,
-        ok: run.ok,
-        summary,
-        inline,
-      } satisfies LastCheck),
-    );
-    if (run.ok || noTests || input.stop_hook_active) return { systemMessage: summary };
+      : timedOut
+        ? `testfaf: no result for the current code, tests timed out: ${red.flatMap((s) => s.files).slice(0, 5).join(", ")}.`
+        : `${describe(run)}${inline ? " The server got a copy without git-ignored files, such as installed packages." : ""}`;
+    const verdict = run.ok ? "green" : noTests || timedOut ? "none" : "red";
+    saveCheck({ verdict, summary, workspaceId: run.workspaceId, revisionId: run.revisionId });
+    if (verdict !== "red" || input.stop_hook_active) return { systemMessage: summary };
     return {
       decision: "block",
       reason: `${summary}\nFix the code, or tell the user plainly that the tests do not pass. Do not say they pass.`,
     };
   } catch (err) {
-    const why = signal.aborted ? "the run took too long" : err instanceof Error ? err.message : String(err);
-    return { systemMessage: `testfaf: tests were not checked, ${why}` };
+    if (uploadedId) await dropWorkspace(uploadedId);
+    const why = signal.aborted ? "the run took too long." : err instanceof Error ? err.message : String(err);
+    const summary = `testfaf: tests were not checked, ${why}`;
+    if (signal.aborted) {
+      // Do not make the user wait again for the same code.
+      if (last?.workspaceId) await dropWorkspace(last.workspaceId);
+      saveCheck({ verdict: "none", summary });
+    }
+    return { systemMessage: summary };
   }
 };
 
