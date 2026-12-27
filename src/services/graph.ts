@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import type { RunnerKind } from "../schema.ts";
 import { walkFiles } from "./detector.ts";
 import { WHOLE_PROJECT } from "./rstest.ts";
+import { SYMLINK_HEAVY_DIRS } from "./snapshot-store.ts";
 import { storybookConfigDirs } from "./storybook.ts";
 
 export interface DependencyGraphService {
@@ -444,12 +445,23 @@ const namedInConfig = (texts: ReadonlyArray<string>, target: string): boolean =>
   return texts.some((t) => named.test(t));
 };
 
-/** Whether `rel` is there and really in the workspace: not reached by "..", nor by a link that leads out. */
+/**
+ * Whether `rel` is there and really in the workspace: not reached by "..", nor by a link that
+ * leads out. A later revision's `build` or `target` is a link to the first copy (`cloneDirFast`),
+ * so what stays in that folder counts as inside.
+ */
 const isInside = (rootDir: string, rel: string): boolean => {
   if (rel === ".." || rel.startsWith("../")) return false;
-  try {
-    const real = Path.relative(Fs.realpathSync(rootDir), Fs.realpathSync(Path.join(rootDir, rel)));
+  const staysIn = (dir: string) => {
+    const real = Path.relative(Fs.realpathSync(Path.join(rootDir, dir)), Fs.realpathSync(Path.join(rootDir, rel)));
     return real !== ".." && !real.startsWith(`..${Path.sep}`) && !Path.isAbsolute(real);
+  };
+  try {
+    if (staysIn("")) return true;
+    const parts = rel.split("/");
+    const heavy = parts.findIndex((p) => SYMLINK_HEAVY_DIRS.has(p));
+    if (heavy < 0 || heavy === parts.length - 1) return false;
+    return isInside(rootDir, parts.slice(0, heavy).join("/")) && staysIn(parts.slice(0, heavy + 1).join("/"));
   } catch {
     return false;
   }

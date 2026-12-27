@@ -47,7 +47,7 @@ exit $status`;
 export const rocCommand = (files: ReadonlyArray<string>, filter: string | undefined): ReadonlyArray<string> =>
   filter
     ? ["sh", "-c", `echo "[testfaf] roc tests have no names, so a filter cannot pick them. Pass files instead." >&2; exit 2`]
-    : ["sh", "-c", SCRIPT.trim(), "sh", ...files.map((f) => f.replace(/^(?:\.\/)+/, ""))];
+    : ["sh", "-c", SCRIPT.trim(), "sh", ...files.map((f) => f.replace(/^(?:\.\/)+(?!-)/, ""))];
 
 /**
  * Counts places, not lines, because a module imported by two files is reported by both runs.

@@ -20,6 +20,7 @@ export const badFile = (file: string): string | undefined => {
 const TAKES_FILES = new Set<RunnerKind>([
   "bun", "vitest", "playwright", "jest", "pytest", "rspec", "minitest",
   "phpunit", "pest", "deno", "exunit", "dart-test", "flutter-test", "zig-test",
+  "go-test", "roc-test",
 ]);
 
 /** `files` as arguments: a test file found in the project can be called `-a.test.ts`. */

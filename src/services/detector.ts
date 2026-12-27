@@ -248,7 +248,7 @@ const editablePaths = (rootDir: string): Array<string> => {
   for (const name of [".venv", "venv"]) {
     const venv = Path.join(rootDir, name);
     // Some tools keep a file here that only names the real folder.
-    if (!Fs.statSync(venv, { throwIfNoEntry: false })?.isDirectory()) continue;
+    if (!Fs.existsSync(venv) || !Fs.statSync(venv).isDirectory()) continue;
     const real = Fs.realpathSync(venv);
     const original = Path.dirname(real);
     const add = (path: string) => {
@@ -1169,7 +1169,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
     }
     case "playwright": {
       const cmd = [localBin(rootDir, "playwright"), "test", ...files];
-      if (filter) cmd.push("-g", filter);
+      if (filter) cmd.push(...optionValue("-g", "--grep", filter));
       return { cmd, env };
     }
     case "cypress": {
@@ -1368,7 +1368,8 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
 
   if (runner === "bun") {
     // The last block of counts above "Ran 3 tests across 1 file.": tests can print "5 pass" too.
-    const summary = [...combined.matchAll(/((?:^ .+\n)+)(?:^Bailed out .*\n)?^Ran \d+ tests? across /gm)].at(-1)?.[1] ?? combined;
+    // It has a few lines; without a limit, a long indented log takes seconds to search.
+    const summary = [...combined.matchAll(/((?:^ .+\n){1,10})(?:^Bailed out .*\n)?^Ran \d+ tests? across /gm)].at(-1)?.[1] ?? combined;
     const count = (word: string) => Number(summary.match(new RegExp(`^ *(\\d+) ${word}$`, "m"))?.[1] ?? 0);
     // Bun can exit with an error when no test failed, e.g. for one thrown between tests.
     return { passed: count("pass"), failed: count("fail") || (exitCode === 0 ? 0 : 1), skipped: count("skip") };

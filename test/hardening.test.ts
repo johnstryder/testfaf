@@ -147,6 +147,7 @@ describe("runner commands", () => {
     ["swift-test", "--filter=--config=x"],
     ["blood-test", "-k=--config=x"],
     ["pest", "--filter=--config=x"],
+    ["playwright", "--grep=--config=x"],
   ] as Array<[RunnerKind, string]>)("%s keeps a filter like an option as a value", (runner, joined) => {
     const cmd = command(runner, ["a"], "--config=x");
     expect(cmd).toContain(joined);
@@ -166,6 +167,7 @@ describe("runner commands", () => {
   test("a test file found with a name like an option is passed as a path", () => {
     expect(command("bun", ["-a.test.ts"])).toContain("./-a.test.ts");
     expect(command("pytest", ["@opts/test_a.py"])).toContain("./@opts/test_a.py");
+    expect(command("roc-test", ["./--help"]).at(-1)).toBe("./--help");
     expect(command("bun", ["a.test.ts"])).toContain("a.test.ts");
   });
 
@@ -175,6 +177,13 @@ describe("runner commands", () => {
     const [bin, ...args] = command("pest", ["a.php", "b.php"], "--config=x", root);
     const run = Bun.spawnSync([bin!, ...args], { cwd: root });
     expect(run.stdout.toString().trim().split("\n")).toEqual(["a.php", "--filter=--config=x", "b.php", "--filter=--config=x"]);
+  });
+
+  test("phpunit gets such a filter as a value", () => {
+    const [, , script, , ...args] = command("phpunit", ["a.php"], "--config=x");
+    expect(script).toContain('"--filter=$filter"');
+    expect(script).not.toContain("--filter \"");
+    expect(args[1]).toBe("--config=x");
   });
 
   test("vitest runs the test that such a filter names", () => {
@@ -202,6 +211,17 @@ describe("graph", () => {
     expect(collectShardClosure(w, ["a.test.ts", "../secret.ts", "link.ts", "inner.ts"]).sort()).toEqual(["a.test.ts", "b.ts", "inner.ts"]);
   });
 
+  test("files in a revision's linked build folder count as inside, links out of it do not", () => {
+    const root = project({
+      "first/build/gen.ts": "export {};\n",
+      "w/a.test.ts": `import "./build/gen";\nimport "./build/out";\n`,
+      "secret.ts": "export const key = 1;\n",
+    });
+    Fs.symlinkSync("../../secret.ts", Path.join(root, "first/build/out.ts"));
+    Fs.symlinkSync(Path.join(root, "first/build"), Path.join(root, "w/build"));
+    expect(collectShardClosure(Path.join(root, "w"), ["a.test.ts"]).sort()).toEqual(["a.test.ts", "build/gen.ts"]);
+  });
+
   test.each(["yarn.lock", "tsconfig.base.json"])("a change to %s runs every test, though one imports it", (changed) => {
     const root = project({
       "package.json": "{}",
@@ -224,6 +244,13 @@ describe("parsers", () => {
     const { passed, failed, skipped } = detector.parseOutput(runner, stdout, stderr, exitCode);
     return { passed, failed, skipped };
   };
+
+  test("a long indented log does not hold up the server", () => {
+    const log = '      "key": "value",\n'.repeat(50_000);
+    const startedAt = performance.now();
+    expect(counts("bun", log, 0, `${log}\n 3 pass\n 0 fail\nRan 3 tests across 1 file. [5.00ms]\n`)).toEqual({ passed: 3, failed: 0, skipped: 0 });
+    expect(performance.now() - startedAt).toBeLessThan(1000);
+  });
 
   test("text that a test prints is not the result", () => {
     // Every test was skipped: believing the log would make this shard look as if tests ran.
