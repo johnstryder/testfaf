@@ -218,6 +218,11 @@ describe("files", () => {
     expect(r.stdout.trimEnd().split("\n")).toEqual(files.map((f) => f.path));
   });
 
+  test("incomplete base64 is refused before a container starts", async () => {
+    const res = await post("/v0/exec", { cmd: ["true"], files: [{ path: "a", contentBase64: "A" }] });
+    expect([res.status, containers.size]).toEqual([400, 0]);
+  });
+
   test("paths that leave the folder are refused", async () => {
     for (const path of ["../a", "a/../../b", "/etc/x", "..", "a/./b", "", "a\tb", "a\nb", ".\0./a"]) {
       const res = await post("/v0/exec", { slot: 0, cmd: ["true"], files: [{ path, contentBase64: "" }] });
@@ -251,12 +256,14 @@ describe("warm slots", () => {
     const home = Path.join(root, "home/shard");
     const marker = Path.join(root, "still-alive");
     await sh(
-      `echo x > ${tmp}/leak; mkdir -p ${tmp}/dir ${home}/.cache/go ${home}/.cargo/registry; echo x > ${home}/.bashrc
+      `echo x > ${tmp}/leak; mkdir -p ${tmp}/dir ${home}/out/sub ${home}/.cache/go ${home}/.cargo/registry; echo x > ${home}/.bashrc
        echo x > ${home}/.cargo/config.toml; echo x > ${home}/.cache/go/keep; echo x > ${home}/.cargo/registry/keep
        (sleep 1; touch ${marker}) > /dev/null 2>&1 & disown`,
     );
-    const r = await sh(`ls -A ${tmp}; cd ${home}; find . -type f | sort`);
-    expect(r.stdout).toBe("./.cache/go/keep\n./.cargo/registry/keep\n");
+    const r = await sh(`ls -A ${tmp}; cd ${home}; find . | sort`);
+    expect(r.stdout).toBe(
+      [".", "./.cache", "./.cache/go", "./.cache/go/keep", "./.cargo", "./.cargo/registry", "./.cargo/registry/keep", ""].join("\n"),
+    );
     await Bun.sleep(1200);
     expect(Fs.existsSync(marker)).toBe(false);
   });
@@ -264,6 +271,8 @@ describe("warm slots", () => {
   test("a run cannot lock the next one out of its folders", async () => {
     await sh(`chmod 000 ${root}/workspace ${root}/home/shard`);
     expect((await sh("echo ok > $HOME/f && cat $HOME/f")).stdout).toBe("ok\n");
+    await sh("mkdir $HOME/.cache; chmod 000 $HOME/.cache; echo x > $HOME/.npm");
+    expect((await sh("mkdir $HOME/.cache/go $HOME/.npm && echo ok")).stdout).toBe("ok\n");
   });
 
   test("runs without a slot never share a container, which is stopped afterwards", async () => {

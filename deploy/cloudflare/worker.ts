@@ -96,9 +96,10 @@ h=/home/shard
 # A run owns both folders, so it can lock the next one out.
 chmod 755 /workspace $h
 find /workspace /tmp /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -user shard -exec rm -rf -- {} +
-find $h -mindepth 1 '(' -path $h/.cache -o -path $h/.m2/repository -o -path $h/go/pkg -o -path $h/.rustup \\
+find $h -mindepth 1 -type d '(' -path $h/.cache -o -path $h/.m2/repository -o -path $h/go/pkg -o -path $h/.rustup \\
   -o -path $h/.cargo/registry -o -path $h/.cargo/git -o -path $h/.bun/install/cache -o -path $h/.npm \\
-  -o -path $h/.gradle/caches ')' -prune -o ! -type d -exec rm -f -- {} +
+  -o -path $h/.gradle/caches ')' -prune -exec chmod u+rwx -- {} + -o ! -type d -exec rm -f -- {} + \\
+  -o -exec chmod u+rwx -- {} + -print0 | sort -rz | xargs -0r rmdir -- 2> /dev/null
 $drop mkdir /workspace/shard && cd /workspace/shard || exit 97
 $drop bash -c "$stage" || exit 98
 SECONDS=0
@@ -149,7 +150,7 @@ const payloadError = (p: unknown): string | null => {
     if (/[\t\n\0]/.test(f.path) || f.path.split("/").some((s) => s === "" || s === "." || s === "..")) {
       return `bad file path: ${JSON.stringify(f.path.slice(0, 200))}`;
     }
-    if (!BASE64.test(f.contentBase64)) return `bad base64 for ${JSON.stringify(f.path.slice(0, 200))}`;
+    if (!BASE64.test(f.contentBase64) || f.contentBase64.length % 4 !== 0) return `bad base64 for ${JSON.stringify(f.path.slice(0, 200))}`;
   }
   return null;
 };
