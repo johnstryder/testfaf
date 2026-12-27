@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-testfaf has not had a tagged release yet. Security fixes go to the `main` branch. Once releases start, the latest release will get fixes too.
+Security fixes go to the `main` branch and the latest release.
 
 ## Reporting a vulnerability
 
@@ -35,4 +35,4 @@ Examples of what we want to hear about:
 
 The hosted testfaf.dev service is a separate product and is out of scope here. Report issues with it through testfaf.dev.
 
-Note that the `process` isolation backend runs tests as ordinary local processes with no sandbox, and `namespace` only separates PIDs and mounts. For untrusted code, use `firecracker` or `cloudflare` isolation. Keep the server off public networks unless `TESTFAF_API_TOKEN` is set.
+Note that the `process` isolation backend runs tests as ordinary local processes with no sandbox, and `namespace` only separates PIDs and mounts. For untrusted code, use `firecracker` isolation. `cloudflare` reuses warm containers, so one run can affect the next through shared package caches. Keep the server off public networks unless `TESTFAF_API_TOKEN` is set.

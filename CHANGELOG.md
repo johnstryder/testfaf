@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Nothing has been released or tagged yet. Everything below will ship as **0.1.0**, the version in `package.json`. It is backfilled from the git history up to 2026-12-18.
+## [0.1.0]
+
+The first release.
 
 ### Added
 
@@ -27,9 +29,10 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Optional bearer auth on `/v0/*` and `/mcp` via `TESTFAF_API_TOKEN`.
 - Workspace management (`GET /v0/workspaces`, `GET /v0/workspaces/:id`, `DELETE /v0/workspaces/:id`) and workspace garbage collection.
 - An import-graph cache, and a CI workflow that type-checks and tests every push and pull request.
-- Cloudflare: the 11-language benchmark on Cloudflare Containers (`POST /v0/bench`, `GET /v0/bench/:id`), Firecracker microVMs inside Cloudflare Containers, and shards pinned to warm container slots.
-- `testfaf ci` command and a GitHub Action (`action.yml`) that upload a checked-out working tree to your own testfaf server, run it across shards, and write Job Summaries and failure annotations.
+- Cloudflare: shards pinned to warm container slots.
+- `testfaf ci` command and a GitHub Action (`action.yml`) that upload a checked-out working tree to your own testfaf server (or, with no `url`, to one the Action starts inside the runner), run it across shards, and write Job Summaries and failure annotations.
 - `send_code_diff` (`POST /v0/send_code_diff` and an MCP tool): applies a unified diff onto a new revision and runs the tests it can affect, in one call. ([#13](https://github.com/johnstryder/testfaf/pull/13))
+- `mutate_diff` (`POST /v0/mutate_diff` and an MCP tool): mutates only the JS/TS lines a revision changed, runs the suite against each mutant, and returns the mutation score and the mutants that survived. ([#44](https://github.com/johnstryder/testfaf/pull/44))
 - `run_test` responses carry `selection: { coverage, reason }`, which says how the run chose its tests. ([#14](https://github.com/johnstryder/testfaf/pull/14))
 - `all` and `affected` runs cover every detected suite, not only the primary one, and report each in `suites[]`. ([#15](https://github.com/johnstryder/testfaf/pull/15))
 - Every `run_test` suite is logged to a `runs` table. A failing unfiltered `all` run reports test files that a green `affected` run of the same revision skipped, as `suites[].escape`. ([#20](https://github.com/johnstryder/testfaf/pull/20))
@@ -54,10 +57,24 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 
 ### Changed
 
+- Releases publish to npm with [trusted publishing](https://docs.npmjs.com/trusted-publishers) instead of an `NPM_TOKEN` secret, the Docker image is published only when the tag matches `package.json`, and pull requests that touch the packaging dry-run the npm package and both image platforms.
+- The README lists minimum versions: Bun 1.3, and for `firecracker` isolation Firecracker 1.17 (or 1.16.2) and guest kernel 5.18. It also corrects the Firecracker file paths, the tool count, and speed and cost claims.
 - The project was renamed from snaptest to testfaf.
 - The README and `AGENTS.md` set out the boundary between open-source testfaf and the separate hosted testfaf.dev. ([#10](https://github.com/johnstryder/testfaf/pull/10))
 - Cloudflare: each shard now takes one container exec, and an optional small Bun-only image (`TESTFAF_CF_IMAGE=bun`) cuts cold starts.
 - A runner that is not installed fails its shard with exit code 127 instead of failing the request with a 500. ([#15](https://github.com/johnstryder/testfaf/pull/15))
+
+### Security
+
+If you ran testfaf from a checkout before 0.1.0, these can need a change on your side:
+
+- On `/v0/*` and `/mcp`, a server without a token refuses requests from web pages on other sites, and requests to a `Host` name it does not know. A web page could run code through `/v0` before. To reach such a server by name, set `TESTFAF_ALLOWED_HOSTS` or use a token. `TESTFAF_MCP_ALLOWED_ORIGINS` lifts the check for the origins you list. ([#162](https://github.com/johnstryder/testfaf/pull/162))
+- A server that listens beyond its own machine, as in Docker, refuses `sourceDir` unless the folder is inside `TESTFAF_SOURCE_ROOTS`, and refuses local paths in `gitUrl`. Patches with links that lead outside the project are refused, and such links are removed from cloned repos. When you upload or edit through `/v0`, a refused path, patch or URL now gets a 400 that says why. ([#163](https://github.com/johnstryder/testfaf/pull/163))
+- Under `process` and `namespace` isolation, tests no longer get the server's whole environment. Name the extra variables they need in `TESTFAF_PASS_ENV`. The GitHub Action's local mode still passes everything except testfaf's own two tokens. ([#166](https://github.com/johnstryder/testfaf/pull/166))
+- Firecracker: rebuild `rootfs.ext4` with `bash scripts/build-firecracker-rootfs.sh`. Firecracker 1.16.2+ (1.16 line) or 1.17.0+ is now required. Its seccomp filters are on, and a test can no longer report a false result through the guest runner's socket. ([#168](https://github.com/johnstryder/testfaf/pull/168))
+- Run requests refuse file names outside the workspace or starting with `-`. `shards`, `timeoutMs`, `maxMutants` and `concurrency` must be whole numbers of at least 1, and a timeout can be at most one day. ([#169](https://github.com/johnstryder/testfaf/pull/169))
+- `testfaf ci`: line breaks in values from the server can no longer set step outputs, test logs can no longer break out of their block in the job summary, and the printed report can no longer issue workflow commands. `--json` output is not covered. The GitHub Action uses a fixed Bun version, 1.5.0. ([#170](https://github.com/johnstryder/testfaf/pull/170))
+- Cloudflare: the Worker needs `SANDBOX_TOKEN`, runs tests as a non-root user, cleans warm slots between runs, and no longer has `/v0/bench`. `TESTFAF_CF_SANDBOX_URL` must be `https://`, except on localhost. When you update, push the images and deploy the Worker together. ([#171](https://github.com/johnstryder/testfaf/pull/171))
 
 ### Fixed
 
@@ -83,4 +100,5 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - **Runs that ran no tests**: a run in which no test ran is not green. Outputs from dotnet, phpunit and Playwright in which nothing ran count no tests.
 - **CI**: test output can no longer issue GitHub Actions workflow commands, and the API token is passed through the environment.
 
-[Unreleased]: https://github.com/johnstryder/testfaf/commits/main
+[Unreleased]: https://github.com/johnstryder/testfaf/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/johnstryder/testfaf/commits/v0.1.0

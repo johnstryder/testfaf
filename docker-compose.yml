@@ -12,6 +12,10 @@ services:
     # (README "Docker" lists them all).
     environment:
       - TESTFAF_API_TOKEN
+      - TESTFAF_ALLOWED_HOSTS
+      - TESTFAF_MCP_ALLOWED_ORIGINS
+      - TESTFAF_SOURCE_ROOTS
+      - TESTFAF_PASS_ENV # also list the variables it names here, so that they reach the container
       - TESTFAF_ISOLATION
       - TESTFAF_MAX_CONCURRENCY
       - TESTFAF_TIMEOUT_MS

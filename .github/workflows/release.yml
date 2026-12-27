@@ -39,15 +39,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the GitHub release and move the floating major tag
-      id-token: write # npm provenance
+      id-token: write # npm trusted publishing and provenance
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          node-version: 24 # trusted publishing needs npm 11.5.1 or later
 
       - name: Work out release channel
         id: meta
@@ -64,9 +63,11 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "major=$major" >> "$GITHUB_OUTPUT"
 
+      # No npm token: npm trusts this workflow file (npmjs.com > testfaf > Settings > Trusted
+      # publisher). The package must already exist, the publisher must allow `npm publish`, and a new
+      # publisher expires unless its first publish happens within 2 days.
       - name: Publish to npm
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ steps.meta.outputs.version }}
           DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
         run: |

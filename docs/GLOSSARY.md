@@ -92,7 +92,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 
 | Term | Status | Meaning |
 |---|---|---|
-| **Worker** | main | HTTP front door: `GET /health`, `POST /v0/exec` (one shard), `POST /v0/bench` + `GET /v0/bench/:runId` (the 11-language bench in one container). Bearer auth via `SANDBOX_TOKEN`. |
+| **Worker** | main | HTTP front door: `GET /health` and `POST /v0/exec` (one shard). `/v0/exec` needs `SANDBOX_TOKEN` as a bearer token; `/health` is public. |
 | **`Sandbox` Durable Object** | main | One per container. Owns the container's lifecycle and runs shards in it. |
 | **slot** / **pool id** | main | `shardIndex` is sent as `slot`, and the Durable Object name `pool-<image>-<instance>-<slot>` pins each shard to the **same warm container** every run. With no slot, a one-off `shard-<id>` is used. |
 | **instance** (`TESTFAF_CF_INSTANCE`) | main | Container size: `lite`, `basic`, `standard-1`…`4`. The default is `standard-2`, which the config comment describes as 1 vCPU. The Worker's own default is `standard-4`. |
@@ -100,7 +100,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`runShard`** / **one exec per shard** | main | Files arrive as a tab-separated base64 **stdin manifest**, and one `bash -c` unpacks them and `exec timeout`s the test command. This replaced several round trips: ~1.1 s of overhead became ~15–90 ms. |
 | **`ensureRunning`** | main | Starts the container if it is stopped, with the chosen image and instance. |
 | **inactivity timeout** | main | 20 min. It is per Durable Object instance and not inherited, so it is **re-armed in the constructor** whenever the object wakes, or a warm container gets stopped. |
-| **nested KVM** | main | Cloudflare Containers currently expose `/dev/kvm`, so Firecracker can run inside them (sweet spot: 1 VM per vCPU, so 4 VMs on 4 vCPU). Cloudflare **does not document this** and could remove it. Nothing in `deploy/cloudflare/` depends on it: `/v0/exec` shards and `/v0/bench` run as plain container execs. Only a manual Firecracker run inside the `sandbox` image (which ships the rootfs) needs it. |
+| **nested KVM** | main | Cloudflare Containers currently expose `/dev/kvm`, so Firecracker can run inside them (sweet spot: 1 VM per vCPU, so 4 VMs on 4 vCPU). Cloudflare **does not document this** and could remove it. Nothing in `deploy/cloudflare/` depends on it: `/v0/exec` shards run as plain container execs. Only a manual Firecracker run inside the `sandbox` image (which ships the rootfs) needs it. |
 
 ## 7. Benchmark vocabulary (`BENCHMARKS.md`)
 
