@@ -869,6 +869,9 @@ export const LocalSnapshotStoreLive = Layer.effect(
               const res = runCmdSync(cloneArgs, undefined, undefined, {
                 GIT_ALLOW_PROTOCOL: "https:http:ssh:git:file",
                 GIT_TERMINAL_PROMPT: "0",
+                // ssh asks this program instead of the terminal, and it says no.
+                SSH_ASKPASS: "false",
+                SSH_ASKPASS_REQUIRE: "force",
               });
               if (res.exitCode !== 0) {
                 return yield* new SnapshotStoreError({

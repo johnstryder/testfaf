@@ -21,7 +21,7 @@ import {
   TestfafConfig,
   type TestfafConfigData,
 } from "./config.ts";
-import type { InvalidInputError, InvalidPathError, PatchApplyError } from "./errors.ts";
+import type { InvalidInputError, InvalidPathError, PatchApplyError, SnapshotStoreError } from "./errors.ts";
 import { SandboxBackendLive } from "./sandbox/backend.ts";
 import { ResultCache, SqliteResultCacheLive } from "./services/cache.ts";
 import { RunnerDetectorLive } from "./services/detector.ts";
@@ -37,7 +37,7 @@ import {
   TestfafDbLive,
 } from "./services/snapshot-store.ts";
 
-const badRequest = (e: InvalidInputError | InvalidPathError | PatchApplyError) =>
+const badRequest = (e: InvalidInputError | InvalidPathError | PatchApplyError | SnapshotStoreError) =>
   Effect.fail(
     new ApiBadRequest({
       error:
@@ -87,8 +87,9 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             Effect.catchTags({
               InvalidInputError: badRequest,
               InvalidPathError: badRequest,
-              SnapshotStoreError: () =>
-                Effect.fail(new HttpApiError.InternalServerError()),
+              // Nearly always the URL, the ref or access to it.
+              SnapshotStoreError: (e): Effect.Effect<never, ApiBadRequest | HttpApiError.InternalServerError> =>
+                e.operation === "git clone" ? badRequest(e) : Effect.fail(new HttpApiError.InternalServerError()),
             }),
           );
         }),

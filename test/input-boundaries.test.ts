@@ -75,7 +75,7 @@ describe("sourceDir on a server other machines can reach", () => {
   test("cannot be reached as a git path instead", async () => {
     const repo = gitRepo(TESTS);
     const server = start({ host: "0.0.0.0" });
-    for (const gitUrl of [repo, `file://${repo}`, `FILE://${repo}`, Path.relative(process.cwd(), repo)]) {
+    for (const gitUrl of [repo, `file://${repo}`, `FILE://${repo}`, `file:${repo}`, Path.relative(process.cwd(), repo)]) {
       expect((await server.upload({ gitUrl })).status).toBe(400);
     }
   });
@@ -99,9 +99,10 @@ test("gitUrl is never read as an option of git", async () => {
   const server = start();
   const template = tempDir({ "planted": "x" });
   const res = await server.upload({ gitUrl: `--template=${template}` });
-  expect(res.status).toBe(500);
-  const tool = await server.tool("upload_test", { gitUrl: `--template=${template}` });
   // Git now looks for a repo of that name; before, it took the option and the target as the repo.
+  expect(res.status).toBe(400);
+  expect(res.json.error).toContain(`'--template=${template}'`);
+  const tool = await server.tool("upload_test", { gitUrl: `--template=${template}` });
   expect(tool.content[0].text).toContain(`'--template=${template}'`);
   expect((await server.tool("upload_test", { gitUrl: "ext::sh -c true" })).content[0].text).toContain("not allowed");
 });

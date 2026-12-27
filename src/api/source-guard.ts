@@ -2,6 +2,7 @@
  * Which folders an API caller may name. `sourceDir` makes the server copy one of its own folders
  * into a workspace, where tests can read it. On this machine only, that is the caller's own
  * folder; a server other machines can reach copies nothing unless TESTFAF_SOURCE_ROOTS allows it.
+ * A folder listed there is trusted as a whole, with whatever its links lead to.
  */
 import * as Fs from "node:fs";
 import * as Path from "node:path";
@@ -11,7 +12,7 @@ import { InvalidInputError } from "../errors.ts";
 
 /** `https://…`, `ssh://…` or `git@host:path`; anything else git reads from this machine's disk. */
 const isRemoteGitUrl = (url: string): boolean =>
-  /^(https?|ssh|git):\/\//i.test(url) || /^[^/:-][^/:]*:(?!:|\/\/)/.test(url);
+  /^(https?|ssh|git):\/\//i.test(url) || /^(?!file:)[^/:-][^/:]*:(?!:|\/\/)/i.test(url);
 
 const isInside = (dir: string, root: string): boolean => {
   const rel = Path.relative(root, dir);
