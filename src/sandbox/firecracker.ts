@@ -411,12 +411,13 @@ export const ensureBaseFirecrackerSnapshot = async (
   const memPath = Path.join(snapshotDir, "mem.snap");
   const rootfsPath = Path.resolve(cfg.firecrackerRootfsPath);
 
+  // Before the files: they exist while Firecracker is still writing them.
+  const existing = snapshotInFlight.get(snapshotDir);
+  if (existing) return existing;
+
   if (Fs.existsSync(vmstatePath) && Fs.existsSync(memPath)) {
     return { snapshotDir, vmstatePath, memPath, rootfsPath };
   }
-
-  const existing = snapshotInFlight.get(stamp);
-  if (existing) return existing;
 
   const task = (async (): Promise<SnapshotFiles> => {
     Fs.mkdirSync(snapshotDir, { recursive: true });
@@ -486,11 +487,11 @@ export const ensureBaseFirecrackerSnapshot = async (
     }
   })();
 
-  snapshotInFlight.set(stamp, task);
+  snapshotInFlight.set(snapshotDir, task);
   try {
     return await task;
   } finally {
-    snapshotInFlight.delete(stamp);
+    snapshotInFlight.delete(snapshotDir);
   }
 };
 

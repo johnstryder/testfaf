@@ -63,7 +63,7 @@ Bun.serve({
     const body = await req.json();
     log({ path });
     if (body.action_type === "InstanceStart") Fs.writeSync(1, mode.ready + "\\r\\n");
-    if (path === "/snapshot/create") { Fs.writeFileSync(body.snapshot_path, ""); Fs.writeFileSync(body.mem_file_path, ""); }
+    if (path === "/snapshot/create") { Fs.writeFileSync(body.snapshot_path, ""); Fs.writeFileSync(body.mem_file_path, ""); await Bun.sleep(200); log({ path: "created" }); }
     if (path === "/snapshot/load") listen();
     return new Response(null, { status: 204 });
   },
@@ -96,7 +96,7 @@ const fakeFirecracker = (opts: { version?: string; reply?: string; ready?: strin
     firecrackerRootfsPath: Path.join(dir, "rootfs.ext4"),
   });
   const log = () =>
-    Fs.readFileSync(Path.join(dir, "log"), "utf-8").trim().split("\n").map((l) => JSON.parse(l)) as Array<{
+    Fs.readFileSync(Path.join(dir, "log"), "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) as Array<{
       args?: Array<string>;
       stdout?: string;
       path?: string;
@@ -155,6 +155,16 @@ describe("Firecracker host side (no KVM needed)", () => {
     Fs.utimesSync(rootfs, 1_700_000_000, 1_700_000_000);
     await fake.run();
     expect(fake.snapshotsMade()).toBe(2);
+  });
+
+  test("a snapshot is not used while it is still being written", async () => {
+    const fake = fakeFirecracker();
+    const first = Fc.ensureBaseFirecrackerSnapshot(fake.cfg);
+    while (fake.snapshotsMade() === 0) await Bun.sleep(5);
+    await Bun.sleep(50);
+    await Fc.ensureBaseFirecrackerSnapshot(fake.cfg);
+    expect(fake.log().some((e) => e.path === "created")).toBe(true);
+    await first;
   });
 
   test("a rootfs with the old init is refused with the rebuild command", async () => {
