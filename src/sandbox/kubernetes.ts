@@ -4,20 +4,44 @@ import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Zlib from "node:zlib";
 import { IN_CLUSTER_SA_DIR, type TestfafConfigData } from "../config.ts";
-import { IGNORED_DIRS, walkFiles } from "../services/detector.ts";
-import { collectShardClosure } from "../services/graph.ts";
 import type { SandboxExecRequest, SandboxExecResult } from "./backend.ts";
 
-const MAX_INLINE_FILES = 250;
 /** Keep each ConfigMap well under etcd's 1 MiB object limit after base64 + JSON overhead. */
 export const MAX_CONFIGMAP_RAW_BYTES = 640 * 1024;
-/** Pre-compression raw input budget to avoid server OOM on huge workspaces. */
+/** Pre-compression raw input budget enforced incrementally before reading files into memory. */
 export const MAX_UNCOMPRESSED_ARCHIVE_BYTES = 16 * 1024 * 1024;
 /** Compressed archive cap per shard to protect cluster etcd storage. */
 export const MAX_TOTAL_ARCHIVE_BYTES = 4 * 1024 * 1024;
 const MAX_CONTAINER_OUTPUT_BYTES = 1024 * 1024;
-const CONTAINER_HEAD_TAIL_BYTES = 256 * 1024;
+const CONTAINER_HEAD_TAIL_BYTES = 512 * 1024;
 const MAX_RETURNED_OUTPUT_CHARS = 256 * 1024;
+
+/**
+ * VCS, dependency, and build-cache directories excluded from shard archives.
+ * Intentionally keeps runtime directories like `fixtures/`, `__fixtures__/`, `bin/`, and `examples/`.
+ */
+const ARCHIVE_IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".next",
+  ".turbo",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  ".venv",
+  "venv",
+  ".pixi",
+  "__pycache__",
+  "target",
+  ".gradle",
+  ".build",
+  ".lake",
+  ".blood",
+  "obj",
+  "vendor",
+  ".testfaf",
+]);
 
 /** Terminal container waiting states where kubelet will not recover without intervention. */
 const FATAL_WAITING_REASONS = new Set([
@@ -27,38 +51,6 @@ const FATAL_WAITING_REASONS = new Set([
   "CreateContainerError",
   "RunContainerError",
 ]);
-
-const PROJECT_MANIFESTS = [
-  "package.json",
-  "tsconfig.json",
-  "bunfig.toml",
-  "pyproject.toml",
-  "pytest.ini",
-  "setup.cfg",
-  "conftest.py",
-  "go.mod",
-  "go.sum",
-  "Cargo.toml",
-  "Cargo.lock",
-  "pom.xml",
-  "build.gradle",
-  "build.gradle.kts",
-  "settings.gradle",
-  "settings.gradle.kts",
-  "CMakeLists.txt",
-  "deno.json",
-  "deno.jsonc",
-  "gleam.toml",
-  "mix.exs",
-  "composer.json",
-  "phpunit.xml",
-  "phpunit.xml.dist",
-  "Gemfile",
-  "pubspec.yaml",
-  "Package.swift",
-  "build.zig",
-  "build.zig.zon",
-];
 
 export interface KubernetesConnection {
   readonly apiServer: string;
@@ -173,18 +165,25 @@ interface CachedExecCreds {
 
 const execCredCache = new Map<string, CachedExecCreds>();
 
-const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
-
 /**
- * Kubernetes expands `$(VAR_NAME)` in container `command`/`args` using container env vars.
- * Escaping `$(` as `$$(` tells kubelet to pass the literal `$(` to `/bin/sh`.
+ * Escapes every `$` as `$$` for Kubernetes container `command`, `args`, and `env[].value`.
+ * Kubernetes `expansion.Expand` collapses every `$$` back to a literal `$` and never
+ * treats the escaped sequence as a `$(VAR)` reference, preserving `$foo`, `$$`, and `$(VAR)`.
  */
 export const escapeK8sCommandArg = (value: string): string =>
-  value.replace(/\$\(/g, () => "$$(");
+  value.replace(/\$/g, () => "$$");
+
+const truncateHeadTail = (text: string, maxChars: number): string => {
+  if (text.length <= maxChars) return text;
+  const marker = `\n... [truncated ${text.length - maxChars} chars] ...\n`;
+  if (maxChars <= marker.length + 16) return text.slice(-maxChars);
+  const half = Math.floor((maxChars - marker.length) / 2);
+  return `${text.slice(0, half)}${marker}${text.slice(-(maxChars - marker.length - half))}`;
+};
 
 /**
- * Truncates long output while preserving a trailing JUnit XML report (`<?xml...<testsuites>`)
- * so `extractJunit` still parses per-test results and `failedTests`.
+ * Truncates long output while preserving both a trailing JUnit XML report (`<?xml...<testsuites>`)
+ * and head+tail of the preceding output (so runner summaries at the end of stdout stay intact).
  */
 export const truncateOutputPreservingJunit = (text: string): string => {
   if (text.length <= MAX_RETURNED_OUTPUT_CHARS) return text;
@@ -192,13 +191,13 @@ export const truncateOutputPreservingJunit = (text: string): string => {
   if (xmlStart >= 0) {
     const tail = text.slice(xmlStart).trimEnd();
     if (/^<\?xml[^>]*\?>\s*<testsuites\b/.test(tail) && tail.endsWith("</testsuites>")) {
-      const budget = Math.max(0, MAX_RETURNED_OUTPUT_CHARS - tail.length - 64);
-      const prefix = text.slice(0, xmlStart);
+      const budget = Math.max(0, MAX_RETURNED_OUTPUT_CHARS - tail.length - 2);
       if (budget === 0) return tail;
-      return `${prefix.slice(0, budget)}\n... [truncated ${prefix.length - budget} chars]\n${tail}`;
+      const prefix = truncateHeadTail(text.slice(0, xmlStart), budget);
+      return `${prefix}\n${tail}`;
     }
   }
-  return `${text.slice(0, MAX_RETURNED_OUTPUT_CHARS)}\n... [truncated ${text.length - MAX_RETURNED_OUTPUT_CHARS} chars]`;
+  return truncateHeadTail(text, MAX_RETURNED_OUTPUT_CHARS);
 };
 
 const normalizeRelPath = (rel: string): string => {
@@ -315,33 +314,6 @@ export const createTarGzArchive = (entries: ReadonlyArray<TarEntry>): Buffer => 
   }
   parts.push(Buffer.alloc(1024, 0));
   return Zlib.gzipSync(Buffer.concat(parts), { level: 6 });
-};
-
-const listBoundedFiles = (rootDir: string, limit: number): Array<string> | null => {
-  const out: Array<string> = [];
-  const stack: Array<{ abs: string; rel: string }> = [{ abs: rootDir, rel: "" }];
-  while (stack.length > 0) {
-    const { abs, rel } = stack.pop()!;
-    let entries: Array<Fs.Dirent>;
-    try {
-      entries = Fs.readdirSync(abs, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const e of entries) {
-      if (IGNORED_DIRS.has(e.name)) continue;
-      if (e.isSymbolicLink()) continue;
-      const childRel = rel ? `${rel}/${e.name}` : e.name;
-      const childAbs = Path.join(abs, e.name);
-      if (e.isDirectory()) {
-        stack.push({ abs: childAbs, rel: childRel });
-      } else if (e.isFile()) {
-        out.push(childRel);
-        if (out.length > limit) return null;
-      }
-    }
-  }
-  return out.sort();
 };
 
 const readMaybeRelativeFile = (baseDir: string, filePath: string): string => {
@@ -676,18 +648,22 @@ export const rewriteShardCommandForPod = (
   });
 };
 
+/**
+ * Generates the POSIX shell wrapper run as `/bin/sh -c <wrapper> testfaf-shard <cmd...>`.
+ * Passing the test command via positional parameters (`"$@"`) avoids repeating large file lists
+ * inside one `-c` argument (preventing Linux `MAX_ARG_STRLEN` / `E2BIG` failures).
+ */
 export const buildShardWrapperScript = (
-  cmd: ReadonlyArray<string>,
   timeoutMs: number,
   nonce: string,
 ): string => {
   const secs = Math.max(1, Math.ceil(timeoutMs / 1000));
-  const quotedCmd = cmd.map(shellQuote).join(" ");
   const metaDir = `/tmp/.testfaf-${nonce}`;
   return [
     "set -u",
     `mkdir -p "${metaDir}" /tmp/work || exit 97`,
     'export TMPDIR="/tmp/work"',
+    '[ -w "${HOME:-/}" ] || export HOME="/tmp/work"',
     "cat /testfaf-bundle/chunk-* | tar -xzf - -C /workspace || exit 98",
     "cd /workspace || exit 97",
     `out="${metaDir}/stdout"`,
@@ -696,17 +672,17 @@ export const buildShardWrapperScript = (
     "start_s=$(date +%s 2>/dev/null || echo 0)",
     "if command -v timeout >/dev/null 2>&1; then",
     "  if timeout -k 1 1 true 2>/dev/null; then",
-    `    timeout -k 5 ${secs} ${quotedCmd} >"$out" 2>"$err"`,
+    `    timeout -k 5 ${secs} "$@" >"$out" 2>"$err"`,
     "    rc=$?",
     "  elif timeout 1 true 2>/dev/null; then",
-    `    timeout ${secs} ${quotedCmd} >"$out" 2>"$err"`,
+    `    timeout ${secs} "$@" >"$out" 2>"$err"`,
     "    rc=$?",
     "  else",
-    `    timeout -t ${secs} ${quotedCmd} >"$out" 2>"$err"`,
+    `    timeout -t ${secs} "$@" >"$out" 2>"$err"`,
     "    rc=$?",
     "  fi",
     "else",
-    `  ${quotedCmd} >"$out" 2>"$err"`,
+    '  "$@" >"$out" 2>"$err"',
     "  rc=$?",
     "fi",
     "end_s=$(date +%s 2>/dev/null || echo 0)",
@@ -717,7 +693,7 @@ export const buildShardWrapperScript = (
     "  timed_out=1",
     "  rc=124",
     "fi",
-    // Preserve both head and tail of large stdout so trailing JUnit XML reports are never truncated away.
+    // Keep 512 KiB head + 512 KiB tail on large outputs so trailing JUnit XML reports stay intact.
     "emit_stream() {",
     '  file="$1"',
     '  size=$(wc -c < "$file" 2>/dev/null | tr -d " ")',
@@ -779,6 +755,7 @@ export const buildShardPodSpec = (params: {
   readonly shardIndex?: number;
   readonly configMapNames: ReadonlyArray<string>;
   readonly wrapperScript: string;
+  readonly cmd: ReadonlyArray<string>;
   readonly env: Record<string, string>;
   readonly timeoutMs: number;
   readonly cfg: TestfafConfigData;
@@ -790,6 +767,7 @@ export const buildShardPodSpec = (params: {
     shardIndex,
     configMapNames,
     wrapperScript,
+    cmd,
     env,
     timeoutMs,
     cfg,
@@ -854,7 +832,6 @@ export const buildShardPodSpec = (params: {
       restartPolicy: "Never",
       enableServiceLinks: false,
       automountServiceAccountToken: false,
-      // Give slow cold image pulls headroom on top of the shard's own test timeout.
       activeDeadlineSeconds: Math.max(120, Math.ceil(timeoutMs / 1000) + 90),
       terminationGracePeriodSeconds: 5,
       ...(cfg.kubernetesServiceAccount
@@ -872,7 +849,13 @@ export const buildShardPodSpec = (params: {
           name: "shard",
           image: cfg.kubernetesImage,
           imagePullPolicy: cfg.kubernetesImagePullPolicy,
-          command: ["/bin/sh", "-c", escapeK8sCommandArg(wrapperScript)],
+          command: [
+            "/bin/sh",
+            "-c",
+            escapeK8sCommandArg(wrapperScript),
+            "testfaf-shard",
+            ...cmd.map(escapeK8sCommandArg),
+          ],
           workingDir: "/workspace",
           env: envEntries,
           ...(Object.keys(resources).length > 0 ? { resources } : {}),
@@ -967,6 +950,21 @@ const k8sRequestWithRetry = async (
   throw lastError ?? new Error(`Kubernetes API ${method} ${path} failed`);
 };
 
+/** Retries create POSTs only on 429 (explicitly rejected before persistence). */
+const k8sPostWithRetry429 = async (
+  conn: KubernetesConnection,
+  path: string,
+  body: unknown,
+  maxAttempts = 3,
+): Promise<{ status: number; text: string }> => {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const res = await k8sRequest(conn, "POST", path, body);
+    if (res.status !== 429 || attempt === maxAttempts - 1) return res;
+    await sleep(Math.min(1500, 150 * 2 ** attempt));
+  }
+  throw new Error(`Kubernetes API POST ${path} failed after rate-limit retries`);
+};
+
 const assertK8sOk = (
   op: string,
   res: { status: number; text: string },
@@ -984,70 +982,11 @@ const assertK8sOk = (
   throw new Error(`Kubernetes API ${op} failed (HTTP ${res.status}): ${detail}`);
 };
 
-const expandSeedDirectory = (rootDir: string, dirRel: string): Array<string> => {
-  const out: Array<string> = [];
-  const startAbs = Path.resolve(rootDir, dirRel);
-  const stack: Array<{ abs: string; rel: string }> = [
-    { abs: startAbs, rel: dirRel.replace(/^\.\//, "") },
-  ];
-  while (stack.length > 0) {
-    const { abs, rel } = stack.pop()!;
-    let entries: Array<Fs.Dirent>;
-    try {
-      entries = Fs.readdirSync(abs, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const e of entries) {
-      if (IGNORED_DIRS.has(e.name) || e.isSymbolicLink()) continue;
-      const childRel = rel && rel !== "." ? `${rel}/${e.name}` : e.name;
-      const childAbs = Path.join(abs, e.name);
-      if (e.isDirectory()) {
-        stack.push({ abs: childAbs, rel: childRel });
-      } else if (e.isFile()) {
-        out.push(childRel);
-      }
-    }
-  }
-  return out;
-};
-
-const collectShardRelFiles = (req: SandboxExecRequest): Array<string> => {
-  if (!req.shardFiles || req.shardFiles.length === 0) {
-    return walkFiles(req.rootDir);
-  }
-  const bounded = listBoundedFiles(req.rootDir, MAX_INLINE_FILES);
-  if (bounded !== null) return bounded;
-
-  const set = new Set<string>(collectShardClosure(req.rootDir, req.shardFiles));
-  for (const seed of req.shardFiles) {
-    const cleanSeed = seed.replace(/^\.\//, "");
-    const abs = Path.resolve(req.rootDir, cleanSeed);
-    try {
-      const lstat = Fs.lstatSync(abs);
-      if (lstat.isDirectory()) {
-        for (const f of expandSeedDirectory(req.rootDir, cleanSeed)) set.add(f);
-      }
-    } catch {
-      // ignore missing seed
-    }
-  }
-  for (const manifest of PROJECT_MANIFESTS) {
-    const abs = Path.join(req.rootDir, manifest);
-    try {
-      const lstat = Fs.lstatSync(abs);
-      if (lstat.isFile()) set.add(manifest);
-    } catch {
-      // absent
-    }
-  }
-  return [...set].sort();
-};
-
 /**
- * Collects files strictly inside `rootDir` (blocking leaf and directory symlink escapes),
- * enforces incremental pre-compression and compressed byte caps, and splits the `.tar.gz`
- * archive into ConfigMap-sized base64 chunks.
+ * Walks the complete workspace tree (excluding only `ARCHIVE_IGNORED_DIRS`), enforcing
+ * realpath containment on every file and directory before any file is read, and checking
+ * `MAX_UNCOMPRESSED_ARCHIVE_BYTES` incrementally so oversized inputs fail before buffering.
+ * Safe in-root symlinks are preserved as regular files; any symlink escaping `rootDir` is skipped.
  */
 export const collectArchiveChunks = (
   req: SandboxExecRequest,
@@ -1055,46 +994,93 @@ export const collectArchiveChunks = (
 ): ReadonlyArray<{ readonly key: string; readonly base64: string }> => {
   const realRoot = Fs.realpathSync(req.rootDir);
   const realRootPrefix = realRoot.endsWith(Path.sep) ? realRoot : `${realRoot}${Path.sep}`;
-  const relFiles = collectShardRelFiles(req);
 
-  const entries: Array<TarEntry> = [];
+  const visitedRealDirs = new Set<string>([realRoot]);
+  const collected: Array<{ readonly path: string; readonly abs: string; readonly mode: number; readonly size: number }> = [];
   let totalUncompressedBytes = 0;
 
-  for (const rel of relFiles) {
-    let safeRel: string;
+  const stack: Array<{ abs: string; rel: string }> = [{ abs: req.rootDir, rel: "" }];
+  while (stack.length > 0) {
+    const { abs, rel } = stack.pop()!;
+    let dirEntries: Array<Fs.Dirent>;
     try {
-      safeRel = normalizeRelPath(rel);
+      dirEntries = Fs.readdirSync(abs, { withFileTypes: true });
     } catch {
       continue;
     }
-    const abs = Path.resolve(req.rootDir, safeRel);
-    let lstat: Fs.Stats;
-    try {
-      lstat = Fs.lstatSync(abs);
-    } catch {
-      continue;
-    }
-    // Never follow symlinks (leaf or via intermediate symlinked directories) outside rootDir.
-    if (lstat.isSymbolicLink() || !lstat.isFile()) continue;
-    let realPath: string;
-    try {
-      realPath = Fs.realpathSync(abs);
-    } catch {
-      continue;
-    }
-    if (!realPath.startsWith(realRootPrefix)) continue;
+    dirEntries.sort((a, b) => a.name.localeCompare(b.name));
 
-    totalUncompressedBytes += lstat.size;
-    if (totalUncompressedBytes > MAX_UNCOMPRESSED_ARCHIVE_BYTES) {
-      throw new Error(
-        `Kubernetes shard workspace exceeded ${MAX_UNCOMPRESSED_ARCHIVE_BYTES} uncompressed bytes before compression.`,
-      );
-    }
+    for (const e of dirEntries) {
+      if (ARCHIVE_IGNORED_DIRS.has(e.name)) continue;
+      const childRel = rel ? `${rel}/${e.name}` : e.name;
+      const childAbs = Path.join(abs, e.name);
 
+      let safeRel: string;
+      try {
+        safeRel = normalizeRelPath(childRel);
+      } catch {
+        continue;
+      }
+
+      if (e.isDirectory()) {
+        let realChild: string;
+        try {
+          realChild = Fs.realpathSync(childAbs);
+        } catch {
+          continue;
+        }
+        if (!realChild.startsWith(realRootPrefix) || visitedRealDirs.has(realChild)) continue;
+        visitedRealDirs.add(realChild);
+        stack.push({ abs: childAbs, rel: safeRel });
+        continue;
+      }
+
+      if (e.isFile() || e.isSymbolicLink()) {
+        let realChild: string;
+        let targetStat: Fs.Stats;
+        try {
+          realChild = Fs.realpathSync(childAbs);
+          if (!realChild.startsWith(realRootPrefix)) continue;
+          targetStat = Fs.statSync(realChild);
+        } catch {
+          continue;
+        }
+        if (targetStat.isDirectory()) {
+          // Only descend into in-root directory symlinks if not already visited (prevents cycles).
+          if (!visitedRealDirs.has(realChild)) {
+            visitedRealDirs.add(realChild);
+            stack.push({ abs: childAbs, rel: safeRel });
+          }
+          continue;
+        }
+        if (!targetStat.isFile()) continue;
+
+        totalUncompressedBytes += targetStat.size;
+        if (totalUncompressedBytes > MAX_UNCOMPRESSED_ARCHIVE_BYTES) {
+          throw new Error(
+            `Kubernetes shard workspace exceeded ${MAX_UNCOMPRESSED_ARCHIVE_BYTES} uncompressed bytes before compression.`,
+          );
+        }
+        const isExecutable = (targetStat.mode & 0o111) !== 0;
+        collected.push({
+          path: safeRel,
+          abs: realChild,
+          mode: isExecutable ? 0o755 : 0o644,
+          size: targetStat.size,
+        });
+      }
+    }
+  }
+
+  collected.sort((a, b) => a.path.localeCompare(b.path));
+  const entries: Array<TarEntry> = [];
+  for (const item of collected) {
     try {
-      const content = Fs.readFileSync(abs);
-      const isExecutable = (lstat.mode & 0o111) !== 0;
-      entries.push({ path: safeRel, content, mode: isExecutable ? 0o755 : 0o644 });
+      entries.push({
+        path: item.path,
+        content: Fs.readFileSync(item.abs),
+        mode: item.mode,
+      });
     } catch {
       // Skip unreadable entries
     }
@@ -1128,11 +1114,12 @@ export const collectArchiveChunks = (
 
 /**
  * Executes a test shard in an ephemeral Kubernetes Pod:
- * 1. Packs the shard's files (strictly contained in `rootDir`) into immutable ConfigMap chunk(s).
+ * 1. Packs the contained workspace tree into immutable ConfigMap chunk(s).
  * 2. Creates a locked-down Pod (`restartPolicy: Never`, `enableServiceLinks: false`,
  *    `automountServiceAccountToken: false`, `runAsNonRoot` by default).
  * 3. Polls Pod status with transient-error retries until completion.
- * 4. Reads container logs (with retries), extracts separate stdout/stderr/exitCode/timedOut.
+ * 4. Reads container logs (with retries), reconciles Pod/container status with the
+ *    nonce-framed envelope so failed Pods never return exit 0.
  * 5. Always attempts bounded-retry deletion of the Pod and ConfigMap(s) in `finally`.
  */
 export const executeInKubernetesPod = async (
@@ -1219,9 +1206,8 @@ export const executeInKubernetesPod = async (
           [chunk.key]: chunk.base64,
         },
       };
-      const cmRes = await k8sRequest(
+      const cmRes = await k8sPostWithRetry429(
         conn,
-        "POST",
         `/api/v1/namespaces/${ns}/configmaps`,
         cmBody,
       );
@@ -1230,7 +1216,7 @@ export const executeInKubernetesPod = async (
 
     // 2. Create the ephemeral shard Pod.
     const podCmd = rewriteShardCommandForPod(req.cmd, req.rootDir);
-    const wrapperScript = buildShardWrapperScript(podCmd, req.timeoutMs, nonce);
+    const wrapperScript = buildShardWrapperScript(req.timeoutMs, nonce);
     const podBody = buildShardPodSpec({
       podName,
       namespace: conn.namespace,
@@ -1238,14 +1224,14 @@ export const executeInKubernetesPod = async (
       ...(req.shardIndex !== undefined ? { shardIndex: req.shardIndex } : {}),
       configMapNames: attemptedConfigMaps,
       wrapperScript,
+      cmd: podCmd,
       env: req.env,
       timeoutMs: req.timeoutMs,
       cfg,
     });
     podAttempted = true;
-    const podRes = await k8sRequest(
+    const podRes = await k8sPostWithRetry429(
       conn,
-      "POST",
       `/api/v1/namespaces/${ns}/pods`,
       podBody,
     );
@@ -1277,7 +1263,6 @@ export const executeInKubernetesPod = async (
           pod = JSON.parse(statusRes.text) as K8sPodObject;
         }
       } catch (err) {
-        // Re-throw non-retryable HTTP status errors; swallow transient network errors until deadline.
         if (err instanceof Error && err.message.startsWith("Kubernetes API get Pod")) {
           throw err;
         }
@@ -1337,6 +1322,24 @@ export const executeInKubernetesPod = async (
       await sleep(pollIntervalMs);
     }
 
+    // If the Pod never started running before timing out, report a backend startup error
+    // rather than misclassifying cluster scheduling/pull delays as a test timeout (exit 124).
+    if (timedOut && readyAt === undefined) {
+      const detail = lastSchedulingMessage
+        ? `: ${lastSchedulingMessage}`
+        : finalPod?.status?.message
+          ? `: ${finalPod.status.message}`
+          : "";
+      throw new Error(
+        `Kubernetes shard Pod ${podName} did not start within ${req.timeoutMs + startupGraceMs}ms${detail}`,
+      );
+    }
+
+    const terminated = (
+      finalPod?.status?.containerStatuses?.find((c) => c.name === "shard") ??
+      finalPod?.status?.containerStatuses?.[0]
+    )?.state?.terminated;
+
     // 4. Fetch container logs with retries.
     let rawLogs = "";
     let logsFetched = false;
@@ -1361,14 +1364,30 @@ export const executeInKubernetesPod = async (
 
     const durationMs = Math.round(performance.now() - startedAt);
     const parsed = logsFetched ? parseShardEnvelope(rawLogs, nonce) : null;
+    const podSucceeded = finalPod?.status?.phase === "Succeeded";
+    const containerFailed =
+      terminated !== undefined &&
+      terminated.exitCode !== undefined &&
+      terminated.exitCode !== 0;
 
     if (parsed) {
       const didTimeout = timedOut || parsed.timedOut;
-      const stderr = didTimeout
+      let exitCode = didTimeout ? 124 : parsed.exitCode;
+      let stderr = didTimeout
         ? `${parsed.stderr}\n[testfaf] shard timed out after ${req.timeoutMs}ms`.trimStart()
         : parsed.stderr;
+
+      // Reconcile Pod/container terminal state: never accept exit 0 if the Pod or container failed.
+      if (!didTimeout && exitCode === 0 && (!podSucceeded || containerFailed)) {
+        exitCode =
+          terminated?.exitCode && terminated.exitCode !== 0 ? terminated.exitCode : 1;
+        const reason =
+          terminated?.reason ?? finalPod?.status?.reason ?? finalPod?.status?.phase ?? "Failed";
+        stderr = `${stderr}\n[testfaf] pod did not succeed (${reason}, exit ${exitCode})`.trimStart();
+      }
+
       return {
-        exitCode: didTimeout ? 124 : parsed.exitCode,
+        exitCode,
         stdout: truncateOutputPreservingJunit(parsed.stdout),
         stderr: truncateOutputPreservingJunit(stderr),
         durationMs,
@@ -1378,14 +1397,10 @@ export const executeInKubernetesPod = async (
     }
 
     if (timedOut) {
-      const reasonDetail =
-        readyAt === undefined && lastSchedulingMessage
-          ? ` (pod never started: ${lastSchedulingMessage})`
-          : "";
       return {
         exitCode: 124,
         stdout: truncateOutputPreservingJunit(rawLogs),
-        stderr: `[testfaf] kubernetes shard timed out after ${req.timeoutMs}ms${reasonDetail}`,
+        stderr: `[testfaf] kubernetes shard timed out after ${req.timeoutMs}ms`,
         durationMs,
         timedOut: true,
         ...(readyAt !== undefined ? { readyAt } : {}),
@@ -1393,18 +1408,15 @@ export const executeInKubernetesPod = async (
     }
 
     // Never return a false-green exit 0 when a Succeeded Pod produced no valid shard envelope.
-    if (finalPod?.status?.phase === "Succeeded") {
+    if (podSucceeded) {
       throw new Error(
         `Kubernetes shard Pod ${podName} exited 0 but its logs did not contain a complete testfaf output envelope.`,
       );
     }
 
-    const terminated = (
-      finalPod?.status?.containerStatuses?.find((c) => c.name === "shard") ??
-      finalPod?.status?.containerStatuses?.[0]
-    )?.state?.terminated;
-
-    const exitCode = terminated?.exitCode ?? 1;
+    // Failed Pod without an envelope must never return exit 0.
+    const exitCode =
+      terminated?.exitCode && terminated.exitCode !== 0 ? terminated.exitCode : 1;
     const termNote = terminated?.reason
       ? `[testfaf] pod terminated (${terminated.reason}${terminated.message ? `: ${terminated.message}` : ""})`
       : finalPod?.status?.message

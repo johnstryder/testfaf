@@ -5,7 +5,7 @@ Run the `testfaf` server in your own Kubernetes cluster and fan test shards out 
 Works on any conformant cluster (k3s, kind, minikube, EKS, GKE, AKS, bare-metal kubeadm) with zero cluster-admin permissions:
 
 - The server runs in the `testfaf` namespace with `TESTFAF_ALLOWED_ISOLATIONS=kubernetes` so callers cannot execute code in-process inside the server Pod.
-- Ephemeral shard Pods run in a separate `testfaf-shards` namespace enforcing the Kubernetes **Restricted** Pod Security Standard (`pod-security.kubernetes.io/enforce: restricted`) and a default deny-all `NetworkPolicy`.
+- Ephemeral shard Pods run in a separate `testfaf-shards` namespace enforcing the Kubernetes **Restricted** Pod Security Standard (`pod-security.kubernetes.io/enforce: restricted`) and a default deny-all `NetworkPolicy` *(requires a CNI plugin that enforces `NetworkPolicy`, such as Calico or Cilium — verify enforcement in your cluster before running untrusted workloads)*.
 - The server's `ServiceAccount` only holds namespace-scoped RBAC in `testfaf-shards` (`pods: create/get/delete`, `pods/log: get`, `configmaps: create/delete`) and has no permissions in the `testfaf` namespace.
 
 ## Quickstart (in-cluster server + ephemeral shard Pods)
@@ -58,14 +58,28 @@ bunx testfaf serve
 
 For each uncached shard, `testfaf`:
 
-1. Packs the shard's workspace files (strictly contained inside the workspace root — symlinks are never followed outside; `node_modules` and build caches are skipped) into a gzipped tarball split across immutable `ConfigMap` chunks (`<= 640 KiB` raw each, capped at `4 MiB` compressed / `16 MiB` uncompressed per shard).
+1. Packs the workspace tree (excluding VCS/dependency/build caches, following only in-root symlinks and blocking any symlink escaping the workspace root) into a gzipped tarball split across immutable `ConfigMap` chunks (`<= 640 KiB` raw each, capped at `16 MiB` uncompressed / `4 MiB` compressed per shard).
 2. Creates a locked-down one-shot `Pod` (`restartPolicy: Never`, `enableServiceLinks: false`, `automountServiceAccountToken: false`, `runAsNonRoot: true`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, bounded `emptyDir` volumes for `/workspace` and `/tmp`).
 3. Extracts the archive, runs the test command under the shard timeout, and frames separate `stdout`, `stderr`, exit code, and timeout state in container logs so JUnit reports (`failedTests`) stay intact.
 4. Deletes both the `Pod` and its `ConfigMap`(s) with retries in `finally`. `activeDeadlineSeconds` ensures runaway Pods terminate even if the server crashes, though terminated Pods/ConfigMaps from a hard server crash must be reaped manually by label (`kubectl -n testfaf-shards delete pod,cm -l app.kubernetes.io/component=shard`).
 
 ## Custom shard images & dependencies
 
-Like the Cloudflare backend, `node_modules` and other dependency directories are not uploaded inside shard ConfigMaps. The default image (`ghcr.io/johnstryder/testfaf:latest`) includes Bun, `git`, and standard POSIX tools. For projects with third-party dependencies or other runtimes (Python, Go, Rust, JVM, etc.), bake them into an extended image, pin it to a version tag or digest in [configmap.yaml](./configmap.yaml) (`TESTFAF_K8S_IMAGE`), and set `TESTFAF_K8S_IMAGE_PULL_SECRET` for private registries.
+Like the Cloudflare backend, `node_modules` and other dependency directories are not uploaded inside shard ConfigMaps. The default image (`ghcr.io/johnstryder/testfaf:latest`) includes Bun, `git`, and standard POSIX tools.
+
+Because shard Pods mount an ephemeral `emptyDir` over `/workspace`, **do not bake dependencies into `/workspace/node_modules`** (the mount hides anything placed there). Instead, install dependencies in an ancestor directory such as `/node_modules` so Node/Bun module resolution finds them from `/workspace`, and put `/node_modules/.bin` on `PATH` (server-side `<rootDir>/node_modules/.bin/<tool>` paths are rewritten to bare `<tool>` names inside Pods):
+
+```dockerfile
+FROM ghcr.io/johnstryder/testfaf:latest
+USER root
+WORKDIR /
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
+ENV PATH="/node_modules/.bin:${PATH}"
+USER bun
+```
+
+Pin your extended image to a release tag or digest in [configmap.yaml](./configmap.yaml) (`TESTFAF_K8S_IMAGE`), and set `TESTFAF_K8S_IMAGE_PULL_SECRET` for private registries. Changing `TESTFAF_K8S_IMAGE` or `TESTFAF_K8S_RUNTIME_CLASS` automatically invalidates cached Kubernetes shard results.
 
 ## Sandboxed runtimes (Kata Containers / gVisor)
 

@@ -103,6 +103,27 @@ const parsePositiveIntEnv = (raw: string | undefined, fallback: number): number 
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 };
 
+const parseNonNegativeIntEnv = (raw: string | undefined, fallback: number): number => {
+  if (!raw || !/^\d+$/.test(raw.trim())) return fallback;
+  const n = Number(raw.trim());
+  return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+};
+
+const parseAllowedIsolationsEnv = (raw: string | undefined): ReadonlyArray<IsolationMode> => {
+  if (!raw || raw.trim() === "") return [];
+  const tokens = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const unknown = tokens.filter((t) => !VALID_ISOLATIONS.has(t as IsolationMode));
+  if (unknown.length > 0) {
+    throw new Error(
+      `Invalid TESTFAF_ALLOWED_ISOLATIONS value "${raw}": unknown isolation mode(s) ${unknown.join(", ")} (valid: ${[...VALID_ISOLATIONS].join(", ")})`,
+    );
+  }
+  return tokens as Array<IsolationMode>;
+};
+
 const parseBoolEnv = (raw: string | undefined, fallback: boolean): boolean => {
   if (raw === undefined || raw.trim() === "") return fallback;
   const norm = raw.trim().toLowerCase();
@@ -134,10 +155,7 @@ export const defaultTestfafConfig = (
 
   const allowedIsolations: ReadonlyArray<IsolationMode> =
     overrides?.allowedIsolations ??
-    (process.env.TESTFAF_ALLOWED_ISOLATIONS ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s): s is IsolationMode => VALID_ISOLATIONS.has(s as IsolationMode));
+    parseAllowedIsolationsEnv(process.env.TESTFAF_ALLOWED_ISOLATIONS);
 
   const runAsNonRoot =
     overrides?.kubernetesRunAsNonRoot ??
@@ -153,12 +171,13 @@ export const defaultTestfafConfig = (
           : undefined
         : rawRunAsUser.trim() === ""
           ? undefined
-          : parsePositiveIntEnv(rawRunAsUser, 1000);
+          : parseNonNegativeIntEnv(rawRunAsUser, 1000);
 
   return {
     host: overrides?.host ?? process.env.TESTFAF_HOST ?? "127.0.0.1",
-    // Guard against Kubernetes service-link env injection (`TESTFAF_PORT=tcp://<ip>:8787`).
-    port: overrides?.port ?? parsePositiveIntEnv(process.env.TESTFAF_PORT, 8787),
+    // Guard against Kubernetes service-link env injection (`TESTFAF_PORT=tcp://<ip>:8787`),
+    // while still allowing `0` for an OS-assigned ephemeral port.
+    port: overrides?.port ?? parseNonNegativeIntEnv(process.env.TESTFAF_PORT, 8787),
     dataDir,
     maxConcurrency:
       overrides?.maxConcurrency ??

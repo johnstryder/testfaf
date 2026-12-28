@@ -179,6 +179,10 @@ Install whatever else you need the same way (`cargo`, a JDK with `gradle` / `mav
 Deploy `testfaf` onto any Kubernetes cluster with the Kustomize bundle in [deploy/kubernetes/](./deploy/kubernetes/):
 
 ```bash
+export TESTFAF_API_TOKEN="$(openssl rand -hex 32)"
+kubectl create namespace testfaf
+kubectl -n testfaf create secret generic testfaf-auth \
+  --from-literal=api-token="$TESTFAF_API_TOKEN"
 kubectl apply -k deploy/kubernetes
 kubectl -n testfaf port-forward svc/testfaf 8787:8787
 curl http://127.0.0.1:8787/health

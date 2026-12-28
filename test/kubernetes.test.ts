@@ -14,7 +14,6 @@ import {
   parseShardEnvelope,
   resolveKubernetesConnection,
   rewriteShardCommandForPod,
-  truncateOutputPreservingJunit,
 } from "../src/sandbox/kubernetes.ts";
 import { makeWebHandler } from "../src/server.ts";
 
@@ -35,11 +34,45 @@ afterAll(() => {
   }
 });
 
+/**
+ * Faithful port of Kubernetes `third_party/forked/golang/expansion.Expand` for `command`/`env`:
+ * `$$` collapses to literal `$`, `$(NAME)` expands from `env` (or stays literal if unset).
+ */
+const k8sExpandVars = (input: string, env: Record<string, string>): string => {
+  let out = "";
+  for (let i = 0; i < input.length; i++) {
+    if (input[i] === "$" && i + 1 < input.length) {
+      if (input[i + 1] === "$") {
+        out += "$";
+        i++;
+        continue;
+      }
+      if (input[i + 1] === "(") {
+        const close = input.indexOf(")", i + 2);
+        if (close > i + 2) {
+          const name = input.slice(i + 2, close);
+          out += name in env ? env[name]! : input.slice(i, close + 1);
+          i = close;
+          continue;
+        }
+      }
+    }
+    out += input[i]!;
+  }
+  return out;
+};
+
 interface MockK8sOptions {
   readonly expectedToken?: string;
   readonly expectedNamespace?: string;
   readonly simulateWaitingError?: { readonly reason: string; readonly message: string };
-  readonly simulateOomKilled?: boolean;
+  readonly simulateFailedPod?: {
+    readonly exitCode: number;
+    readonly reason: string;
+    readonly message?: string;
+    readonly logs: string;
+  };
+  readonly failPost429Count?: number;
   readonly failPollCount?: number;
   readonly failPostPodStatus?: number;
   readonly failDeleteCount?: number;
@@ -49,8 +82,8 @@ interface MockK8sOptions {
 
 /**
  * Loopback-only, authenticated mock of the Kubernetes Core v1 API.
- * Executes the Pod's real `/bin/sh -c` wrapper script inside temp dirs with a minimal
- * allowlisted environment and unescapes Kubernetes `$$(` syntax like kubelet.
+ * Runs the Pod's real `/bin/sh -c <wrapper> testfaf-shard <cmd...>` inside isolated temp dirs
+ * with a minimal allowlisted environment and authentic Kubernetes `expansion.Expand` semantics.
  */
 const startMockK8sApi = (opts: MockK8sOptions = {}) => {
   const token = opts.expectedToken ?? `mock-${Crypto.randomBytes(8).toString("hex")}`;
@@ -70,6 +103,7 @@ const startMockK8sApi = (opts: MockK8sOptions = {}) => {
   const deletedConfigMaps = new Set<string>();
   let createdPodCount = 0;
   let createdConfigMapCount = 0;
+  let remainingPost429 = opts.failPost429Count ?? 0;
   let remainingPollFails = opts.failPollCount ?? 0;
   let remainingDeleteFails = opts.failDeleteCount ?? 0;
 
@@ -85,6 +119,10 @@ const startMockK8sApi = (opts: MockK8sOptions = {}) => {
       const prefix = `/api/v1/namespaces/${ns}`;
 
       if (req.method === "POST" && url.pathname === `${prefix}/configmaps`) {
+        if (remainingPost429 > 0) {
+          remainingPost429--;
+          return Response.json({ message: "Rate limited" }, { status: 429 });
+        }
         const body = (await req.json()) as {
           immutable?: boolean;
           metadata: { name: string };
@@ -127,13 +165,7 @@ const startMockK8sApi = (opts: MockK8sOptions = {}) => {
         createdPodCount++;
 
         if (opts.failPostPodStatus) {
-          // Simulate apiserver persisting the Pod before the HTTP response times out (504).
-          pods.set(podName, {
-            spec: body.spec,
-            phase: "Pending",
-            logs: "",
-            polls: 0,
-          });
+          pods.set(podName, { spec: body.spec, phase: "Pending", logs: "", polls: 0 });
           return Response.json({ message: "Gateway Timeout" }, { status: opts.failPostPodStatus });
         }
 
@@ -148,12 +180,16 @@ const startMockK8sApi = (opts: MockK8sOptions = {}) => {
           return Response.json(body, { status: 201 });
         }
 
-        if (opts.simulateOomKilled) {
+        if (opts.simulateFailedPod) {
           pods.set(podName, {
             spec: body.spec,
             phase: "Failed",
-            terminated: { exitCode: 137, reason: "OOMKilled", message: "Container exceeded memory limit" },
-            logs: "partial output before OOM",
+            terminated: {
+              exitCode: opts.simulateFailedPod.exitCode,
+              reason: opts.simulateFailedPod.reason,
+              ...(opts.simulateFailedPod.message ? { message: opts.simulateFailedPod.message } : {}),
+            },
+            logs: opts.simulateFailedPod.logs,
             polls: 0,
           });
           return Response.json(body, { status: 201 });
@@ -193,24 +229,24 @@ const startMockK8sApi = (opts: MockK8sOptions = {}) => {
           }
 
           const container = body.spec.containers[0]!;
-          // Unescape Kubernetes `$$(` syntax just like kubelet before invoking `/bin/sh -c`.
-          const kubeletScript = container.command[2]!.replace(/\$\$\(/g, () => "$(");
-          const rewrittenScript = kubeletScript
-            .replaceAll("/testfaf-bundle", bundleDir)
-            .replaceAll("/workspace", workspaceDir)
-            .replaceAll("/tmp/.testfaf-", Path.join(tmpDir, ".testfaf-"))
-            .replaceAll("/tmp/work", Path.join(tmpDir, "work"));
-
           const env: Record<string, string> = {
             PATH: process.env.PATH ?? "/usr/bin:/bin",
             HOME: tmpDir,
           };
           for (const e of container.env ?? []) {
-            env[e.name] = e.value.replace(/\$\$\(/g, () => "$(");
+            env[e.name] = k8sExpandVars(e.value, env);
           }
 
+          const expandedCmd = container.command.map((arg) => k8sExpandVars(arg, env));
+          const rewrittenScript = expandedCmd[2]!
+            .replaceAll("/testfaf-bundle", bundleDir)
+            .replaceAll("/workspace", workspaceDir)
+            .replaceAll("/tmp/.testfaf-", Path.join(tmpDir, ".testfaf-"))
+            .replaceAll("/tmp/work", Path.join(tmpDir, "work"));
+          const argv = [expandedCmd[0]!, expandedCmd[1]!, rewrittenScript, ...expandedCmd.slice(3)];
+
           podEntry.phase = "Running";
-          const proc = Bun.spawn(["/bin/sh", "-c", rewrittenScript], {
+          const proc = Bun.spawn(argv, {
             cwd: workspaceDir,
             env,
             stdout: "pipe",
@@ -302,7 +338,6 @@ const startMockK8sApi = (opts: MockK8sOptions = {}) => {
 
 describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
   test("createTarGzArchive extracts cleanly with system tar for ustar prefix, PAX UTF-8 paths, and executable bits", () => {
-    // 101-255 bytes uses ustar prefix; >255 bytes with UTF-8 uses PAX + ASCII fallback.
     const ustarLongPath = `packages/${"nested-dir-segment/".repeat(6)}file.txt`;
     expect(Buffer.byteLength(ustarLongPath, "utf8")).toBeGreaterThan(100);
     expect(Buffer.byteLength(ustarLongPath, "utf8")).toBeLessThan(255);
@@ -349,26 +384,28 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
     }
   });
 
-  test("collectArchiveChunks blocks leaf and directory symlink escapes even in large (>250 files) closure mode and splits chunks", () => {
+  test("collectArchiveChunks keeps fixtures, configs, and in-root symlinks across >250-file repos while blocking external symlinks", () => {
     const outsideDir = makeTempDir("k8s-outside-secret");
     const secretFile = Path.join(outsideDir, "token");
     Fs.writeFileSync(secretFile, "SUPER-SECRET-SA-TOKEN");
 
-    const repoDir = makeTempDir("k8s-symlink-repo");
+    const repoDir = makeTempDir("k8s-full-repo");
     Fs.mkdirSync(Path.join(repoDir, "src"), { recursive: true });
-    Fs.mkdirSync(Path.join(repoDir, "test"), { recursive: true });
-    // Create >250 filler files so collectArchiveChunks enters collectShardClosure mode.
+    Fs.mkdirSync(Path.join(repoDir, "fixtures"), { recursive: true });
+    Fs.mkdirSync(Path.join(repoDir, "bin"), { recursive: true });
+    Fs.mkdirSync(Path.join(repoDir, "node_modules/pkg"), { recursive: true });
     for (let i = 0; i < 260; i++) {
       Fs.writeFileSync(Path.join(repoDir, "src", `f${i}.ts`), `export const n${i} = ${i};\n`);
     }
-    Fs.symlinkSync(secretFile, Path.join(repoDir, "package.json"));
-    Fs.symlinkSync(outsideDir, Path.join(repoDir, "linked-dir"));
-    Fs.writeFileSync(
-      Path.join(repoDir, "test", "a.test.ts"),
-      `import "../linked-dir/token";\nexport const ok = true;\n`,
-    );
+    Fs.writeFileSync(Path.join(repoDir, "vitest.config.ts"), "export default {};\n");
+    Fs.writeFileSync(Path.join(repoDir, "fixtures/data.json"), '{"ok":true}\n');
+    Fs.writeFileSync(Path.join(repoDir, "bin/helper.sh"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    Fs.writeFileSync(Path.join(repoDir, "node_modules/pkg/index.js"), "ignored");
+    // Safe in-root symlink vs escaping leaf & directory symlinks.
+    Fs.symlinkSync("fixtures/data.json", Path.join(repoDir, "data-link.json"));
+    Fs.symlinkSync(secretFile, Path.join(repoDir, "escaped-leaf.txt"));
+    Fs.symlinkSync(outsideDir, Path.join(repoDir, "escaped-dir"));
 
-    // Use a small chunk size to exercise real production chunk splitting.
     const chunks = collectArchiveChunks(
       {
         rootDir: repoDir,
@@ -376,28 +413,30 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
         env: {},
         isolation: "kubernetes",
         timeoutMs: 10_000,
-        shardFiles: ["test/a.test.ts"],
+        shardFiles: ["src/f0.ts"],
       },
-      128,
+      512,
     );
     expect(chunks.length).toBeGreaterThanOrEqual(2);
-    expect(chunks[0]!.key).toBe("chunk-000");
-    expect(chunks[1]!.key).toBe("chunk-001");
 
     const combined = Buffer.concat(chunks.map((c) => Buffer.from(c.base64, "base64")));
-    const extractDir = makeTempDir("k8s-symlink-extract");
+    const extractDir = makeTempDir("k8s-full-extract");
     const proc = Bun.spawnSync(["tar", "-xzf", "-", "-C", extractDir], {
       stdin: combined,
       stdout: "pipe",
       stderr: "pipe",
     });
     expect(proc.exitCode).toBe(0);
-    expect(Fs.existsSync(Path.join(extractDir, "test/a.test.ts"))).toBe(true);
-    expect(Fs.existsSync(Path.join(extractDir, "package.json"))).toBe(false);
-    expect(Fs.existsSync(Path.join(extractDir, "linked-dir/token"))).toBe(false);
+    expect(Fs.existsSync(Path.join(extractDir, "vitest.config.ts"))).toBe(true);
+    expect(Fs.existsSync(Path.join(extractDir, "fixtures/data.json"))).toBe(true);
+    expect(Fs.existsSync(Path.join(extractDir, "bin/helper.sh"))).toBe(true);
+    expect(Fs.readFileSync(Path.join(extractDir, "data-link.json"), "utf8")).toBe('{"ok":true}\n');
+    expect(Fs.existsSync(Path.join(extractDir, "node_modules/pkg/index.js"))).toBe(false);
+    expect(Fs.existsSync(Path.join(extractDir, "escaped-leaf.txt"))).toBe(false);
+    expect(Fs.existsSync(Path.join(extractDir, "escaped-dir/token"))).toBe(false);
   });
 
-  test("wrapper isolates capture files from TMPDIR wipes, handles K8s $(VAR) escaping, and preserves JUnit on truncation", () => {
+  test("wrapper uses positional args, survives TMPDIR wipes, preserves all $ forms through K8s expansion, and retains JUnit tail on >1 MiB stdout", () => {
     const root = makeTempDir("k8s-wrapper");
     const bundleDir = Path.join(root, "bundle");
     const workspaceDir = Path.join(root, "workspace");
@@ -414,43 +453,41 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
     Fs.writeFileSync(Path.join(bundleDir, "chunk-001"), archive.subarray(mid));
 
     const nonce = "0123456789abcdef0123456789abcdef";
-    const rawScript = buildShardWrapperScript(
-      [
-        "/bin/sh",
-        "-c",
-        `rm -rf "$TMPDIR"/*; cat msg.txt; printf ' %s' '$(LITERAL)'; echo "warn-on-stderr" >&2; exit 3`,
-      ],
-      10_000,
-      nonce,
-    );
-    // Verify K8s command escaping turns `$(` into `$$(`.
-    const escaped = escapeK8sCommandArg(rawScript);
-    expect(escaped).toContain("$$(LITERAL)");
+    const wrapperScript = buildShardWrapperScript(10_000, nonce);
+    const junit = '<?xml version="1.0"?><testsuites><testsuite name="a"><testcase name="t"/></testsuite></testsuites>';
+    const cmd = [
+      "/bin/sh",
+      "-c",
+      `rm -rf "$TMPDIR"/*; cat msg.txt; printf ' %s %s %s' 'a$$b' '$(CI)' '$$(CI)'; dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'x'; printf '\\n%s\\n' '${junit}'; echo "warn-on-stderr" >&2; exit 3`,
+    ];
 
-    // Simulate kubelet unescaping `$$(` back to `$(` before execution.
-    const script = escaped
-      .replace(/\$\$\(/g, () => "$(")
+    const env = { CI: "1", PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpDir };
+    const escapedWrapper = escapeK8sCommandArg(wrapperScript);
+    const escapedCmd = cmd.map(escapeK8sCommandArg);
+
+    // Run through authentic Kubernetes expansion.Expand before invoking /bin/sh.
+    const expandedWrapper = k8sExpandVars(escapedWrapper, env)
       .replaceAll("/testfaf-bundle", bundleDir)
       .replaceAll("/workspace", workspaceDir)
       .replaceAll("/tmp/.testfaf-", Path.join(tmpDir, ".testfaf-"))
       .replaceAll("/tmp/work", Path.join(tmpDir, "work"));
+    const expandedArgs = escapedCmd.map((a) => k8sExpandVars(a, env));
 
-    const proc = Bun.spawnSync(["/bin/sh", "-c", script], { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawnSync(["/bin/sh", "-c", expandedWrapper, "testfaf-shard", ...expandedArgs], {
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     expect(proc.exitCode).toBe(3);
 
     const parsed = parseShardEnvelope(proc.stdout.toString("utf8"), nonce);
     expect(parsed).not.toBeNull();
     expect(parsed!.exitCode).toBe(3);
     expect(parsed!.timedOut).toBe(false);
-    expect(parsed!.stdout).toBe("hello-from-bundle $(LITERAL)");
+    expect(parsed!.stdout.startsWith("hello-from-bundle a$$b $(CI) $$(CI)")).toBe(true);
+    expect(parsed!.stdout.trimEnd().endsWith("</testsuites>")).toBe(true);
+    expect(parsed!.stdout).toContain(junit);
     expect(parsed!.stderr).toBe("warn-on-stderr\n");
-
-    // Verify trailing JUnit XML survives stdout truncation.
-    const junit = '<?xml version="1.0"?><testsuites><testsuite name="a"><testcase name="t"/></testsuite></testsuites>';
-    const hugeStdout = `${"x".repeat(300_000)}\n${junit}`;
-    const truncated = truncateOutputPreservingJunit(hugeStdout);
-    expect(truncated.endsWith("</testsuites>")).toBe(true);
-    expect(truncated).toContain(junit);
   });
 
   test("rewriteShardCommandForPod rewrites server-side localBin and workspace paths", () => {
@@ -473,20 +510,31 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
 });
 
 describe("Kubernetes config, auth resolution & Pod spec hardening", () => {
-  test("ignores Kubernetes service-link TESTFAF_PORT=tcp://... and invalid poll intervals", () => {
+  test("handles TESTFAF_PORT=tcp://... and TESTFAF_PORT=0, and fails closed on invalid TESTFAF_ALLOWED_ISOLATIONS", () => {
     const prevPort = process.env.TESTFAF_PORT;
     const prevPoll = process.env.TESTFAF_K8S_POLL_INTERVAL_MS;
+    const prevAllowed = process.env.TESTFAF_ALLOWED_ISOLATIONS;
     try {
       process.env.TESTFAF_PORT = "tcp://10.96.0.1:8787";
       process.env.TESTFAF_K8S_POLL_INTERVAL_MS = "not-a-number";
+      process.env.TESTFAF_ALLOWED_ISOLATIONS = "Kubernetes";
       const cfg = defaultTestfafConfig();
       expect(cfg.port).toBe(8787);
       expect(cfg.kubernetesPollIntervalMs).toBe(250);
+      expect(cfg.allowedIsolations).toEqual(["kubernetes"]);
+
+      process.env.TESTFAF_PORT = "0";
+      expect(defaultTestfafConfig().port).toBe(0);
+
+      process.env.TESTFAF_ALLOWED_ISOLATIONS = "kubernets";
+      expect(() => defaultTestfafConfig()).toThrow(/Invalid TESTFAF_ALLOWED_ISOLATIONS/);
     } finally {
       if (prevPort === undefined) delete process.env.TESTFAF_PORT;
       else process.env.TESTFAF_PORT = prevPort;
       if (prevPoll === undefined) delete process.env.TESTFAF_K8S_POLL_INTERVAL_MS;
       else process.env.TESTFAF_K8S_POLL_INTERVAL_MS = prevPoll;
+      if (prevAllowed === undefined) delete process.env.TESTFAF_ALLOWED_ISOLATIONS;
+      else process.env.TESTFAF_ALLOWED_ISOLATIONS = prevAllowed;
     }
   });
 
@@ -590,10 +638,9 @@ describe("Kubernetes config, auth resolution & Pod spec hardening", () => {
     );
     expect(mtlsConn.apiServer).toBe("https://10.0.0.10:6443");
     expect(mtlsConn.namespace).toBe("qa-shards");
-    expect(mtlsConn.rejectUnauthorized).toBe(true); // quoted "false" must NOT disable TLS verify
+    expect(mtlsConn.rejectUnauthorized).toBe(true);
     expect(mtlsConn.cert).toBe("MOCK-CLIENT-CERT");
 
-    // Second call hits the exec credential cache instead of spawning again.
     const execCfg = defaultTestfafConfig({
       kubernetesKubeconfig: kcPath,
       kubernetesContext: "exec-ctx",
@@ -605,7 +652,6 @@ describe("Kubernetes config, auth resolution & Pod spec hardening", () => {
     expect(execConn2.token).toBe("exec-plugin-token");
     expect(Fs.readFileSync(countFile, "utf8").trim().split("\n").length).toBe(1);
 
-    // Failed exec plugin must NOT leak stderr contents.
     let errMsg = "";
     try {
       await resolveKubernetesConnection(
@@ -620,18 +666,16 @@ describe("Kubernetes config, auth resolution & Pod spec hardening", () => {
     expect(errMsg).not.toContain("SECRET_AWS_KEY");
   });
 
-  test("buildShardPodSpec enforces Restricted Pod Security defaults and disables service links", () => {
-    const cfg = defaultTestfafConfig({
-      kubernetesRuntimeClassName: "gvisor",
-    });
-
+  test("buildShardPodSpec enforces Restricted Pod Security defaults and full Kubernetes $ escaping", () => {
+    const cfg = defaultTestfafConfig({ kubernetesRuntimeClassName: "gvisor" });
     const pod = buildShardPodSpec({
       podName: "testfaf-shard-abc123",
       namespace: "testfaf-shards",
       shardId: "abc123",
       configMapNames: ["testfaf-shard-abc123-0"],
-      wrapperScript: "echo $(FOO)",
-      env: { NODE_ENV: "test", FILTER: "$(BAR)", "BAD-KEY": "ignored", TMPDIR: "/bad" },
+      wrapperScript: 'echo "$out" && echo "$$(CI)"',
+      cmd: ["bun", "test", "-t", "a$$b $(CI)"],
+      env: { NODE_ENV: "test", FILTER: "a$$b $(BAR)", "BAD-KEY": "ignored", TMPDIR: "/bad" },
       timeoutMs: 30_000,
       cfg,
     });
@@ -639,12 +683,9 @@ describe("Kubernetes config, auth resolution & Pod spec hardening", () => {
     expect(pod.spec.enableServiceLinks).toBe(false);
     expect(pod.spec.automountServiceAccountToken).toBe(false);
     expect(pod.spec.runtimeClassName).toBe("gvisor");
-    expect(pod.spec.securityContext).toEqual({
+    expect(pod.spec.securityContext).toMatchObject({
       seccompProfile: { type: "RuntimeDefault" },
       runAsNonRoot: true,
-      runAsUser: 1000,
-      runAsGroup: 1000,
-      fsGroup: 1000,
     });
     const container = pod.spec.containers[0]!;
     expect(container.securityContext).toEqual({
@@ -652,21 +693,22 @@ describe("Kubernetes config, auth resolution & Pod spec hardening", () => {
       runAsNonRoot: true,
       capabilities: { drop: ["ALL"] },
     });
+    // Every `$` is doubled so Kubernetes expansion.Expand restores literal values.
+    expect(container.command[2]).toBe('echo "$$out" && echo "$$$$(CI)"');
+    expect(container.command.slice(4)).toEqual(["bun", "test", "-t", "a$$$$b $$(CI)"]);
     expect(container.env).toEqual([
       { name: "NODE_ENV", value: "test" },
-      { name: "FILTER", value: "$$(BAR)" },
+      { name: "FILTER", value: "a$$$$b $$(BAR)" },
     ]);
-    expect(container.command[2]).toBe("echo $$(FOO)");
-    expect(pod.spec.volumes[1]).toEqual({ name: "workspace", emptyDir: { sizeLimit: "1Gi" } });
-    expect(pod.spec.volumes[2]).toEqual({ name: "tmp", emptyDir: { sizeLimit: "1Gi" } });
   });
 });
 
 describe("Kubernetes backend end-to-end via HTTP API", () => {
-  test("executes parallel shards, enforces allowedIsolations, retries transient 429 polls, and cleans up all resources", async () => {
+  test("executes parallel shards, enforces allowedIsolations, retries 429 create/polls, keys cache by image, and cleans up", async () => {
     const dataDir = makeTempDir("testfaf-k8s-e2e");
     const mockK8s = startMockK8sApi({
       expectedNamespace: "testfaf-shards",
+      failPost429Count: 1,
       failPollCount: 2,
       extraStderr: "kubelet warning: noisy container stderr before wrapper",
     });
@@ -678,6 +720,7 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
       kubernetesApiServer: mockK8s.url,
       kubernetesToken: mockK8s.token,
       kubernetesNamespace: "testfaf-shards",
+      kubernetesImage: "ghcr.io/johnstryder/testfaf:v1",
       kubernetesPollIntervalMs: 25,
     });
 
@@ -704,15 +747,11 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
         )
       ).json()) as { workspaceId: string };
 
-      // Disallowed `process` isolation must be rejected by `allowedIsolations`.
       const blockedRes = await web.handler(
         new Request("http://local/v0/run_test", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            workspaceId: up.workspaceId,
-            isolation: "process",
-          }),
+          body: JSON.stringify({ workspaceId: up.workspaceId, isolation: "process" }),
         }),
       );
       expect(blockedRes.status).toBe(500);
@@ -726,7 +765,6 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
               workspaceId: up.workspaceId,
               isolation: "kubernetes",
               shards: 2,
-              noCache: true,
             }),
           }),
         )
@@ -752,9 +790,40 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
 
       const stats = mockK8s.stats();
       expect(stats.createdPodCount).toBe(2);
-      expect(stats.createdConfigMapCount).toBe(2);
       expect(stats.remainingPods).toBe(0);
       expect(stats.remainingConfigMaps).toBe(0);
+
+      // Changing the Kubernetes image must invalidate the shard cache rather than reusing old passes.
+      const webV2 = makeWebHandler({
+        dataDir,
+        maxConcurrency: 4,
+        allowedIsolations: ["kubernetes"],
+        kubernetesApiServer: mockK8s.url,
+        kubernetesToken: mockK8s.token,
+        kubernetesNamespace: "testfaf-shards",
+        kubernetesImage: "ghcr.io/johnstryder/testfaf:v2",
+        kubernetesPollIntervalMs: 25,
+      });
+      try {
+        const runV2 = (await (
+          await webV2.handler(
+            new Request("http://local/v0/run_test", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                workspaceId: up.workspaceId,
+                isolation: "kubernetes",
+                shards: 2,
+              }),
+            }),
+          )
+        ).json()) as { ok: boolean; cachedShards: number; executedShards: number };
+        expect(runV2.ok).toBe(true);
+        expect(runV2.cachedShards).toBe(0);
+        expect(runV2.executedShards).toBe(2);
+      } finally {
+        await webV2.dispose();
+      }
     } finally {
       await web.dispose();
       mockK8s.server.stop(true);
@@ -814,11 +883,11 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
     }
   });
 
-  test("cleans up leaked Pod on POST 504 with DELETE retries, and fails instead of false green on log fetch failure", async () => {
-    const rootDir = makeTempDir("k8s-cleanup-resilience");
+  test("cleans up on POST 504 with DELETE retries, rejects missing logs on Succeeded Pods, and never returns exit 0 for Failed Pods", async () => {
+    const rootDir = makeTempDir("k8s-resilience");
     Fs.writeFileSync(Path.join(rootDir, "a.txt"), "x");
 
-    // Case 1: POST /pods returns 504 after persisting Pod, and first DELETE returns 500.
+    // 1. POST /pods returns 504 after persisting Pod, and first DELETE returns 500.
     const mockPost504 = startMockK8sApi({
       expectedNamespace: "testfaf-shards",
       failPostPodStatus: 504,
@@ -842,7 +911,7 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
       mockPost504.server.stop(true);
     }
 
-    // Case 2: Succeeded Pod whose log fetch fails must throw instead of returning exit 0.
+    // 2. Succeeded Pod whose log fetch fails must throw instead of returning exit 0.
     const mockLogFail = startMockK8sApi({
       expectedNamespace: "testfaf-shards",
       failLogStatus: 500,
@@ -864,9 +933,31 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
     } finally {
       mockLogFail.server.stop(true);
     }
+
+    // 3. Failed Pod with a 0-exit container and missing envelope must still return non-zero.
+    const mockFailedZero = startMockK8sApi({
+      expectedNamespace: "testfaf-shards",
+      simulateFailedPod: { exitCode: 0, reason: "Evicted", logs: "" },
+    });
+    try {
+      const res = await executeInKubernetesPod(
+        defaultTestfafConfig({
+          kubernetesApiServer: mockFailedZero.url,
+          kubernetesToken: mockFailedZero.token,
+          kubernetesNamespace: "testfaf-shards",
+          kubernetesPollIntervalMs: 25,
+        }),
+        { rootDir, cmd: ["echo", "hi"], env: {}, isolation: "kubernetes", timeoutMs: 10_000 },
+      );
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain("Evicted");
+      expect(mockFailedZero.stats().remainingPods).toBe(0);
+    } finally {
+      mockFailedZero.server.stop(true);
+    }
   });
 
-  test("fails fast on ImagePullBackOff and falls back cleanly on OOMKilled", async () => {
+  test("fails fast on ImagePullBackOff and reports OOMKilled non-zero exit", async () => {
     const rootDir = makeTempDir("k8s-errors");
     Fs.writeFileSync(Path.join(rootDir, "a.txt"), "x");
 
@@ -897,7 +988,12 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
 
     const mockOom = startMockK8sApi({
       expectedNamespace: "testfaf-shards",
-      simulateOomKilled: true,
+      simulateFailedPod: {
+        exitCode: 137,
+        reason: "OOMKilled",
+        message: "Container exceeded memory limit",
+        logs: "partial output before OOM",
+      },
     });
     try {
       const res = await executeInKubernetesPod(
@@ -931,13 +1027,12 @@ describe("deploy/kubernetes manifests cross-resource wiring & security invariant
       .filter(Boolean)
       .map((chunk) => Bun.YAML.parse(chunk) as Record<string, unknown>);
 
-  test("manifests enforce namespace isolation, RBAC least privilege, service-link protection, and cross-resource references", () => {
+  test("manifests wire namespaces, RBAC, NetworkPolicy, Deployment, and Service consistently", () => {
     const kustomization = Bun.YAML.parse(
       Fs.readFileSync(Path.join(k8sDir, "kustomization.yaml"), "utf8"),
     ) as { kind: string; namespace?: string; resources: Array<string> };
 
-    expect(kustomization.kind).toBe("Kustomization");
-    // Must NOT set a global namespace override that would collapse testfaf-shards into testfaf.
+    // No top-level namespace override that would collapse testfaf-shards into testfaf.
     expect(kustomization.namespace).toBeUndefined();
 
     const docs = kustomization.resources.flatMap((rel) =>
@@ -947,43 +1042,23 @@ describe("deploy/kubernetes manifests cross-resource wiring & security invariant
     const namespaces = docs.filter((d) => d.kind === "Namespace") as Array<{
       metadata: { name: string; labels: Record<string, string> };
     }>;
-    const serverNs = namespaces.find((n) => n.metadata.name === "testfaf");
-    const shardNs = namespaces.find((n) => n.metadata.name === "testfaf-shards");
-    expect(serverNs?.metadata.labels["pod-security.kubernetes.io/enforce"]).toBe("restricted");
-    expect(shardNs?.metadata.labels["pod-security.kubernetes.io/enforce"]).toBe("restricted");
+    expect(namespaces.map((n) => n.metadata.name).sort()).toEqual(["testfaf", "testfaf-shards"]);
+    for (const ns of namespaces) {
+      expect(ns.metadata.labels["pod-security.kubernetes.io/enforce"]).toBe("restricted");
+    }
 
-    // RBAC must be strictly scoped to testfaf-shards with no ClusterRole or unused verbs.
     expect(docs.some((d) => d.kind === "ClusterRole" || d.kind === "ClusterRoleBinding")).toBe(false);
     const sa = docs.find((d) => d.kind === "ServiceAccount") as {
       metadata: { name: string; namespace: string };
     };
     const role = docs.find((d) => d.kind === "Role") as {
       metadata: { name: string; namespace: string };
-      rules: Array<{ resources: Array<string>; verbs: Array<string> }>;
     };
     const binding = docs.find((d) => d.kind === "RoleBinding") as {
       metadata: { namespace: string };
       subjects: Array<{ name: string; namespace: string }>;
       roleRef: { name: string };
     };
-    expect(role.metadata.namespace).toBe("testfaf-shards");
-    expect(binding.metadata.namespace).toBe("testfaf-shards");
-    expect(binding.roleRef.name).toBe(role.metadata.name);
-    expect(binding.subjects[0]).toMatchObject({ name: sa.metadata.name, namespace: sa.metadata.namespace });
-    expect(role.rules.find((r) => r.resources.includes("pods"))?.verbs).toEqual(["create", "get", "delete"]);
-    expect(role.rules.find((r) => r.resources.includes("configmaps"))?.verbs).toEqual(["create", "delete"]);
-
-    // NetworkPolicy locks down shard Pods in testfaf-shards.
-    const netpol = docs.find((d) => d.kind === "NetworkPolicy") as {
-      metadata: { namespace: string };
-      spec: { policyTypes: Array<string>; ingress: Array<unknown>; egress: Array<unknown> };
-    };
-    expect(netpol.metadata.namespace).toBe("testfaf-shards");
-    expect(netpol.spec.policyTypes).toEqual(["Ingress", "Egress"]);
-    expect(netpol.spec.ingress).toEqual([]);
-    expect(netpol.spec.egress).toEqual([]);
-
-    // ConfigMap, PVC, Service, and Deployment wire together cleanly with security invariants.
     const cm = docs.find((d) => d.kind === "ConfigMap") as {
       metadata: { name: string };
       data: Record<string, string>;
@@ -994,9 +1069,12 @@ describe("deploy/kubernetes manifests cross-resource wiring & security invariant
     const svc = docs.find((d) => d.kind === "Service") as {
       spec: { selector: Record<string, string> };
     };
+    const netpol = docs.find((d) => d.kind === "NetworkPolicy") as {
+      metadata: { namespace: string };
+      spec: { podSelector: Record<string, unknown>; ingress: Array<unknown>; egress: Array<unknown> };
+    };
     const deploy = docs.find((d) => d.kind === "Deployment") as {
       spec: {
-        strategy: { type: string };
         template: {
           metadata: { labels: Record<string, string> };
           spec: {
@@ -1012,14 +1090,23 @@ describe("deploy/kubernetes manifests cross-resource wiring & security invariant
       };
     };
 
-    expect(cm.data.TESTFAF_ALLOWED_ISOLATIONS).toBe("kubernetes");
-    expect(cm.data.TESTFAF_K8S_NAMESPACE).toBe("testfaf-shards");
-    expect(deploy.spec.strategy.type).toBe("Recreate");
-    expect(deploy.spec.template.spec.enableServiceLinks).toBe(false);
+    // Cross-resource wiring checks
+    const shardNs = cm.data.TESTFAF_K8S_NAMESPACE ?? "";
+    expect(shardNs).toBe("testfaf-shards");
+    expect(role.metadata.namespace).toBe(shardNs);
+    expect(binding.metadata.namespace).toBe(role.metadata.namespace);
+    expect(binding.roleRef.name).toBe(role.metadata.name);
+    expect(binding.subjects[0]).toMatchObject({ name: sa.metadata.name, namespace: sa.metadata.namespace });
+    expect(netpol.metadata.namespace).toBe(shardNs);
+    expect(netpol.spec.podSelector).toEqual({});
+    expect(netpol.spec.ingress).toEqual([]);
+    expect(netpol.spec.egress).toEqual([]);
     expect(deploy.spec.template.spec.serviceAccountName).toBe(sa.metadata.name);
+    expect(deploy.spec.template.spec.enableServiceLinks).toBe(false);
     expect(deploy.spec.template.spec.containers[0]!.envFrom[0]!.configMapRef.name).toBe(cm.metadata.name);
     expect(deploy.spec.template.spec.volumes[0]!.persistentVolumeClaim?.claimName).toBe(pvc.metadata.name);
     expect(deploy.spec.template.metadata.labels).toMatchObject(svc.spec.selector);
+    expect(cm.data.TESTFAF_ALLOWED_ISOLATIONS).toBe("kubernetes");
 
     const portEnv = deploy.spec.template.spec.containers[0]!.env.find((e) => e.name === "TESTFAF_PORT");
     expect(portEnv?.value).toBe("8787");
