@@ -69,6 +69,8 @@ export interface TarEntry {
   readonly mode?: number;
   /** When set, emits a POSIX symlink (`typeflag: '2'`) pointing to this relative target. */
   readonly linkname?: string;
+  /** When true, emits a POSIX directory entry (`typeflag: '5'`). */
+  readonly isDirectory?: boolean;
 }
 
 export interface ParsedShardEnvelope {
@@ -265,7 +267,7 @@ const createTarHeader = (
   prefix: string,
   size: number,
   mode: number,
-  typeflag: "0" | "2" | "x",
+  typeflag: "0" | "2" | "5" | "x",
   linkname = "",
 ): Buffer => {
   const header = Buffer.alloc(512, 0);
@@ -341,8 +343,11 @@ export const createTarGzArchive = (entries: ReadonlyArray<TarEntry>): Buffer => 
   for (const entry of entries) {
     const safePath = normalizeRelPath(entry.path);
     const isSymlink = entry.linkname !== undefined;
-    const mode = entry.mode ?? (isSymlink ? 0o777 : 0o644);
-    const ustar = splitUstarPath(safePath);
+    const isDir = Boolean(entry.isDirectory) && !isSymlink;
+    const tarPath = isDir ? `${safePath.replace(/\/+$/, "")}/` : safePath;
+    const typeflag: "0" | "2" | "5" = isSymlink ? "2" : isDir ? "5" : "0";
+    const mode = entry.mode ?? (isSymlink ? 0o777 : isDir ? 0o755 : 0o644);
+    const ustar = splitUstarPath(tarPath);
     const needsPaxLink = isSymlink && Buffer.byteLength(entry.linkname!, "utf8") > 100;
 
     if (ustar && !needsPaxLink) {
@@ -350,16 +355,16 @@ export const createTarGzArchive = (entries: ReadonlyArray<TarEntry>): Buffer => 
         createTarHeader(
           ustar.name,
           ustar.prefix,
-          isSymlink ? 0 : entry.content.length,
+          isSymlink || isDir ? 0 : entry.content.length,
           mode,
-          isSymlink ? "2" : "0",
+          typeflag,
           entry.linkname ?? "",
         ),
       );
     } else {
-      const hash = Crypto.createHash("sha256").update(safePath).digest("hex").slice(0, 16);
+      const hash = Crypto.createHash("sha256").update(tarPath).digest("hex").slice(0, 16);
       const paxRecords: Array<Buffer> = [];
-      if (!ustar) paxRecords.push(createPaxRecord("path", safePath));
+      if (!ustar) paxRecords.push(createPaxRecord("path", tarPath));
       if (needsPaxLink) paxRecords.push(createPaxRecord("linkpath", entry.linkname!));
       const paxPayload = Buffer.concat(paxRecords);
       parts.push(createTarHeader(`PaxHeaders/${hash}`, "", paxPayload.length, 0o644, "x"));
@@ -369,14 +374,14 @@ export const createTarGzArchive = (entries: ReadonlyArray<TarEntry>): Buffer => 
         createTarHeader(
           ustar ? ustar.name : `pax/${hash}`,
           ustar ? ustar.prefix : "",
-          isSymlink ? 0 : entry.content.length,
+          isSymlink || isDir ? 0 : entry.content.length,
           mode,
-          isSymlink ? "2" : "0",
+          typeflag,
           needsPaxLink ? `pax-link/${hash}` : (entry.linkname ?? ""),
         ),
       );
     }
-    if (!isSymlink) {
+    if (!isSymlink && !isDir) {
       parts.push(entry.content);
       parts.push(pad512(entry.content.length));
     }
@@ -705,16 +710,29 @@ export const rewriteShardCommandForPod = (
   const normRoot = Path.resolve(rootDir);
   const rootPrefix = normRoot.endsWith(Path.sep) ? normRoot : `${normRoot}${Path.sep}`;
   const binPrefix = `${rootPrefix}node_modules${Path.sep}.bin${Path.sep}`;
-  return cmd.map((arg) => {
+  const targetPrefix = `${rootPrefix}target${Path.sep}`;
+  const out: Array<string> = [];
+  for (let i = 0; i < cmd.length; i++) {
+    const arg = cmd[i]!;
+    // Prebuilt host nextest archives live under excluded `target/`; drop the flag so nextest builds/runs in-Pod.
+    if (arg === "--archive-file" && cmd[i + 1]?.startsWith(targetPrefix)) {
+      i++;
+      continue;
+    }
     if (arg.startsWith(binPrefix)) {
       const binName = arg.slice(binPrefix.length);
-      if (binName && !binName.includes(Path.sep)) return binName;
+      if (binName && !binName.includes(Path.sep)) {
+        out.push(binName);
+        continue;
+      }
     }
     if (arg.startsWith(rootPrefix)) {
-      return `/workspace/${arg.slice(rootPrefix.length).replace(/\\/g, "/")}`;
+      out.push(`/workspace/${arg.slice(rootPrefix.length).replace(/\\/g, "/")}`);
+      continue;
     }
-    return arg;
-  });
+    out.push(arg);
+  }
+  return out;
 };
 
 /**
@@ -905,10 +923,11 @@ export const buildShardPodSpec = (params: {
       restartPolicy: "Never",
       enableServiceLinks: false,
       automountServiceAccountToken: false,
-      // Give cold image pulls + run grace headroom so activeDeadlineSeconds never cuts a test short.
+      // Cover full poller startup budget (timeoutMs + startupGraceMs) plus full run budget
+      // (timeoutMs + runGraceMs) + 30s so cold image pulls never cut test execution short.
       activeDeadlineSeconds: Math.max(
         120,
-        Math.ceil((timeoutMs + startupGraceMs + runGraceMs) / 1000) + 30,
+        Math.ceil((2 * timeoutMs + startupGraceMs + runGraceMs) / 1000) + 30,
       ),
       terminationGracePeriodSeconds: 5,
       ...(cfg.kubernetesServiceAccount
@@ -1120,8 +1139,8 @@ export const collectArchiveChunks = (
       }
 
       if (e.isSymbolicLink()) {
-        if (ARCHIVE_IGNORED_DIRS.has(e.name)) continue;
-        // Preserve in-root symlinks as relative tar symlinks; skip dangling or escaping links.
+        // Preserve in-root symlinks as relative tar symlinks; target filter below drops links
+        // pointing into excluded directories so symlinks named like e.g. `build -> src` still work.
         let realTarget: string;
         try {
           realTarget = Fs.realpathSync(childAbs);
@@ -1154,18 +1173,36 @@ export const collectArchiveChunks = (
     }
   }
 
+  // Track directories that already have a materialized file/symlink beneath them so empty
+  // directories targeted by symlinks get explicit directory entries and never dangle.
+  const populatedDirs = new Set<string>();
+  const markAncestorsPopulated = (relPath: string) => {
+    const parts = relPath.split("/");
+    for (let i = 1; i < parts.length; i++) populatedDirs.add(parts.slice(0, i).join("/"));
+  };
+  for (const item of collected) {
+    if (item.kind === "file") markAncestorsPopulated(item.path);
+  }
+
   // Drop symlinks whose canonical target lives under an excluded directory (would dangle in Pod).
+  const neededEmptyDirs = new Set<string>();
   const kept = collected.filter((item) => {
     if (item.kind !== "symlink") return true;
     const targetArchived =
       item.targetRel === "" ||
       archivedPaths.has(item.targetRel) ||
       archivedDirs.has(item.targetRel);
-    if (targetArchived) archivedPaths.add(item.path);
+    if (targetArchived) {
+      archivedPaths.add(item.path);
+      if (item.targetRel && archivedDirs.has(item.targetRel) && !populatedDirs.has(item.targetRel)) {
+        neededEmptyDirs.add(item.targetRel);
+      }
+    }
     return targetArchived;
   });
 
-  // Verify every selected shard test file/package resolves to an actually archived canonical target.
+  // Verify every selected shard test file/package is reachable via BOTH its requested path
+  // and its canonical target in the extracted archive.
   for (const seed of req.shardFiles ?? []) {
     const cleanSeed = seed.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
     if (!cleanSeed || cleanSeed === ".") continue;
@@ -1177,15 +1214,33 @@ export const collectArchiveChunks = (
     const targetArchived =
       (realSeed === realRoot || realSeed.startsWith(realRootPrefix)) &&
       (canonicalRel === "" || archivedPaths.has(canonicalRel) || archivedDirs.has(canonicalRel));
-    if (!targetArchived) {
+
+    let requestedReachable = archivedPaths.has(cleanSeed) || archivedDirs.has(cleanSeed);
+    if (!requestedReachable) {
+      const parts = cleanSeed.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        if (archivedPaths.has(parts.slice(0, i).join("/"))) {
+          requestedReachable = true;
+          break;
+        }
+      }
+    }
+    if (!targetArchived || !requestedReachable) {
       throw new Error(
         `Kubernetes shard file "${cleanSeed}" resolves to an excluded or unarchived target (check excluded directories in deploy/kubernetes/README.md).`,
       );
     }
   }
 
+  for (const dirRel of [...neededEmptyDirs].sort()) {
+    accountBytes(estimateTarEntryBytes(`${dirRel}/`, 0));
+  }
+
   kept.sort((a, b) => a.path.localeCompare(b.path));
   const entries: Array<TarEntry> = [];
+  for (const dirRel of [...neededEmptyDirs].sort()) {
+    entries.push({ path: dirRel, content: Buffer.alloc(0), mode: 0o755, isDirectory: true });
+  }
   for (const item of kept) {
     if (item.kind === "symlink") {
       entries.push({
@@ -1528,17 +1583,19 @@ export const executeInKubernetesPod = async (
       );
     }
 
-    // Surface infrastructure/admission/startup failures without an envelope as backend errors
-    // rather than test failures (which would trigger flake reruns or inflate mutation scores).
-    // Keep OOMKilled and normal terminated container failures as shard failures.
-    const infraReason =
+    // Surface infrastructure/admission/node-shutdown/startup failures without an envelope as
+    // backend errors rather than test failures (which would trigger flake reruns or inflate
+    // mutation scores). Keep container-level OOMKilled and normal container exits as shard failures.
+    const podLevelReason = finalPod?.status?.reason;
+    const containerInfraReason =
       terminated?.reason === "Evicted" ||
       terminated?.reason === "StartError" ||
       terminated?.reason === "ContainerCannotRun" ||
-      finalPod?.status?.reason === "Evicted";
+      terminated?.reason === "ContainerStatusUnknown";
     if (
       !terminated ||
-      infraReason ||
+      Boolean(podLevelReason) ||
+      containerInfraReason ||
       terminated.exitCode === 97 ||
       terminated.exitCode === 98
     ) {
@@ -1548,8 +1605,8 @@ export const executeInKubernetesPod = async (
           : terminated?.exitCode === 97
             ? "shard workspace setup failed (exit 97)"
             : !terminated
-              ? `pod failed before container ran (${finalPod?.status?.reason ?? "Failed"}${finalPod?.status?.message ? `: ${finalPod.status.message}` : ""})`
-              : `${terminated.reason ?? finalPod?.status?.reason ?? "infrastructure error"} (${terminated.message ?? finalPod?.status?.message ?? "no details"})`;
+              ? `pod failed before container ran (${podLevelReason ?? "Failed"}${finalPod?.status?.message ? `: ${finalPod.status.message}` : ""})`
+              : `${podLevelReason ?? terminated.reason ?? "infrastructure error"} (${finalPod?.status?.message ?? terminated.message ?? "no details"})`;
       throw new Error(`Kubernetes shard Pod ${podName} infrastructure failure: ${detail}`);
     }
 

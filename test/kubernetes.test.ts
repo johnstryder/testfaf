@@ -73,6 +73,7 @@ interface MockK8sOptions {
   readonly simulateFailedPod?: {
     readonly exitCode?: number;
     readonly reason: string;
+    readonly podReason?: string;
     readonly message?: string;
     readonly logs: string;
     readonly noContainerStatus?: boolean;
@@ -316,9 +317,9 @@ const startMockK8sApi = (opts: MockK8sOptions = {}) => {
           metadata: { name, namespace: ns },
           status: {
             phase: pod.phase,
-            ...(pod.phase === "Failed" && !pod.terminated && opts.simulateFailedPod
+            ...(pod.phase === "Failed" && opts.simulateFailedPod && (!pod.terminated || opts.simulateFailedPod.podReason)
               ? {
-                  reason: opts.simulateFailedPod.reason,
+                  reason: opts.simulateFailedPod.podReason ?? opts.simulateFailedPod.reason,
                   ...(opts.simulateFailedPod.message ? { message: opts.simulateFailedPod.message } : {}),
                 }
               : {}),
@@ -429,8 +430,12 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
     Fs.writeFileSync(Path.join(repoDir, "scripts/build"), "#!/bin/sh\necho build\n", { mode: 0o755 });
     Fs.writeFileSync(Path.join(repoDir, "dist/excluded.test.ts"), "export const x = 1;\n");
     Fs.writeFileSync(Path.join(repoDir, "node_modules/pkg/index.js"), "ignored");
-    // Safe in-root directory & file symlinks vs symlink into excluded dir & external symlinks.
+    // Safe in-root directory & file symlinks (including one named `build` -> `packages/shared`,
+    // and one targeting an empty dir) vs symlink into excluded dir & external symlinks.
+    Fs.mkdirSync(Path.join(repoDir, "empty-target"), { recursive: true });
     Fs.symlinkSync("packages/shared", Path.join(repoDir, "current"));
+    Fs.symlinkSync("packages/shared", Path.join(repoDir, "build"));
+    Fs.symlinkSync("empty-target", Path.join(repoDir, "empty-link"));
     Fs.symlinkSync("dist", Path.join(repoDir, "dist-link"));
     Fs.symlinkSync("fixtures/data.json", Path.join(repoDir, "data-link.json"));
     Fs.symlinkSync(secretFile, Path.join(repoDir, "escaped-leaf.txt"));
@@ -443,7 +448,7 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
         env: {},
         isolation: "kubernetes",
         timeoutMs: 10_000,
-        shardFiles: ["packages/shared/a.txt", "src/f0.ts"],
+        shardFiles: ["build/a.txt", "packages/shared/a.txt", "src/f0.ts"],
       },
       512,
     );
@@ -463,11 +468,14 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
     expect(Fs.existsSync(Path.join(extractDir, "scripts/build"))).toBe(true);
     expect(Fs.readFileSync(Path.join(extractDir, "packages/shared/a.txt"), "utf8")).toBe("shared-content\n");
     expect(Fs.readFileSync(Path.join(extractDir, "current/a.txt"), "utf8")).toBe("shared-content\n");
+    expect(Fs.readFileSync(Path.join(extractDir, "build/a.txt"), "utf8")).toBe("shared-content\n");
+    expect(Fs.statSync(Path.join(extractDir, "empty-link")).isDirectory()).toBe(true);
     expect(Fs.readFileSync(Path.join(extractDir, "data-link.json"), "utf8")).toBe('{"ok":true}\n');
-    expect(Fs.existsSync(Path.join(extractDir, "dist-link"))).toBe(false);
+    // Use lstatSync to prove `dist-link` itself was omitted (not extracted as a dangling symlink).
+    expect(() => Fs.lstatSync(Path.join(extractDir, "dist-link"))).toThrow();
     expect(Fs.existsSync(Path.join(extractDir, "node_modules/pkg/index.js"))).toBe(false);
-    expect(Fs.existsSync(Path.join(extractDir, "escaped-leaf.txt"))).toBe(false);
-    expect(Fs.existsSync(Path.join(extractDir, "escaped-dir/token"))).toBe(false);
+    expect(() => Fs.lstatSync(Path.join(extractDir, "escaped-leaf.txt"))).toThrow();
+    expect(() => Fs.lstatSync(Path.join(extractDir, "escaped-dir"))).toThrow();
 
     // Selecting a shard file via a symlink into an excluded dir must throw instead of silently dropping it.
     expect(() =>
@@ -561,7 +569,7 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
     expect(extracted.rest).toContain("4000 passed in 1.2s");
   });
 
-  test("rewriteShardCommandForPod rewrites server-side localBin and workspace paths", () => {
+  test("rewriteShardCommandForPod rewrites server-side localBin/workspace paths and strips excluded target archives", () => {
     const rootDir = "/data/workspaces/ws_123/rev_1";
     const rewritten = rewriteShardCommandForPod(
       [
@@ -577,6 +585,12 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
     );
     expect(rewritten[4]).toBe("vitest");
     expect(rewritten[6]).toBe("/workspace/test/a.test.ts");
+
+    const nextest = rewriteShardCommandForPod(
+      ["cargo", "nextest", "run", "--archive-file", `${rootDir}/target/nextest.tar.zst`, "--no-tests=pass"],
+      rootDir,
+    );
+    expect(nextest).toEqual(["cargo", "nextest", "run", "--no-tests=pass"]);
   });
 });
 
@@ -1053,7 +1067,8 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
       mockFailedZero.server.stop(true);
     }
 
-    // 4. Admission/infrastructure failures (OutOfcpu without container status, Evicted) throw backend errors.
+    // 4. Admission/node-shutdown infrastructure failures (OutOfcpu without container status,
+    //    or Pod-level Terminated/Preempting with terminated container) throw backend errors.
     const mockOutOfCpu = startMockK8sApi({
       expectedNamespace: "testfaf-shards",
       simulateFailedPod: {
@@ -1078,6 +1093,33 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
       expect(mockOutOfCpu.stats().remainingPods).toBe(0);
     } finally {
       mockOutOfCpu.server.stop(true);
+    }
+
+    const mockNodeShutdown = startMockK8sApi({
+      expectedNamespace: "testfaf-shards",
+      simulateFailedPod: {
+        exitCode: 143,
+        reason: "Error",
+        podReason: "Terminated",
+        message: "Node is shutting down",
+        logs: "",
+      },
+    });
+    try {
+      await expect(
+        executeInKubernetesPod(
+          defaultTestfafConfig({
+            kubernetesApiServer: mockNodeShutdown.url,
+            kubernetesToken: mockNodeShutdown.token,
+            kubernetesNamespace: "testfaf-shards",
+            kubernetesPollIntervalMs: 25,
+          }),
+          { rootDir, cmd: ["echo", "hi"], env: {}, isolation: "kubernetes", timeoutMs: 10_000 },
+        ),
+      ).rejects.toThrow(/infrastructure failure: Terminated/);
+      expect(mockNodeShutdown.stats().remainingPods).toBe(0);
+    } finally {
+      mockNodeShutdown.server.stop(true);
     }
   });
 
