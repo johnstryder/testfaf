@@ -115,6 +115,11 @@ const parseAllowedIsolationsEnv = (raw: string | undefined): ReadonlyArray<Isola
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
+  if (tokens.length === 0) {
+    throw new Error(
+      `Invalid TESTFAF_ALLOWED_ISOLATIONS value "${raw}": must list at least one valid isolation mode (${[...VALID_ISOLATIONS].join(", ")})`,
+    );
+  }
   const unknown = tokens.filter((t) => !VALID_ISOLATIONS.has(t as IsolationMode));
   if (unknown.length > 0) {
     throw new Error(

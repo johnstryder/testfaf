@@ -58,7 +58,7 @@ bunx testfaf serve
 
 For each uncached shard, `testfaf`:
 
-1. Packs the workspace tree (excluding VCS/dependency/build caches, following only in-root symlinks and blocking any symlink escaping the workspace root) into a gzipped tarball split across immutable `ConfigMap` chunks (`<= 640 KiB` raw each, capped at `16 MiB` uncompressed / `4 MiB` compressed per shard).
+1. Packs the workspace tree (skipping VCS, dependency, and build-cache directories at any depth: `.git`, `node_modules`, `.next`, `.turbo`, `dist`, `build`, `out`, `coverage`, `.venv`, `venv`, `.pixi`, `__pycache__`, `target`, `.gradle`, `.build`, `.lake`, `.blood`, `obj`, `vendor`, `.testfaf`; preserving safe in-root symlinks as tar symlinks while skipping any symlink escaping the workspace root) into a gzipped tarball split across immutable `ConfigMap` chunks (`<= 640 KiB` raw each, capped at `16 MiB` uncompressed including tar framing / `4 MiB` compressed per shard).
 2. Creates a locked-down one-shot `Pod` (`restartPolicy: Never`, `enableServiceLinks: false`, `automountServiceAccountToken: false`, `runAsNonRoot: true`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, bounded `emptyDir` volumes for `/workspace` and `/tmp`).
 3. Extracts the archive, runs the test command under the shard timeout, and frames separate `stdout`, `stderr`, exit code, and timeout state in container logs so JUnit reports (`failedTests`) stay intact.
 4. Deletes both the `Pod` and its `ConfigMap`(s) with retries in `finally`. `activeDeadlineSeconds` ensures runaway Pods terminate even if the server crashes, though terminated Pods/ConfigMaps from a hard server crash must be reaped manually by label (`kubectl -n testfaf-shards delete pod,cm -l app.kubernetes.io/component=shard`).

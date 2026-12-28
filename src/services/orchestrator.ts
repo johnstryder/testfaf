@@ -218,6 +218,21 @@ export const TestOrchestratorLive = Layer.effect(
         return buckets;
       });
 
+    const greenKeyFor = (runner: string, isolation: IsolationMode): string =>
+      isolation === "kubernetes"
+        ? `${runner}@k8s:${cfg.kubernetesImage}@${cfg.kubernetesRuntimeClassName}`
+        : runner;
+
+    const assertIsolationAllowed = (isolation: IsolationMode) =>
+      cfg.allowedIsolations.length > 0 && !cfg.allowedIsolations.includes(isolation)
+        ? Effect.fail(
+            new SandboxError({
+              isolation,
+              message: `Isolation mode "${isolation}" is disabled on this server (allowed: ${cfg.allowedIsolations.join(", ")})`,
+            }),
+          )
+        : Effect.void;
+
     /**
      * Runs one suite of a revision: picks its tests, runs them in shards, records green.
      * `runStart` is `performance.now()` when the `run_test` call began; shard phases count from it.
@@ -234,6 +249,7 @@ export const TestOrchestratorLive = Layer.effect(
     ): Effect.Effect<{ result: SuiteRunResult; selected: Array<string> }, SandboxError> =>
       Effect.gen(function* () {
           const runner = suite.kind;
+          const greenKey = greenKeyFor(runner, isolation);
           const allTests = suite.testFiles;
 
           let selectedTests: Array<string>;
@@ -246,7 +262,7 @@ export const TestOrchestratorLive = Layer.effect(
             selectedTests = runner === "odin-test" ? odinPackagesOf(named) : [...named];
             selection = { coverage: "files", reason: `Running the ${selectedTests.length} file(s) named` };
           } else if (mode === "affected") {
-            const changedFiles = yield* store.changesSinceGreen(rev, runner);
+            const changedFiles = yield* store.changesSinceGreen(rev, greenKey);
             provenBefore = changedFiles !== null && allTests.length > 0;
             if (changedFiles) {
               const sel = yield* graph.selectAffectedTests({
@@ -258,7 +274,7 @@ export const TestOrchestratorLive = Layer.effect(
               // A test that escaped an earlier selection is run again until a run is green, so
               // the same blind spot cannot report the same red revision green twice.
               const picked = new Set(sel.selected);
-              const escaped = yield* store.escapedSinceGreen(rev, runner);
+              const escaped = yield* store.escapedSinceGreen(rev, runner, greenKey);
               const readded = escaped.filter((f) => !picked.has(f) && allTests.includes(f));
               for (const f of readded) picked.add(f);
               selectedTests = allTests.filter((f) => picked.has(f));
@@ -295,7 +311,7 @@ export const TestOrchestratorLive = Layer.effect(
             // Nothing needed to run, so what was proven before still holds.
             // A filtered run, or one with another runner, would not have proven it, so it proves nothing now.
             const stillGreen = provenBefore && provesGreen;
-            if (stillGreen) yield* store.markGreen(rev, runner);
+            if (stillGreen) yield* store.markGreen(rev, greenKey);
             const result: SuiteRunResult = {
               runner,
               ok: stillGreen,
@@ -386,7 +402,7 @@ export const TestOrchestratorLive = Layer.effect(
           // the parent revision, which holds when the parent is green and the file itself did
           // not change since. Anything else reports at once, so real failures stay fast.
           const parentGreen = rev.parentRevisionId
-            ? yield* store.isGreen(rev.parentRevisionId, runner)
+            ? yield* store.isGreen(rev.parentRevisionId, greenKey)
             : false;
           const changedHere = new Set(rev.changedFiles);
           const inDoubt = (files: ReadonlyArray<string>) =>
@@ -553,9 +569,9 @@ export const TestOrchestratorLive = Layer.effect(
           // Tests known to be left out may fail. A run of named files does not claim to cover them.
           const missed = runner === "rstest" && mode !== "files" ? rstestScriptFlags(rev.rootDir).missed : null;
           const ok = shardResults.every((s) => s.ok) && !noneRan && missed === null;
-          if (ok && provesGreen) yield* store.markGreen(rev, runner);
+          if (ok && provesGreen) yield* store.markGreen(rev, greenKey);
           // A failed full run proves the revision red, whatever an earlier selection said.
-          if (!ok && provesGreen && mode === "all") yield* store.unmarkGreen(rev, runner);
+          if (!ok && provesGreen && mode === "all") yield* store.unmarkGreen(rev, greenKey);
 
           const result: SuiteRunResult = {
             runner,
@@ -683,7 +699,7 @@ export const TestOrchestratorLive = Layer.effect(
     ): Effect.Effect<FailBefore | undefined> =>
       Effect.gen(function* () {
         const runner = suite.kind;
-        const found = yield* store.beforeRevision(rev, runner);
+        const found = yield* store.beforeRevision(rev, greenKeyFor(runner, isolation));
         if (!found) return undefined;
         const { testDelta, srcDelta } = splitDelta(found.delta, suite.testFiles);
         const changed = new Set(testDelta);
@@ -920,6 +936,7 @@ export const TestOrchestratorLive = Layer.effect(
         const selected = spreadSample(generated, maxMutants);
         const suites = suitesToRun(rev.detected, "all", false);
         const isolation: IsolationMode = req.isolation ?? cfg.defaultIsolation;
+        yield* assertIsolationAllowed(isolation);
 
         const report = (
           results: ReadonlyArray<MutantResult>,
@@ -1135,14 +1152,16 @@ export const TestOrchestratorLive = Layer.effect(
       rev: RevisionRecord,
       req: RunTestRequest,
       results: ReadonlyArray<SuiteRunResult>,
+      isolation: IsolationMode,
     ): Effect.Effect<Integrity | undefined> =>
       Effect.gen(function* () {
         const chain = yield* store.revisionChain(rev);
         let base = chain[chain.length - 1]!;
         const changed = new Set<string>();
+        const primaryGreenKey = greenKeyFor(rev.detected.kind, isolation);
         for (let i = 0; i < chain.length - 1; i++) {
           for (const f of chain[i]!.changedFiles) changed.add(f);
-          if (yield* store.isGreen(chain[i + 1]!.revisionId, rev.detected.kind)) {
+          if (yield* store.isGreen(chain[i + 1]!.revisionId, primaryGreenKey)) {
             base = chain[i + 1]!;
             break;
           }
@@ -1263,6 +1282,7 @@ export const TestOrchestratorLive = Layer.effect(
 
           const isolation: IsolationMode =
             req.isolation ?? cfg.defaultIsolation;
+          yield* assertIsolationAllowed(isolation);
           const mode: RunMode = req.mode ?? "all";
           const timeoutMs = req.timeoutMs ?? cfg.defaultTimeoutMs;
 
@@ -1271,7 +1291,7 @@ export const TestOrchestratorLive = Layer.effect(
             results.push(yield* runSuite(startedAt, repoId, runId, rev, suite, req, mode, isolation, timeoutMs));
           }
 
-          const integrity = mode === "all" ? yield* runIntegrity(rev, req, results) : undefined;
+          const integrity = mode === "all" ? yield* runIntegrity(rev, req, results, isolation) : undefined;
           const primary = results[0]!;
           const sum = (pick: (r: SuiteRunResult) => number) => results.reduce((a, r) => a + pick(r), 0);
           const failing = results.filter((r) => !r.ok && r.message !== undefined);

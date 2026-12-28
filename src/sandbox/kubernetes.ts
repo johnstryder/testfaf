@@ -67,6 +67,8 @@ export interface TarEntry {
   readonly path: string;
   readonly content: Buffer;
   readonly mode?: number;
+  /** When set, emits a POSIX symlink (`typeflag: '2'`) pointing to this relative target. */
+  readonly linkname?: string;
 }
 
 export interface ParsedShardEnvelope {
@@ -182,22 +184,38 @@ const truncateHeadTail = (text: string, maxChars: number): string => {
 };
 
 /**
- * Truncates long output while preserving both a trailing JUnit XML report (`<?xml...<testsuites>`)
- * and head+tail of the preceding output (so runner summaries at the end of stdout stay intact).
+ * Truncates long output while preserving both an intact trailing JUnit XML report
+ * (`<?xml...<testsuites>`) and head+tail of the preceding output. If a container-side
+ * truncation marker (`truncationMarker`) fell *inside* the trailing JUnit XML block,
+ * invalidates the damaged XML so `extractJunit` reports per-test results as unavailable
+ * rather than falsely empty (`failedTests: []`).
  */
-export const truncateOutputPreservingJunit = (text: string): string => {
-  if (text.length <= MAX_RETURNED_OUTPUT_CHARS) return text;
-  const xmlStart = text.lastIndexOf("<?xml");
+export const truncateOutputPreservingJunit = (
+  text: string,
+  truncationMarker?: string,
+): string => {
+  let working = text;
+  const xmlStart = working.lastIndexOf("<?xml");
   if (xmlStart >= 0) {
-    const tail = text.slice(xmlStart).trimEnd();
-    if (/^<\?xml[^>]*\?>\s*<testsuites\b/.test(tail) && tail.endsWith("</testsuites>")) {
+    const tail = working.slice(xmlStart).trimEnd();
+    const isJunit =
+      /^<\?xml[^>]*\?>\s*<testsuites\b/.test(tail) && tail.endsWith("</testsuites>");
+    if (
+      isJunit &&
+      truncationMarker &&
+      tail.includes(truncationMarker)
+    ) {
+      // Truncation occurred inside the JUnit report itself: append a trailing note so
+      // `extractJunit` rejects the damaged XML instead of dropping missing failures.
+      working = `${working.trimEnd()}\n[testfaf] junit report truncated; per-test results unavailable`;
+    } else if (isJunit && working.length > MAX_RETURNED_OUTPUT_CHARS) {
       const budget = Math.max(0, MAX_RETURNED_OUTPUT_CHARS - tail.length - 2);
       if (budget === 0) return tail;
-      const prefix = truncateHeadTail(text.slice(0, xmlStart), budget);
+      const prefix = truncateHeadTail(working.slice(0, xmlStart), budget);
       return `${prefix}\n${tail}`;
     }
   }
-  return truncateHeadTail(text, MAX_RETURNED_OUTPUT_CHARS);
+  return truncateHeadTail(working, MAX_RETURNED_OUTPUT_CHARS);
 };
 
 const normalizeRelPath = (rel: string): string => {
@@ -247,7 +265,8 @@ const createTarHeader = (
   prefix: string,
   size: number,
   mode: number,
-  typeflag: "0" | "x",
+  typeflag: "0" | "2" | "x",
+  linkname = "",
 ): Buffer => {
   const header = Buffer.alloc(512, 0);
   const nameBuf = Buffer.from(name, "utf8");
@@ -259,6 +278,10 @@ const createTarHeader = (
   writeOctal(header, 136, 12, 0);
   header.fill(0x20, 148, 156);
   header[156] = typeflag.charCodeAt(0);
+  if (linkname) {
+    const linkBuf = Buffer.from(linkname, "utf8");
+    linkBuf.copy(header, 157, 0, Math.min(linkBuf.length, 100));
+  }
   header.write("ustar\0", 257, 6, "ascii");
   header.write("00", 263, 2, "ascii");
   if (prefix) {
@@ -275,8 +298,8 @@ const createTarHeader = (
   return header;
 };
 
-const createPaxPathRecord = (filePath: string): Buffer => {
-  const suffix = ` path=${filePath}\n`;
+const createPaxRecord = (key: string, value: string): Buffer => {
+  const suffix = ` ${key}=${value}\n`;
   let totalLen = Buffer.byteLength(suffix, "utf8") + 1;
   while (Buffer.byteLength(`${totalLen}${suffix}`, "utf8") !== totalLen) {
     totalLen = Buffer.byteLength(`${totalLen}${suffix}`, "utf8");
@@ -284,33 +307,79 @@ const createPaxPathRecord = (filePath: string): Buffer => {
   return Buffer.from(`${totalLen}${suffix}`, "utf8");
 };
 
+const roundUp512 = (size: number): number => Math.ceil(size / 512) * 512;
+
 const pad512 = (size: number): Buffer => {
   const rem = size % 512;
   return rem === 0 ? Buffer.alloc(0) : Buffer.alloc(512 - rem, 0);
 };
 
+const estimateTarEntryBytes = (
+  safePath: string,
+  contentBytes: number,
+  linkname?: string,
+): number => {
+  let bytes = 512 + roundUp512(contentBytes);
+  const needsPaxPath = splitUstarPath(safePath) === null;
+  const needsPaxLink = linkname !== undefined && Buffer.byteLength(linkname, "utf8") > 100;
+  if (needsPaxPath || needsPaxLink) {
+    let paxLen = 0;
+    if (needsPaxPath) paxLen += createPaxRecord("path", safePath).length;
+    if (needsPaxLink && linkname !== undefined) paxLen += createPaxRecord("linkpath", linkname).length;
+    bytes += 512 + roundUp512(paxLen);
+  }
+  return bytes;
+};
+
 /**
- * Builds a deterministic POSIX ustar (using standard ustar `prefix` up to 255 bytes, and
- * PAX extended headers with pure-ASCII relative fallback names for longer paths) gzipped tarball.
+ * Builds a deterministic POSIX ustar (using standard ustar `prefix` up to 255 bytes,
+ * PAX extended headers for longer paths/symlink targets, and `typeflag: '2'` for symlinks)
+ * gzipped tarball.
  */
 export const createTarGzArchive = (entries: ReadonlyArray<TarEntry>): Buffer => {
   const parts: Array<Buffer> = [];
   for (const entry of entries) {
     const safePath = normalizeRelPath(entry.path);
-    const mode = entry.mode ?? 0o644;
+    const isSymlink = entry.linkname !== undefined;
+    const mode = entry.mode ?? (isSymlink ? 0o777 : 0o644);
     const ustar = splitUstarPath(safePath);
-    if (ustar) {
-      parts.push(createTarHeader(ustar.name, ustar.prefix, entry.content.length, mode, "0"));
+    const needsPaxLink = isSymlink && Buffer.byteLength(entry.linkname!, "utf8") > 100;
+
+    if (ustar && !needsPaxLink) {
+      parts.push(
+        createTarHeader(
+          ustar.name,
+          ustar.prefix,
+          isSymlink ? 0 : entry.content.length,
+          mode,
+          isSymlink ? "2" : "0",
+          entry.linkname ?? "",
+        ),
+      );
     } else {
       const hash = Crypto.createHash("sha256").update(safePath).digest("hex").slice(0, 16);
-      const paxPayload = createPaxPathRecord(safePath);
+      const paxRecords: Array<Buffer> = [];
+      if (!ustar) paxRecords.push(createPaxRecord("path", safePath));
+      if (needsPaxLink) paxRecords.push(createPaxRecord("linkpath", entry.linkname!));
+      const paxPayload = Buffer.concat(paxRecords);
       parts.push(createTarHeader(`PaxHeaders/${hash}`, "", paxPayload.length, 0o644, "x"));
       parts.push(paxPayload);
       parts.push(pad512(paxPayload.length));
-      parts.push(createTarHeader(`pax/${hash}`, "", entry.content.length, mode, "0"));
+      parts.push(
+        createTarHeader(
+          ustar ? ustar.name : `pax/${hash}`,
+          ustar ? ustar.prefix : "",
+          isSymlink ? 0 : entry.content.length,
+          mode,
+          isSymlink ? "2" : "0",
+          needsPaxLink ? `pax-link/${hash}` : (entry.linkname ?? ""),
+        ),
+      );
     }
-    parts.push(entry.content);
-    parts.push(pad512(entry.content.length));
+    if (!isSymlink) {
+      parts.push(entry.content);
+      parts.push(pad512(entry.content.length));
+    }
   }
   parts.push(Buffer.alloc(1024, 0));
   return Zlib.gzipSync(Buffer.concat(parts), { level: 6 });
@@ -693,12 +762,13 @@ export const buildShardWrapperScript = (
     "  timed_out=1",
     "  rc=124",
     "fi",
-    // Keep 512 KiB head + 512 KiB tail on large outputs so trailing JUnit XML reports stay intact.
+    // Keep 512 KiB head + 512 KiB tail on large outputs, marking the splice point with the
+    // shard nonce so damaged mid-XML JUnit reports are never misinterpreted as complete.
     "emit_stream() {",
     '  file="$1"',
     '  size=$(wc -c < "$file" 2>/dev/null | tr -d " ")',
     `  if [ -n "$size" ] && [ "$size" -gt ${MAX_CONTAINER_OUTPUT_BYTES} ]; then`,
-    `    { head -c ${CONTAINER_HEAD_TAIL_BYTES} "$file"; printf '\\n... [truncated] ...\\n'; tail -c ${CONTAINER_HEAD_TAIL_BYTES} "$file"; } | base64`,
+    `    { head -c ${CONTAINER_HEAD_TAIL_BYTES} "$file"; printf '\\n__TESTFAF_TRUNCATED_${nonce}__\\n'; tail -c ${CONTAINER_HEAD_TAIL_BYTES} "$file"; } | base64`,
     "  else",
     '    base64 < "$file"',
     "  fi",
@@ -983,106 +1053,130 @@ const assertK8sOk = (
 };
 
 /**
- * Walks the complete workspace tree (excluding only `ARCHIVE_IGNORED_DIRS`), enforcing
- * realpath containment on every file and directory before any file is read, and checking
- * `MAX_UNCOMPRESSED_ARCHIVE_BYTES` incrementally so oversized inputs fail before buffering.
- * Safe in-root symlinks are preserved as regular files; any symlink escaping `rootDir` is skipped.
+ * Walks only real directories of the workspace tree (excluding `ARCHIVE_IGNORED_DIRS`),
+ * emitting safe in-root symlinks (both files and directories) as POSIX tar symlinks so
+ * canonical paths and aliases both survive with zero duplication or cycles, while blocking
+ * any symlink escaping `rootDir`. Counts exact uncompressed tar framing overhead (headers,
+ * padding, PAX records) before reading files, throws on unreadable accepted files, and
+ * verifies every existing `req.shardFiles` target is included in the archive.
  */
 export const collectArchiveChunks = (
   req: SandboxExecRequest,
   maxChunkBytes = MAX_CONFIGMAP_RAW_BYTES,
+  maxUncompressedBytes = MAX_UNCOMPRESSED_ARCHIVE_BYTES,
 ): ReadonlyArray<{ readonly key: string; readonly base64: string }> => {
   const realRoot = Fs.realpathSync(req.rootDir);
   const realRootPrefix = realRoot.endsWith(Path.sep) ? realRoot : `${realRoot}${Path.sep}`;
 
-  const visitedRealDirs = new Set<string>([realRoot]);
-  const collected: Array<{ readonly path: string; readonly abs: string; readonly mode: number; readonly size: number }> = [];
-  let totalUncompressedBytes = 0;
+  type CollectedItem =
+    | { readonly kind: "file"; readonly path: string; readonly abs: string; readonly mode: number }
+    | { readonly kind: "symlink"; readonly path: string; readonly linkname: string };
 
-  const stack: Array<{ abs: string; rel: string }> = [{ abs: req.rootDir, rel: "" }];
+  const collected: Array<CollectedItem> = [];
+  const archivedPaths = new Set<string>();
+  const archivedDirs = new Set<string>();
+  // Start with the 1024-byte end-of-archive zero trailer.
+  let totalUncompressedBytes = 1024;
+
+  const accountBytes = (delta: number) => {
+    totalUncompressedBytes += delta;
+    if (totalUncompressedBytes > maxUncompressedBytes) {
+      throw new Error(
+        `Kubernetes shard workspace exceeded ${maxUncompressedBytes} uncompressed bytes (including tar framing) before compression.`,
+      );
+    }
+  };
+
+  const stack: Array<{ abs: string; rel: string }> = [{ abs: realRoot, rel: "" }];
   while (stack.length > 0) {
     const { abs, rel } = stack.pop()!;
-    let dirEntries: Array<Fs.Dirent>;
-    try {
-      dirEntries = Fs.readdirSync(abs, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+    const dirEntries = Fs.readdirSync(abs, { withFileTypes: true });
     dirEntries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const e of dirEntries) {
       if (ARCHIVE_IGNORED_DIRS.has(e.name)) continue;
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       const childAbs = Path.join(abs, e.name);
+      const safeRel = normalizeRelPath(childRel);
 
-      let safeRel: string;
-      try {
-        safeRel = normalizeRelPath(childRel);
-      } catch {
+      if (e.isSymbolicLink()) {
+        // Preserve in-root symlinks as relative tar symlinks; skip dangling or escaping links.
+        let realTarget: string;
+        try {
+          realTarget = Fs.realpathSync(childAbs);
+        } catch {
+          continue;
+        }
+        if (realTarget !== realRoot && !realTarget.startsWith(realRootPrefix)) continue;
+        const relTarget = Path.relative(Path.dirname(childAbs), realTarget).replace(/\\/g, "/") || ".";
+        accountBytes(estimateTarEntryBytes(safeRel, 0, relTarget));
+        collected.push({ kind: "symlink", path: safeRel, linkname: relTarget });
+        archivedPaths.add(safeRel);
         continue;
       }
 
       if (e.isDirectory()) {
-        let realChild: string;
-        try {
-          realChild = Fs.realpathSync(childAbs);
-        } catch {
-          continue;
-        }
-        if (!realChild.startsWith(realRootPrefix) || visitedRealDirs.has(realChild)) continue;
-        visitedRealDirs.add(realChild);
+        const realChild = Fs.realpathSync(childAbs);
+        if (!realChild.startsWith(realRootPrefix)) continue;
+        archivedDirs.add(safeRel);
         stack.push({ abs: childAbs, rel: safeRel });
         continue;
       }
 
-      if (e.isFile() || e.isSymbolicLink()) {
-        let realChild: string;
-        let targetStat: Fs.Stats;
-        try {
-          realChild = Fs.realpathSync(childAbs);
-          if (!realChild.startsWith(realRootPrefix)) continue;
-          targetStat = Fs.statSync(realChild);
-        } catch {
-          continue;
-        }
-        if (targetStat.isDirectory()) {
-          // Only descend into in-root directory symlinks if not already visited (prevents cycles).
-          if (!visitedRealDirs.has(realChild)) {
-            visitedRealDirs.add(realChild);
-            stack.push({ abs: childAbs, rel: safeRel });
-          }
-          continue;
-        }
-        if (!targetStat.isFile()) continue;
-
-        totalUncompressedBytes += targetStat.size;
-        if (totalUncompressedBytes > MAX_UNCOMPRESSED_ARCHIVE_BYTES) {
-          throw new Error(
-            `Kubernetes shard workspace exceeded ${MAX_UNCOMPRESSED_ARCHIVE_BYTES} uncompressed bytes before compression.`,
-          );
-        }
-        const isExecutable = (targetStat.mode & 0o111) !== 0;
+      if (e.isFile()) {
+        const stat = Fs.statSync(childAbs);
+        accountBytes(estimateTarEntryBytes(safeRel, stat.size));
+        const isExecutable = (stat.mode & 0o111) !== 0;
         collected.push({
+          kind: "file",
           path: safeRel,
-          abs: realChild,
+          abs: childAbs,
           mode: isExecutable ? 0o755 : 0o644,
-          size: targetStat.size,
         });
+        archivedPaths.add(safeRel);
       }
+    }
+  }
+
+  // Verify no selected shard test file/package was silently dropped (e.g. under an ignored dir).
+  for (const seed of req.shardFiles ?? []) {
+    const cleanSeed = seed.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    if (!cleanSeed || cleanSeed === ".") continue;
+    const seedAbs = Path.resolve(realRoot, cleanSeed);
+    if (!Fs.existsSync(seedAbs)) continue;
+    if (archivedPaths.has(cleanSeed) || archivedDirs.has(cleanSeed)) continue;
+    // Also accept paths routed through an archived in-root symlink ancestor.
+    const parts = cleanSeed.split("/");
+    let coveredBySymlink = false;
+    for (let i = 1; i < parts.length; i++) {
+      if (archivedPaths.has(parts.slice(0, i).join("/"))) {
+        coveredBySymlink = true;
+        break;
+      }
+    }
+    if (!coveredBySymlink) {
+      throw new Error(
+        `Kubernetes shard file "${cleanSeed}" was excluded from the shard archive (check excluded directories in deploy/kubernetes/README.md).`,
+      );
     }
   }
 
   collected.sort((a, b) => a.path.localeCompare(b.path));
   const entries: Array<TarEntry> = [];
   for (const item of collected) {
-    try {
+    if (item.kind === "symlink") {
+      entries.push({
+        path: item.path,
+        content: Buffer.alloc(0),
+        mode: 0o777,
+        linkname: item.linkname,
+      });
+    } else {
       entries.push({
         path: item.path,
         content: Fs.readFileSync(item.abs),
         mode: item.mode,
       });
-    } catch {
-      // Skip unreadable entries
     }
   }
 
@@ -1243,7 +1337,8 @@ export const executeInKubernetesPod = async (
         ? Math.max(25, cfg.kubernetesPollIntervalMs)
         : 250;
     const startupGraceMs = Math.min(60_000, Math.max(5_000, req.timeoutMs));
-    const runGraceMs = Math.min(15_000, Math.max(2_000, req.timeoutMs));
+    // Always exceed the wrapper's `timeout -k 5` SIGKILL grace so short timeouts still emit logs.
+    const runGraceMs = Math.min(20_000, Math.max(7_000, req.timeoutMs));
     let finalPod: K8sPodObject | null = null;
     let lastSchedulingMessage = "";
     let timedOut = false;
@@ -1370,6 +1465,7 @@ export const executeInKubernetesPod = async (
       terminated.exitCode !== undefined &&
       terminated.exitCode !== 0;
 
+    const truncationMarker = `__TESTFAF_TRUNCATED_${nonce}__`;
     if (parsed) {
       const didTimeout = timedOut || parsed.timedOut;
       let exitCode = didTimeout ? 124 : parsed.exitCode;
@@ -1388,8 +1484,8 @@ export const executeInKubernetesPod = async (
 
       return {
         exitCode,
-        stdout: truncateOutputPreservingJunit(parsed.stdout),
-        stderr: truncateOutputPreservingJunit(stderr),
+        stdout: truncateOutputPreservingJunit(parsed.stdout, truncationMarker),
+        stderr: truncateOutputPreservingJunit(stderr, truncationMarker),
         durationMs,
         timedOut: didTimeout,
         ...(readyAt !== undefined ? { readyAt } : {}),
@@ -1399,7 +1495,7 @@ export const executeInKubernetesPod = async (
     if (timedOut) {
       return {
         exitCode: 124,
-        stdout: truncateOutputPreservingJunit(rawLogs),
+        stdout: truncateOutputPreservingJunit(rawLogs, truncationMarker),
         stderr: `[testfaf] kubernetes shard timed out after ${req.timeoutMs}ms`,
         durationMs,
         timedOut: true,
@@ -1414,6 +1510,23 @@ export const executeInKubernetesPod = async (
       );
     }
 
+    // Surface infrastructure/wrapper setup failures (eviction, archive extract exit 97/98)
+    // as backend errors rather than test failures that trigger flake reruns.
+    if (
+      terminated?.reason === "Evicted" ||
+      finalPod?.status?.reason === "Evicted" ||
+      terminated?.exitCode === 97 ||
+      terminated?.exitCode === 98
+    ) {
+      const detail =
+        terminated?.exitCode === 98
+          ? "shard workspace archive extraction failed (exit 98)"
+          : terminated?.exitCode === 97
+            ? "shard workspace setup failed (exit 97)"
+            : `pod evicted (${terminated?.message ?? finalPod?.status?.message ?? "no details"})`;
+      throw new Error(`Kubernetes shard Pod ${podName} infrastructure failure: ${detail}`);
+    }
+
     // Failed Pod without an envelope must never return exit 0.
     const exitCode =
       terminated?.exitCode && terminated.exitCode !== 0 ? terminated.exitCode : 1;
@@ -1425,8 +1538,8 @@ export const executeInKubernetesPod = async (
 
     return {
       exitCode,
-      stdout: truncateOutputPreservingJunit(rawLogs),
-      stderr: truncateOutputPreservingJunit(termNote),
+      stdout: truncateOutputPreservingJunit(rawLogs, truncationMarker),
+      stderr: truncateOutputPreservingJunit(termNote, truncationMarker),
       durationMs,
       timedOut: false,
       ...(readyAt !== undefined ? { readyAt } : {}),
