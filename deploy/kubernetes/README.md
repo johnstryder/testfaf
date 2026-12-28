@@ -79,7 +79,7 @@ ENV PATH="/node_modules/.bin:${PATH}"
 USER bun
 ```
 
-Pin your extended image to a release tag or digest in [configmap.yaml](./configmap.yaml) (`TESTFAF_K8S_IMAGE`), and set `TESTFAF_K8S_IMAGE_PULL_SECRET` for private registries. Changing `TESTFAF_K8S_IMAGE` or `TESTFAF_K8S_RUNTIME_CLASS` automatically invalidates cached Kubernetes shard results.
+Pin your extended image to a release tag or digest in [configmap.yaml](./configmap.yaml) (`TESTFAF_K8S_IMAGE`), and set `TESTFAF_K8S_IMAGE_PULL_SECRET` for private registries. Similarly, toolchains installed inside excluded directories (`vendor/bin/phpunit`, `vendor/bin/pest`, `.pixi` for Mojo) are not uploaded and should be preinstalled on `PATH` inside your shard image. Changing `TESTFAF_K8S_IMAGE` or `TESTFAF_K8S_RUNTIME_CLASS` automatically invalidates cached Kubernetes shard results.
 
 ## Sandboxed runtimes (Kata Containers / gVisor)
 

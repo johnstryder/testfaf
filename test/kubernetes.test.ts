@@ -19,6 +19,7 @@ import {
 } from "../src/sandbox/kubernetes.ts";
 import { makeCoreServicesLayer, makeWebHandler } from "../src/server.ts";
 import { TestOrchestrator } from "../src/services/orchestrator.ts";
+import { STORYBOOK_REPORTER } from "../src/services/storybook.ts";
 import { extractJunit } from "../src/services/test-report.ts";
 
 const tempDirs: Array<string> = [];
@@ -74,6 +75,8 @@ interface MockK8sOptions {
     readonly exitCode?: number;
     readonly reason: string;
     readonly podReason?: string;
+    readonly disruptionReason?: string;
+    readonly deletionTimestamp?: string;
     readonly message?: string;
     readonly logs: string;
     readonly noContainerStatus?: boolean;
@@ -313,8 +316,24 @@ const startMockK8sApi = (opts: MockK8sOptions = {}) => {
           pod.phase === "Failed" && !pod.terminated && !pod.waiting
             ? []
             : [{ name: "shard", state }];
+        const conditions = opts.simulateFailedPod?.disruptionReason
+          ? [
+              {
+                type: "DisruptionTarget",
+                status: "True",
+                reason: opts.simulateFailedPod.disruptionReason,
+                message: opts.simulateFailedPod.message ?? "Disrupted",
+              },
+            ]
+          : undefined;
         return Response.json({
-          metadata: { name, namespace: ns },
+          metadata: {
+            name,
+            namespace: ns,
+            ...(opts.simulateFailedPod?.deletionTimestamp
+              ? { deletionTimestamp: opts.simulateFailedPod.deletionTimestamp }
+              : {}),
+          },
           status: {
             phase: pod.phase,
             ...(pod.phase === "Failed" && opts.simulateFailedPod && (!pod.terminated || opts.simulateFailedPod.podReason)
@@ -323,6 +342,7 @@ const startMockK8sApi = (opts: MockK8sOptions = {}) => {
                   ...(opts.simulateFailedPod.message ? { message: opts.simulateFailedPod.message } : {}),
                 }
               : {}),
+            ...(conditions ? { conditions } : {}),
             containerStatuses,
           },
         });
@@ -448,7 +468,8 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
         env: {},
         isolation: "kubernetes",
         timeoutMs: 10_000,
-        shardFiles: ["build/a.txt", "packages/shared/a.txt", "src/f0.ts"],
+        // Exercise non-canonical paths (`//`, `./`, `..`) alongside symlink aliases.
+        shardFiles: ["build/a.txt", "packages//shared/./a.txt", "./src/../src/f0.ts"],
       },
       512,
     );
@@ -477,7 +498,7 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
     expect(() => Fs.lstatSync(Path.join(extractDir, "escaped-leaf.txt"))).toThrow();
     expect(() => Fs.lstatSync(Path.join(extractDir, "escaped-dir"))).toThrow();
 
-    // Selecting a shard file via a symlink into an excluded dir must throw instead of silently dropping it.
+    // Selecting a shard file via a symlink into an excluded dir (or nested through an excluded dir) must throw.
     expect(() =>
       collectArchiveChunks({
         rootDir: repoDir,
@@ -486,6 +507,19 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
         isolation: "kubernetes",
         timeoutMs: 10_000,
         shardFiles: ["dist-link/excluded.test.ts"],
+      }),
+    ).toThrow(/excluded or unarchived target/);
+
+    Fs.mkdirSync(Path.join(repoDir, "packages/shared/dist"), { recursive: true });
+    Fs.symlinkSync("../../../src/f0.ts", Path.join(repoDir, "packages/shared/dist/nested-link.ts"));
+    expect(() =>
+      collectArchiveChunks({
+        rootDir: repoDir,
+        cmd: ["bun", "test"],
+        env: {},
+        isolation: "kubernetes",
+        timeoutMs: 10_000,
+        shardFiles: ["current/dist/nested-link.ts"],
       }),
     ).toThrow(/excluded or unarchived target/);
 
@@ -591,6 +625,13 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
       rootDir,
     );
     expect(nextest).toEqual(["cargo", "nextest", "run", "--no-tests=pass"]);
+
+    const storybook = rewriteShardCommandForPod(
+      ["vitest", "run", `--reporter=${STORYBOOK_REPORTER}`, "a.stories.ts"],
+      rootDir,
+    );
+    expect(storybook[2]?.startsWith("--reporter=data:text/javascript,")).toBe(true);
+    expect(storybook[2]).not.toContain(STORYBOOK_REPORTER);
   });
 });
 
@@ -1095,13 +1136,13 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
       mockOutOfCpu.server.stop(true);
     }
 
-    const mockNodeShutdown = startMockK8sApi({
+    const mockDrained = startMockK8sApi({
       expectedNamespace: "testfaf-shards",
       simulateFailedPod: {
-        exitCode: 143,
+        exitCode: 137,
         reason: "Error",
-        podReason: "Terminated",
-        message: "Node is shutting down",
+        disruptionReason: "PreemptionByScheduler",
+        message: "Preempted by scheduler",
         logs: "",
       },
     });
@@ -1109,17 +1150,17 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
       await expect(
         executeInKubernetesPod(
           defaultTestfafConfig({
-            kubernetesApiServer: mockNodeShutdown.url,
-            kubernetesToken: mockNodeShutdown.token,
+            kubernetesApiServer: mockDrained.url,
+            kubernetesToken: mockDrained.token,
             kubernetesNamespace: "testfaf-shards",
             kubernetesPollIntervalMs: 25,
           }),
           { rootDir, cmd: ["echo", "hi"], env: {}, isolation: "kubernetes", timeoutMs: 10_000 },
         ),
-      ).rejects.toThrow(/infrastructure failure: Terminated/);
-      expect(mockNodeShutdown.stats().remainingPods).toBe(0);
+      ).rejects.toThrow(/infrastructure failure: DisruptionTarget \(PreemptionByScheduler/);
+      expect(mockDrained.stats().remainingPods).toBe(0);
     } finally {
-      mockNodeShutdown.server.stop(true);
+      mockDrained.server.stop(true);
     }
   });
 

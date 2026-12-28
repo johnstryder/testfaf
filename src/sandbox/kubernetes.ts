@@ -4,6 +4,7 @@ import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Zlib from "node:zlib";
 import { IN_CLUSTER_SA_DIR, type TestfafConfigData } from "../config.ts";
+import { STORYBOOK_REPORTER } from "../services/storybook.ts";
 import type { SandboxExecRequest, SandboxExecResult } from "./backend.ts";
 
 /** Keep each ConfigMap well under etcd's 1 MiB object limit after base64 + JSON overhead. */
@@ -156,7 +157,11 @@ interface K8sPodStatus {
 }
 
 interface K8sPodObject {
-  readonly metadata?: { readonly name?: string; readonly namespace?: string };
+  readonly metadata?: {
+    readonly name?: string;
+    readonly namespace?: string;
+    readonly deletionTimestamp?: string;
+  };
   readonly status?: K8sPodStatus;
 }
 
@@ -698,10 +703,19 @@ export const resolveKubernetesConnection = async (
   );
 };
 
+let cachedInlineStorybookReporter: string | null = null;
+const inlineStorybookReporter = (): string => {
+  if (cachedInlineStorybookReporter === null) {
+    const src = Fs.readFileSync(STORYBOOK_REPORTER, "utf8");
+    cachedInlineStorybookReporter = `data:text/javascript,${encodeURIComponent(src)}`;
+  }
+  return cachedInlineStorybookReporter;
+};
+
 /**
  * Rewrites server-side absolute paths under `rootDir` (such as `localBin` resolving
- * `<rootDir>/node_modules/.bin/vitest`) so commands resolve inside the shard Pod's `/workspace`
- * or image `PATH`.
+ * `<rootDir>/node_modules/.bin/vitest`), strips host-only `--archive-file <rootDir>/target/...`,
+ * and inlines server-local Storybook Vitest reporter paths so commands work on external clusters.
  */
 export const rewriteShardCommandForPod = (
   cmd: ReadonlyArray<string>,
@@ -711,12 +725,17 @@ export const rewriteShardCommandForPod = (
   const rootPrefix = normRoot.endsWith(Path.sep) ? normRoot : `${normRoot}${Path.sep}`;
   const binPrefix = `${rootPrefix}node_modules${Path.sep}.bin${Path.sep}`;
   const targetPrefix = `${rootPrefix}target${Path.sep}`;
+  const storybookFlag = `--reporter=${STORYBOOK_REPORTER}`;
   const out: Array<string> = [];
   for (let i = 0; i < cmd.length; i++) {
     const arg = cmd[i]!;
     // Prebuilt host nextest archives live under excluded `target/`; drop the flag so nextest builds/runs in-Pod.
     if (arg === "--archive-file" && cmd[i + 1]?.startsWith(targetPrefix)) {
       i++;
+      continue;
+    }
+    if (arg === storybookFlag) {
+      out.push(`--reporter=${inlineStorybookReporter()}`);
       continue;
     }
     if (arg.startsWith(binPrefix)) {
@@ -836,6 +855,12 @@ export const parseShardEnvelope = (
   };
 };
 
+const graceWindowsFor = (timeoutMs: number) => ({
+  startupGraceMs: Math.min(60_000, Math.max(5_000, timeoutMs)),
+  // Always exceed the wrapper's `timeout -k 5` SIGKILL grace so short timeouts still emit logs.
+  runGraceMs: Math.min(20_000, Math.max(7_000, timeoutMs)),
+});
+
 export const buildShardPodSpec = (params: {
   readonly podName: string;
   readonly namespace: string;
@@ -908,8 +933,7 @@ export const buildShardPodSpec = (params: {
     ? { sizeLimit: cfg.kubernetesScratchSizeLimit }
     : {};
 
-  const startupGraceMs = Math.min(60_000, Math.max(5_000, timeoutMs));
-  const runGraceMs = Math.min(20_000, Math.max(7_000, timeoutMs));
+  const { startupGraceMs, runGraceMs } = graceWindowsFor(timeoutMs);
 
   return {
     apiVersion: "v1",
@@ -1186,6 +1210,7 @@ export const collectArchiveChunks = (
 
   // Drop symlinks whose canonical target lives under an excluded directory (would dangle in Pod).
   const neededEmptyDirs = new Set<string>();
+  const archivedSymlinks = new Map<string, string>();
   const kept = collected.filter((item) => {
     if (item.kind !== "symlink") return true;
     const targetArchived =
@@ -1194,6 +1219,7 @@ export const collectArchiveChunks = (
       archivedDirs.has(item.targetRel);
     if (targetArchived) {
       archivedPaths.add(item.path);
+      archivedSymlinks.set(item.path, item.linkname);
       if (item.targetRel && archivedDirs.has(item.targetRel) && !populatedDirs.has(item.targetRel)) {
         neededEmptyDirs.add(item.targetRel);
       }
@@ -1201,13 +1227,46 @@ export const collectArchiveChunks = (
     return targetArchived;
   });
 
-  // Verify every selected shard test file/package is reachable via BOTH its requested path
-  // and its canonical target in the extracted archive.
+  // Step-by-step archive path resolver (follows archived symlinks with hop limit) so nested
+  // symlinks traversing excluded intermediate directories (e.g. `current/dist/link.test.ts`)
+  // are rejected while non-canonical valid paths (`test//a.test.ts`, `test/../test/a.test.ts`,
+  // absolute paths under `realRoot`) succeed.
+  const isPathReachableInArchive = (relPath: string): boolean => {
+    let queue = relPath.split("/").filter(Boolean);
+    let current = "";
+    let hops = 0;
+    while (queue.length > 0) {
+      const seg = queue.shift()!;
+      const next = current ? `${current}/${seg}` : seg;
+      const linkTarget = archivedSymlinks.get(next);
+      if (linkTarget !== undefined) {
+        if (++hops > 40) return false;
+        const resolved = Path.posix.normalize(Path.posix.join(current, linkTarget));
+        if (resolved === ".." || resolved.startsWith("../") || resolved.startsWith("/")) return false;
+        const targetSegs = resolved === "." ? [] : resolved.split("/").filter(Boolean);
+        queue = [...targetSegs, ...queue];
+        current = "";
+        continue;
+      }
+      if (queue.length === 0) {
+        return archivedPaths.has(next) || archivedDirs.has(next);
+      }
+      if (!archivedDirs.has(next)) return false;
+      current = next;
+    }
+    return true;
+  };
+
+  // Verify every selected shard test file/package resolves inside the extracted archive.
   for (const seed of req.shardFiles ?? []) {
-    const cleanSeed = seed.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
-    if (!cleanSeed || cleanSeed === ".") continue;
-    const seedAbs = Path.resolve(realRoot, cleanSeed);
+    const seedAbs = Path.resolve(realRoot, seed);
     if (!Fs.existsSync(seedAbs)) continue;
+    const relFromRoot = Path.relative(realRoot, seedAbs).replace(/\\/g, "/");
+    if (relFromRoot === ".." || relFromRoot.startsWith("../")) {
+      throw new Error(`Kubernetes shard file "${seed}" is outside the workspace root.`);
+    }
+    if (relFromRoot === "" || relFromRoot === ".") continue;
+
     const realSeed = Fs.realpathSync(seedAbs);
     const canonicalRel =
       realSeed === realRoot ? "" : Path.relative(realRoot, realSeed).replace(/\\/g, "/");
@@ -1215,19 +1274,9 @@ export const collectArchiveChunks = (
       (realSeed === realRoot || realSeed.startsWith(realRootPrefix)) &&
       (canonicalRel === "" || archivedPaths.has(canonicalRel) || archivedDirs.has(canonicalRel));
 
-    let requestedReachable = archivedPaths.has(cleanSeed) || archivedDirs.has(cleanSeed);
-    if (!requestedReachable) {
-      const parts = cleanSeed.split("/");
-      for (let i = 1; i < parts.length; i++) {
-        if (archivedPaths.has(parts.slice(0, i).join("/"))) {
-          requestedReachable = true;
-          break;
-        }
-      }
-    }
-    if (!targetArchived || !requestedReachable) {
+    if (!targetArchived || !isPathReachableInArchive(relFromRoot)) {
       throw new Error(
-        `Kubernetes shard file "${cleanSeed}" resolves to an excluded or unarchived target (check excluded directories in deploy/kubernetes/README.md).`,
+        `Kubernetes shard file "${relFromRoot}" resolves to an excluded or unarchived target (check excluded directories in deploy/kubernetes/README.md).`,
       );
     }
   }
@@ -1409,11 +1458,10 @@ export const executeInKubernetesPod = async (
       Number.isFinite(cfg.kubernetesPollIntervalMs) && cfg.kubernetesPollIntervalMs > 0
         ? Math.max(25, cfg.kubernetesPollIntervalMs)
         : 250;
-    const startupGraceMs = Math.min(60_000, Math.max(5_000, req.timeoutMs));
-    // Always exceed the wrapper's `timeout -k 5` SIGKILL grace so short timeouts still emit logs.
-    const runGraceMs = Math.min(20_000, Math.max(7_000, req.timeoutMs));
+    const { startupGraceMs, runGraceMs } = graceWindowsFor(req.timeoutMs);
     let finalPod: K8sPodObject | null = null;
     let lastSchedulingMessage = "";
+    let lastPollError: string | null = null;
     let timedOut = false;
 
     while (true) {
@@ -1425,15 +1473,17 @@ export const executeInKubernetesPod = async (
           `/api/v1/namespaces/${ns}/pods/${encodeURIComponent(podName)}`,
         );
         if (isRetryableStatus(statusRes.status)) {
-          // Transient API error; retry on next poll until deadline.
+          lastPollError = `HTTP ${statusRes.status}`;
         } else {
           assertK8sOk(`get Pod ${podName}`, statusRes);
           pod = JSON.parse(statusRes.text) as K8sPodObject;
+          lastPollError = null;
         }
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Kubernetes API get Pod")) {
           throw err;
         }
+        lastPollError = err instanceof Error ? err.message : String(err);
       }
 
       if (pod) {
@@ -1477,11 +1527,23 @@ export const executeInKubernetesPod = async (
       const now = performance.now();
       if (readyAt !== undefined) {
         if (now - readyAt > req.timeoutMs + runGraceMs) {
+          // If the Kubernetes API was unreachable when the deadline expired, surface an
+          // infrastructure error rather than misclassifying an API outage as a test timeout.
+          if (pod === null && lastPollError !== null) {
+            throw new Error(
+              `Kubernetes API polling for Pod ${podName} failed before terminal status could be confirmed (${lastPollError})`,
+            );
+          }
           timedOut = true;
           finalPod = pod;
           break;
         }
       } else if (now - startedAt > req.timeoutMs + startupGraceMs) {
+        if (pod === null && lastPollError !== null) {
+          throw new Error(
+            `Kubernetes API polling for Pod ${podName} failed during startup (${lastPollError})`,
+          );
+        }
         timedOut = true;
         finalPod = pod;
         break;
@@ -1583,10 +1645,14 @@ export const executeInKubernetesPod = async (
       );
     }
 
-    // Surface infrastructure/admission/node-shutdown/startup failures without an envelope as
+    // Surface infrastructure/admission/drain/preemption/startup failures without an envelope as
     // backend errors rather than test failures (which would trigger flake reruns or inflate
     // mutation scores). Keep container-level OOMKilled and normal container exits as shard failures.
     const podLevelReason = finalPod?.status?.reason;
+    const disruptionCond = finalPod?.status?.conditions?.find(
+      (c) => c.type === "DisruptionTarget" && c.status === "True",
+    );
+    const podDeleted = Boolean(finalPod?.metadata?.deletionTimestamp);
     const containerInfraReason =
       terminated?.reason === "Evicted" ||
       terminated?.reason === "StartError" ||
@@ -1595,6 +1661,8 @@ export const executeInKubernetesPod = async (
     if (
       !terminated ||
       Boolean(podLevelReason) ||
+      Boolean(disruptionCond) ||
+      podDeleted ||
       containerInfraReason ||
       terminated.exitCode === 97 ||
       terminated.exitCode === 98
@@ -1604,9 +1672,13 @@ export const executeInKubernetesPod = async (
           ? "shard workspace archive extraction failed (exit 98)"
           : terminated?.exitCode === 97
             ? "shard workspace setup failed (exit 97)"
-            : !terminated
-              ? `pod failed before container ran (${podLevelReason ?? "Failed"}${finalPod?.status?.message ? `: ${finalPod.status.message}` : ""})`
-              : `${podLevelReason ?? terminated.reason ?? "infrastructure error"} (${finalPod?.status?.message ?? terminated.message ?? "no details"})`;
+            : disruptionCond
+              ? `DisruptionTarget (${disruptionCond.reason ?? "Disrupted"}: ${disruptionCond.message ?? "no details"})`
+              : podDeleted
+                ? "pod deleted externally before completion"
+                : !terminated
+                  ? `pod failed before container ran (${podLevelReason ?? "Failed"}${finalPod?.status?.message ? `: ${finalPod.status.message}` : ""})`
+                  : `${podLevelReason ?? terminated.reason ?? "infrastructure error"} (${finalPod?.status?.message ?? terminated.message ?? "no details"})`;
       throw new Error(`Kubernetes shard Pod ${podName} infrastructure failure: ${detail}`);
     }
 
