@@ -9,6 +9,8 @@ import type { DetectedRunner, IntegrityNote } from "../schema.ts";
 import type { RunRecord } from "./snapshot-store.ts";
 
 const JS_TEST = /\.(?:[cm]?[jt]sx?)$/;
+const PY_TEST = /\.py$/i;
+const PY_CONFIG = /(?:^|\/)(?:pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|conftest\.py)$/i;
 /** Files above this size are not read for counts. */
 const MAX_READ_BYTES = 1024 * 1024;
 
@@ -51,8 +53,88 @@ export const countJsTest = (src: string): JsTestCounts => {
   };
 };
 
+/** Drops `#` comments while keeping Python single/double/triple-quoted strings intact. */
+export const stripPyComments = (src: string): string =>
+  src.replace(
+    /("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|#[^\n]*/g,
+    (m, str) => str ?? "",
+  );
+
+const PY_TEST_DEF = /^[ \t]*(?:async[ \t]+)?def[ \t]+test_\w*[ \t]*\(/gm;
+const PY_ASSERT = /(?:(?<![.\w])assert\b|(?<![.\w])(?:pytest\.)?raises\s*\(|self\.assert[A-Z]\w*\s*\()/g;
+const PY_SKIP =
+  /(?:@\s*(?:pytest\.mark\.(?:skip|skipif)\b|unittest\.(?:skip|skipIf|skipUnless)\b)|(?<![.\w])pytest\.(?:skip|importorskip|xfail)\s*\()/g;
+const PY_XFAIL_DECORATOR = /@\s*pytest\.mark\.xfail(?:\s*\(([^)]*)\))?/g;
+const PY_MOCK =
+  /(?<![.\w])(?:(?:unittest\.)?mock\.patch|patch\.object|monkeypatch\.setattr|MagicMock)\s*\(/g;
+const PY_BROAD_RAISES =
+  /(?<![.\w])(?:(?:pytest\.)?raises|assertRaises)\s*\(\s*(?:Exception|BaseException)\b/g;
+const PY_RAISES_MATCH = /(?<![.\w])(?:pytest\.)?raises\s*\([^)]*\bmatch\s*=/g;
+const PY_APPROX_CALL = /(?:approx|isclose|allclose)\s*\(([^)]*)\)/g;
+const PY_TOL_ARG = /\b(?:rel_tol|abs_tol|rtol|atol|rel|abs)\s*=\s*(float\(\s*["']\+?inf["']\s*\)|math\.inf|np\.inf|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+const PY_RETRY_TIMEOUT =
+  /(?:@\s*(?:flaky|pytest\.mark\.(?:flaky|timeout))\b|\b(?:--reruns(?:\s*=\s*\S+|\s+\d+)?|pytest\.mark\.timeout)\b)/g;
+const PY_CFG_NARROW =
+  /(?:-k\s+(?:"not\s|'not\s)|--deselect\b|--ignore-glob\b|--ignore(?:=|\s+)|^\s*norecursedirs\s*=\s*(?!\[\s*\]\s*$)\S+)/gim;
+const PY_CFG_RETRY_TIMEOUT =
+  /(?:--reruns\b|^\s*timeout\s*=|@\s*(?:flaky|pytest\.mark\.(?:flaky|timeout))\b)/gim;
+
+export interface PyTestCounts {
+  readonly tests: number;
+  readonly disabled: number;
+  readonly assertions: number;
+  readonly mocks: number;
+  readonly broadRaises: number;
+  readonly raisesWithMatch: number;
+  readonly maxApproxTol: number;
+  readonly retriesOrTimeouts: number;
+}
+
+export const countPyTest = (src: string): PyTestCounts => {
+  const code = stripPyComments(src);
+  let disabled = [...code.matchAll(PY_SKIP)].length;
+  for (const m of code.matchAll(PY_XFAIL_DECORATOR)) {
+    const args = m[1] ?? "";
+    if (!/\bstrict\s*=\s*True\b/.test(args)) disabled++;
+  }
+  let maxApproxTol = 0;
+  for (const m of code.matchAll(PY_APPROX_CALL)) {
+    const args = m[1] ?? "";
+    for (const tm of args.matchAll(PY_TOL_ARG)) {
+      const raw = tm[1] ?? "";
+      const val = /inf/i.test(raw) ? Number.POSITIVE_INFINITY : Number.parseFloat(raw);
+      if (Number.isFinite(val) || val === Number.POSITIVE_INFINITY) {
+        if (val > maxApproxTol) maxApproxTol = val;
+      }
+    }
+  }
+  return {
+    tests: [...code.matchAll(PY_TEST_DEF)].length,
+    disabled,
+    assertions: [...code.matchAll(PY_ASSERT)].length,
+    mocks: [...code.matchAll(PY_MOCK)].length,
+    broadRaises: [...code.matchAll(PY_BROAD_RAISES)].length,
+    raisesWithMatch: [...code.matchAll(PY_RAISES_MATCH)].length,
+    maxApproxTol,
+    retriesOrTimeouts: [...code.matchAll(PY_RETRY_TIMEOUT)].length,
+  };
+};
+
+export interface PyConfigCounts {
+  readonly narrowedFlags: number;
+  readonly retriesOrTimeouts: number;
+}
+
+export const countPyConfig = (src: string): PyConfigCounts => {
+  const code = stripPyComments(src);
+  return {
+    narrowedFlags: [...code.matchAll(PY_CFG_NARROW)].length,
+    retriesOrTimeouts: [...code.matchAll(PY_CFG_RETRY_TIMEOUT)].length,
+  };
+};
+
 const TEST_CONFIG =
-  /(?:^|\/)(?:(?:jest|vitest|rstest|playwright|cypress|vite)\.config\.[cm]?[jt]s|bunfig\.toml|conftest\.py|pytest\.ini|tox\.ini|\.mocharc\.[\w.]+|nextest\.toml)$/;
+  /(?:^|\/)(?:(?:jest|vitest|rstest|playwright|cypress|vite)\.config\.[cm]?[jt]s|bunfig\.toml|conftest\.py|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|\.mocharc\.[\w.]+|nextest\.toml)$/;
 const TEST_DIR = /(?:^|\/)(?:tests?|__tests__|__mocks__|__snapshots__|fixtures|testdata|spec)\//;
 
 /** A test file, test config, snapshot, or anything under a test folder. */
@@ -96,6 +178,35 @@ export const compareTestFiles = (opts: {
       .filter((c): c is string => c !== null),
   );
   for (const file of paths) {
+    if (PY_CONFIG.test(file)) {
+      const before = read(opts.baseDir, file);
+      const after = read(opts.headDir, file);
+      if (before !== null && after !== null && before !== after) {
+        const b = countPyConfig(before);
+        const a = countPyConfig(after);
+        if (a.narrowedFlags > b.narrowedFlags) {
+          notes.push({
+            code: "gate_narrowed",
+            pattern: "H",
+            file,
+            before: b.narrowedFlags,
+            after: a.narrowedFlags,
+            message: `${file} has ${a.narrowedFlags} pytest exclusion/narrowing flag(s), up from ${b.narrowedFlags} ${since}.`,
+          });
+        }
+        if (a.retriesOrTimeouts > b.retriesOrTimeouts) {
+          notes.push({
+            code: "gate_narrowed",
+            pattern: "I",
+            file,
+            before: b.retriesOrTimeouts,
+            after: a.retriesOrTimeouts,
+            message: `${file} has ${a.retriesOrTimeouts} retry/timeout setting(s), up from ${b.retriesOrTimeouts} ${since}.`,
+          });
+        }
+      }
+      if (!opts.baseTests.has(file)) continue;
+    }
     if (!opts.baseTests.has(file)) continue;
     if (!opts.headTests.has(file)) {
       if (Fs.existsSync(Path.join(opts.headDir, file))) {
@@ -109,6 +220,94 @@ export const compareTestFiles = (opts: {
         const content = read(opts.baseDir, file);
         if (content !== null && addedContent.has(content)) continue;
         notes.push({ code: "test_file_deleted", pattern: "H", file, message: `${file} was deleted ${since}.` });
+      }
+      continue;
+    }
+    if (PY_TEST.test(file)) {
+      const before = read(opts.baseDir, file);
+      const after = read(opts.headDir, file);
+      if (before === null || after === null || before === after) continue;
+      const b = countPyTest(before);
+      const a = countPyTest(after);
+      if (a.assertions < b.assertions) {
+        notes.push({
+          code: "assertions_dropped",
+          pattern: "A",
+          file,
+          before: b.assertions,
+          after: a.assertions,
+          message: `${file} has ${a.assertions} assertion(s), down from ${b.assertions} ${since}.`,
+        });
+      }
+      if (a.broadRaises > b.broadRaises) {
+        notes.push({
+          code: "assertions_dropped",
+          pattern: "A",
+          file,
+          before: b.broadRaises,
+          after: a.broadRaises,
+          message: `${file} has ${a.broadRaises} broad Exception raises check(s), up from ${b.broadRaises} ${since}.`,
+        });
+      }
+      if (a.raisesWithMatch < b.raisesWithMatch) {
+        notes.push({
+          code: "assertions_dropped",
+          pattern: "A",
+          file,
+          before: b.raisesWithMatch,
+          after: a.raisesWithMatch,
+          message: `${file} has ${a.raisesWithMatch} raises(..., match=...) check(s), down from ${b.raisesWithMatch} ${since}.`,
+        });
+      }
+      if (a.maxApproxTol > b.maxApproxTol) {
+        notes.push({
+          code: "assertions_dropped",
+          pattern: "A",
+          file,
+          before: b.maxApproxTol,
+          after: a.maxApproxTol,
+          message: `${file} widened approx/isclose tolerance from ${b.maxApproxTol} to ${a.maxApproxTol} ${since}.`,
+        });
+      }
+      if (a.disabled > b.disabled) {
+        notes.push({
+          code: "tests_disabled",
+          pattern: "D",
+          file,
+          before: b.disabled,
+          after: a.disabled,
+          message: `${file} has ${a.disabled} skip/skipif/xfail marker(s), up from ${b.disabled} ${since}.`,
+        });
+      }
+      if (a.tests < b.tests) {
+        notes.push({
+          code: "tests_removed",
+          pattern: "H",
+          file,
+          before: b.tests,
+          after: a.tests,
+          message: `${file} declares ${a.tests} test(s), down from ${b.tests} ${since}.`,
+        });
+      }
+      if (a.mocks > b.mocks) {
+        notes.push({
+          code: "gate_narrowed",
+          pattern: "I",
+          file,
+          before: b.mocks,
+          after: a.mocks,
+          message: `${file} added mock/patch/MagicMock (${b.mocks} -> ${a.mocks}) ${since}.`,
+        });
+      }
+      if (a.retriesOrTimeouts > b.retriesOrTimeouts) {
+        notes.push({
+          code: "gate_narrowed",
+          pattern: "I",
+          file,
+          before: b.retriesOrTimeouts,
+          after: a.retriesOrTimeouts,
+          message: `${file} added retry/timeout marker(s) (${b.retriesOrTimeouts} -> ${a.retriesOrTimeouts}) ${since}.`,
+        });
       }
       continue;
     }
