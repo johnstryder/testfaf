@@ -44,6 +44,7 @@ export const IsolationMode = Schema.Literals([
   "namespace",
   "firecracker",
   "cloudflare",
+  "kubernetes",
 ]);
 export type IsolationMode = typeof IsolationMode.Type;
 
@@ -193,7 +194,7 @@ export const RunTestRequest = Schema.Struct({
   shards: Schema.optionalKey(Schema.Number),
   /** Explicit runner override; otherwise uses detected runner. */
   runner: Schema.optionalKey(RunnerKind),
-  /** Isolation backend (`"process"` default, `"namespace"`, or `"firecracker"`). */
+  /** Isolation backend (`"process"` default, `"namespace"`, `"firecracker"`, `"cloudflare"`, or `"kubernetes"`). */
   isolation: Schema.optionalKey(IsolationMode),
   /** Disable content-addressed shard result cache. */
   noCache: Schema.optionalKey(Schema.Boolean),
@@ -635,6 +636,7 @@ export const HealthResponse = Schema.Struct({
   defaultIsolation: IsolationMode,
   firecrackerAvailable: Schema.Boolean,
   cloudflareSandboxConfigured: Schema.Boolean,
+  kubernetesConfigured: Schema.Boolean,
   authEnabled: Schema.Boolean,
   workspaceCount: Schema.Number,
   cachedShardCount: Schema.Number,

@@ -82,6 +82,7 @@ body:
         - namespace
         - firecracker
         - cloudflare
+        - kubernetes
         - not sure
     validations:
       required: true

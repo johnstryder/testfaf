@@ -13,6 +13,7 @@ import { McpRoutesLive } from "./api/mcp.ts";
 import {
   defaultTestfafConfig,
   isFirecrackerAvailable,
+  isKubernetesConfigured,
   makeTestfafConfigLayer,
   TestfafConfig,
   type TestfafConfigData,
@@ -55,6 +56,7 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             defaultIsolation: cfg.defaultIsolation,
             firecrackerAvailable: isFirecrackerAvailable(cfg),
             cloudflareSandboxConfigured: Boolean(cfg.cloudflareSandboxUrl),
+            kubernetesConfigured: isKubernetesConfigured(cfg),
             authEnabled: Boolean(cfg.apiToken),
             workspaceCount,
             cachedShardCount,

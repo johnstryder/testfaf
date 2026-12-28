@@ -33,7 +33,7 @@ Only these tools exist — **never guess test runner flags or shell out to slow 
 3. **`run_test`** *(tight loop + final gate)* — Runs parallel shards with content-addressed caching:
    - During iteration: pass `mode: "affected"` (runs only tests impacted by your edit).
    - Before finishing / PR: pass `mode: "all"` (full sharded suite).
-   - Pass `isolation: "firecracker"` for real KVM microVM isolation (or `"process"` for local host speed).
+   - Pass `isolation: "firecracker"` for real KVM microVM isolation, `"kubernetes"` for ephemeral Kubernetes Pods, or `"process"` for local host speed.
 
 **Shortcut:** **`send_code_diff`** does steps 2 and 3 in one call: send your `git diff` and get back the new `revisionId` and the result of the tests that diff can affect.
 

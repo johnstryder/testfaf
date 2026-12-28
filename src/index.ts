@@ -11,5 +11,6 @@ export * from "./services/orchestrator.ts";
 export * from "./sandbox/backend.ts";
 export * from "./sandbox/cloudflare.ts";
 export * from "./sandbox/firecracker.ts";
+export * from "./sandbox/kubernetes.ts";
 export * from "./server.ts";
 export * from "./ci.ts";

@@ -1,6 +1,6 @@
 # testfaf
 
-Give your coding agent a fast, honest test loop. `testfaf` is an open-source, self-hosted MCP server and HTTP API that snapshots your repo once, then runs only the tests an edit can affect, across parallel shards with content-addressed caching, on **your own hardware** (local processes, Linux namespaces, Firecracker KVM microVM snapshots, or your own Cloudflare account). It auto-detects 35 runners across polyglot monorepos, so your agent never has to guess test flags.
+Give your coding agent a fast, honest test loop. `testfaf` is an open-source, self-hosted MCP server and HTTP API that snapshots your repo once, then runs only the tests an edit can affect, across parallel shards with content-addressed caching, on **your own hardware** (local processes, Linux namespaces, Firecracker KVM microVM snapshots, Kubernetes clusters, or your own Cloudflare account). It auto-detects 35 runners across polyglot monorepos, so your agent never has to guess test flags.
 
 ## Quickstart: your agent runs tests through testfaf
 
@@ -134,11 +134,13 @@ The container runs `testfaf serve` as the non-root `bun` user (UID 1000), listen
 | `TESTFAF_PORT` | `8787` | Listen port inside the container. |
 | `TESTFAF_DATA_DIR` | `/data` | Workspaces, snapshots, shard scratch dirs, Firecracker snapshots and `testfaf.db`. |
 | `TESTFAF_MAX_CONCURRENCY` | `max(2, CPUs)` | Shards run at once. |
-| `TESTFAF_ISOLATION` | `process` | Default isolation when a request gives none: `process`, `namespace`, `firecracker`, `cloudflare`. |
+| `TESTFAF_ISOLATION` | `process` | Default isolation when a request gives none: `process`, `namespace`, `firecracker`, `cloudflare`, `kubernetes`. |
+| `TESTFAF_ALLOWED_ISOLATIONS` | *(empty: all)* | Optional comma-separated allowlist of isolation modes callers may request (e.g. `kubernetes`). |
 | `TESTFAF_TIMEOUT_MS` | `60000` | Default per-shard timeout. |
 | `TESTFAF_MAX_FILE_BYTES` | `10485760` | Largest inline file accepted by `upload_test` / `modify_test`. |
 | `TESTFAF_FIRECRACKER_BIN`, `_KERNEL`, `_ROOTFS` | files under `/app/.testfaf/firecracker/` if present | Firecracker binary, `vmlinux` and `rootfs.ext4`. |
 | `TESTFAF_CF_SANDBOX_URL`, `TESTFAF_CF_SANDBOX_TOKEN`, `TESTFAF_CF_INSTANCE`, `TESTFAF_CF_IMAGE` | *(empty)*, `standard-2`, `sandbox` | Your own Cloudflare sandbox Worker ([deploy/cloudflare/](./deploy/cloudflare/)). |
+| `TESTFAF_K8S_NAMESPACE`, `TESTFAF_K8S_IMAGE`, `TESTFAF_K8S_RUNTIME_CLASS`, `TESTFAF_K8S_KUBECONFIG` | auto / `ghcr.io/johnstryder/testfaf:latest` | Ephemeral Pod shard runner on your own Kubernetes cluster ([deploy/kubernetes/](./deploy/kubernetes/)). |
 
 ### Toolchains: extend the slim image
 
@@ -170,6 +172,23 @@ Install whatever else you need the same way (`cargo`, a JDK with `gradle` / `mav
 
   `GET /health` reports `"firecrackerAvailable": true` once `/dev/kvm`, the binary, the kernel and the rootfs are all found.
 - **`cloudflare`** needs only the `TESTFAF_CF_*` variables for your own Worker.
+- **`kubernetes`** fans each shard out to an ephemeral Pod in your Kubernetes cluster using in-cluster ServiceAccount auth or a kubeconfig (`deploy/kubernetes/` includes ready-to-apply Kustomize manifests).
+
+## Kubernetes
+
+Deploy `testfaf` onto any Kubernetes cluster with the Kustomize bundle in [deploy/kubernetes/](./deploy/kubernetes/):
+
+```bash
+export TESTFAF_API_TOKEN="$(openssl rand -hex 32)"
+kubectl create namespace testfaf
+kubectl -n testfaf create secret generic testfaf-auth \
+  --from-literal=api-token="$TESTFAF_API_TOKEN"
+kubectl apply -k deploy/kubernetes
+kubectl -n testfaf port-forward svc/testfaf 8787:8787
+curl http://127.0.0.1:8787/health
+```
+
+The deployment isolates the server (`testfaf` namespace) from shard Pods (`testfaf-shards` namespace with Restricted Pod Security, a deny-all `NetworkPolicy`, `TESTFAF_ALLOWED_ISOLATIONS=kubernetes`, and required `TESTFAF_API_TOKEN` auth). You can also run `testfaf serve` locally with `TESTFAF_ISOLATION=kubernetes` and it will connect via `KUBECONFIG` or `~/.kube/config`. See [deploy/kubernetes/README.md](./deploy/kubernetes/README.md) for setup, custom toolchain images, and all `TESTFAF_K8S_*` options.
 
 ## CI & GitHub Actions
 
@@ -209,10 +228,11 @@ TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 
 ## Isolation Backends
 
-`testfaf` supports 4 pluggable `isolation` backends via a single Effect service (`SandboxBackend`):
+`testfaf` supports 5 pluggable `isolation` backends via a single Effect service (`SandboxBackend`):
 
 | Backend | Best For | Setup |
 |---|---|---|
+| `kubernetes` | **Cluster-wide horizontal sharding** (ephemeral Pod per shard, optional Kata/gVisor) | Apply [deploy/kubernetes/](./deploy/kubernetes/) or point at a kubeconfig (`TESTFAF_ISOLATION=kubernetes`) |
 | `cloudflare` | **Scale fast with $0 idle cost** (Cloudflare Sandboxes / Firecracker containers) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) & set `TESTFAF_CF_SANDBOX_URL` |
 | `firecracker` | **Sub-200ms bare-metal RAM snapshots** (Linux `/dev/kvm`, zero sudo) | Place `firecracker` + `vmlinux` in `.testfaf/firecracker/` & run `bash scripts/build-firecracker-rootfs.sh` |
 | `namespace` | Local Linux PID/mount isolation | Built-in (`unshare`) |
@@ -227,7 +247,7 @@ TESTFAF_API_TOKEN=... bunx testfaf ci . --url http://127.0.0.1:8787 --shards 16
 
 - `POST /v0/upload_test` — snapshot inline `files`, `sourceDir`, or `gitUrl`; auto-detects **all** suites in polyglot monorepos across **35 runners** (`bun`, `vitest`, `playwright`, `cypress`, `maestro` (web flows), `jest`, `node-test`, `rstest`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `tunit`, `rspec`, `minitest`, `phpunit`, `pest`, `mojo`, `dart-test`, `flutter-test`, `gleam`, `odin-test`, `deno`, `exunit`, `roc-test`, `moonbit`, `swift-test`, `lean`, `blood-test`).
 - `POST /v0/modify_test` — fork an immutable revision with updated `files`, `deletePaths`, or unified git `patch` (works for both app code and tests).
-- `POST /v0/run_test` — execute `all`, `affected` (reverse import-graph selection, plus boundary tests that reach the code over the network), or explicit `files` across parallel shards with content-addressed SQLite shard caching and pluggable isolation (`process`, `namespace`, `firecracker`).
+- `POST /v0/run_test` — execute `all`, `affected` (reverse import-graph selection, plus boundary tests that reach the code over the network), or explicit `files` across parallel shards with content-addressed SQLite shard caching and pluggable isolation (`process`, `namespace`, `firecracker`, `cloudflare`, `kubernetes`).
 - `POST /v0/send_code_diff` — apply a unified git `diff` onto a new revision and run the tests it can affect (`affected` by default, or `all`), in one call. Returns the new `revisionId` plus the full `run` result.
 - `POST /v0/mutate_diff` — mutate only the JS/TS lines a revision changed (relational, equality, arithmetic, logical, literal and statement/return operators), run the whole suite against each mutant in parallel forks of the revision, and return the mutation score plus the surviving mutants per changed hunk. Optional `minScore` gate.
 - `POST /mcp` — Streamable HTTP JSON-RPC MCP endpoint exposing `upload_test`, `modify_test`, `run_test`, `send_code_diff`, and `mutate_diff`. Speaks MCP `2026-07-28` (stateless, `server/discover`) and still accepts `initialize` from `2025-03-26`, `2025-06-18` and `2025-11-25` clients. JSON responses only, so `GET`/`DELETE /mcp` return `405`.

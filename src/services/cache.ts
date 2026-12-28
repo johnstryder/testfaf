@@ -20,6 +20,8 @@ export interface ResultCacheService {
     readonly partition?: string;
     /** Version of what the shard's boundary tests reach outside the workspace. */
     readonly externalRef?: string;
+    /** Remote container image / runtime identity when shard execution depends on it. */
+    readonly backendImage?: string;
   }) => string;
   readonly get: (cacheKey: string) => Effect.Effect<ShardResult | null>;
   readonly put: (cacheKey: string, result: ShardResult) => Effect.Effect<void>;
@@ -45,7 +47,7 @@ export const SqliteResultCacheLive = Layer.effect(
     const db = yield* TestfafDb;
 
     return {
-      computeKey: ({ snapshotHash, linked, runner, files, filter, isolation, allFiles, partition, externalRef }) => {
+      computeKey: ({ snapshotHash, linked, runner, files, filter, isolation, allFiles, partition, externalRef, backendImage }) => {
         const hasher = Crypto.createHash("sha256");
         hasher.update(
           JSON.stringify({
@@ -61,6 +63,7 @@ export const SqliteResultCacheLive = Layer.effect(
             allFiles,
             partition: partition ?? "",
             ...(externalRef !== undefined ? { externalRef } : {}),
+            ...(backendImage !== undefined ? { backendImage } : {}),
           }),
         );
         return hasher.digest("hex");

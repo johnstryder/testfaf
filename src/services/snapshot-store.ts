@@ -152,17 +152,17 @@ export interface SnapshotStoreService {
    */
   readonly changesSinceGreen: (
     revision: RevisionRecord,
-    runner: RunnerKind,
+    runnerKey: string,
   ) => Effect.Effect<ReadonlyArray<string> | null>;
 
   /**
    * The build without the fix, for fail-before: the closest strict ancestor that is green for
-   * `runner`, else the upload. `delta` is every file changed from there to `revision`. Null
+   * `runnerKey`, else the upload. `delta` is every file changed from there to `revision`. Null
    * for the upload itself, which has nothing before it.
    */
   readonly beforeRevision: (
     revision: RevisionRecord,
-    runner: RunnerKind,
+    runnerKey: string,
   ) => Effect.Effect<{ readonly before: RevisionRecord; readonly delta: ReadonlyArray<string> } | null>;
 
   /**
@@ -182,20 +182,24 @@ export interface SnapshotStoreService {
   readonly getFailBeforeMemo: (key: string) => Effect.Effect<unknown>;
   readonly putFailBeforeMemo: (key: string, workspaceId: string, value: unknown) => Effect.Effect<void>;
 
-  /** Records that every test of this revision is known to pass under `runner`. */
-  readonly markGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<void>;
+  /** Records that every test of this revision is known to pass under `runnerKey`. */
+  readonly markGreen: (revision: RevisionRecord, runnerKey: string) => Effect.Effect<void>;
 
-  /** Forgets that this revision was green under `runner`: a full run of it failed. */
-  readonly unmarkGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<void>;
+  /** Forgets that this revision was green under `runnerKey`: a full run of it failed. */
+  readonly unmarkGreen: (revision: RevisionRecord, runnerKey: string) => Effect.Effect<void>;
 
-  /** Whether this revision is proven green under `runner`. */
-  readonly isGreen: (revisionId: string, runner: RunnerKind) => Effect.Effect<boolean>;
+  /** Whether this revision is proven green under `runnerKey`. */
+  readonly isGreen: (revisionId: string, runnerKey: string) => Effect.Effect<boolean>;
 
   /**
    * Test files that escaped an `affected` selection of `runner` on this revision or on an
    * ancestor since the closest green one: the same chain `changesSinceGreen` walks.
    */
-  readonly escapedSinceGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<Array<string>>;
+  readonly escapedSinceGreen: (
+    revision: RevisionRecord,
+    runner: RunnerKind,
+    greenKey?: string,
+  ) => Effect.Effect<Array<string>>;
 
   /**
    * Flake history: the subset of `files` that have flipped red to green on a rerun of the same
@@ -1204,8 +1208,9 @@ export const LocalSnapshotStoreLive = Layer.effect(
             null,
         ),
 
-      escapedSinceGreen: (revision, runner) =>
+      escapedSinceGreen: (revision, runner, greenKey) =>
         Effect.sync(() => {
+          const key = greenKey ?? runner;
           const escaped = new Set<string>();
           const isGreen = db.query("SELECT 1 FROM green_runs WHERE revision_id = ?1 AND runner = ?2");
           const runs = db.query(
@@ -1213,7 +1218,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           );
           const load = db.query("SELECT * FROM revisions WHERE id = ?1 AND workspace_id = ?2");
           let current: RevisionRecord | null = revision;
-          while (current && !isGreen.get(current.revisionId, runner)) {
+          while (current && !isGreen.get(current.revisionId, key)) {
             for (const row of runs.all(current.revisionId, runner) as Array<{ escaped_json: string }>) {
               for (const file of JSON.parse(row.escaped_json) as Array<string>) escaped.add(file);
             }
