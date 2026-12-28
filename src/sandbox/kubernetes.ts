@@ -723,12 +723,23 @@ export const rewriteShardCommandForPod = (
 ): Array<string> => {
   const normRoot = Path.resolve(rootDir);
   const rootPrefix = normRoot.endsWith(Path.sep) ? normRoot : `${normRoot}${Path.sep}`;
-  const binPrefix = `${rootPrefix}node_modules${Path.sep}.bin${Path.sep}`;
+  const binPrefixes = [
+    `${rootPrefix}node_modules${Path.sep}.bin${Path.sep}`,
+    `${rootPrefix}vendor${Path.sep}bin${Path.sep}`,
+  ];
   const targetPrefix = `${rootPrefix}target${Path.sep}`;
   const storybookFlag = `--reporter=${STORYBOOK_REPORTER}`;
+  const quoteSh = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+  const mojoHostBins = [
+    Path.join(normRoot, ".pixi/envs/default/bin/mojo"),
+    Path.join(normRoot, ".venv/bin/mojo"),
+    Path.join(normRoot, "venv/bin/mojo"),
+  ];
+  const mojoPixiEnv = Path.join(normRoot, ".pixi/envs/default");
+
   const out: Array<string> = [];
   for (let i = 0; i < cmd.length; i++) {
-    const arg = cmd[i]!;
+    let arg = cmd[i]!;
     // Prebuilt host nextest archives live under excluded `target/`; drop the flag so nextest builds/runs in-Pod.
     if (arg === "--archive-file" && cmd[i + 1]?.startsWith(targetPrefix)) {
       i++;
@@ -738,8 +749,19 @@ export const rewriteShardCommandForPod = (
       out.push(`--reporter=${inlineStorybookReporter()}`);
       continue;
     }
-    if (arg.startsWith(binPrefix)) {
-      const binName = arg.slice(binPrefix.length);
+    // Rewrite host-local Mojo `.pixi`/`.venv` binary references inside `sh -c` scripts to `mojo` on PATH.
+    if (i === 2 && cmd[0] === "sh" && cmd[1] === "-c") {
+      const activatePrefix = `export CONDA_PREFIX=${quoteSh(mojoPixiEnv)}; export MODULAR_HOME="$CONDA_PREFIX/share/max" PATH="$CONDA_PREFIX/bin:$PATH"\n`;
+      if (arg.startsWith(activatePrefix)) arg = arg.slice(activatePrefix.length);
+      for (const hostBin of mojoHostBins) {
+        arg = arg.replaceAll(quoteSh(hostBin), "'mojo'");
+      }
+      out.push(arg);
+      continue;
+    }
+    const matchedPrefix = binPrefixes.find((p) => arg.startsWith(p));
+    if (matchedPrefix) {
+      const binName = arg.slice(matchedPrefix.length);
       if (binName && !binName.includes(Path.sep)) {
         out.push(binName);
         continue;
@@ -1627,7 +1649,22 @@ export const executeInKubernetesPod = async (
       };
     }
 
+    const disruptionCond = finalPod?.status?.conditions?.find(
+      (c) => c.type === "DisruptionTarget" && c.status === "True",
+    );
+    const podDeleted = Boolean(finalPod?.metadata?.deletionTimestamp);
+
     if (timedOut) {
+      // Never misclassify a disrupted, externally deleted, or unreachable-node Pod as a test
+      // timeout (exit 124), which would otherwise inflate mutation scores.
+      if (disruptionCond || podDeleted || !logsFetched) {
+        const detail = disruptionCond
+          ? `DisruptionTarget (${disruptionCond.reason ?? "Disrupted"}: ${disruptionCond.message ?? "no details"})`
+          : podDeleted
+            ? "pod deleted externally before completion"
+            : "pod logs unavailable after timeout (node may have been lost)";
+        throw new Error(`Kubernetes shard Pod ${podName} infrastructure failure: ${detail}`);
+      }
       return {
         exitCode: 124,
         stdout: truncateOutputPreservingJunit(rawLogs, truncationMarker),
@@ -1649,10 +1686,6 @@ export const executeInKubernetesPod = async (
     // backend errors rather than test failures (which would trigger flake reruns or inflate
     // mutation scores). Keep container-level OOMKilled and normal container exits as shard failures.
     const podLevelReason = finalPod?.status?.reason;
-    const disruptionCond = finalPod?.status?.conditions?.find(
-      (c) => c.type === "DisruptionTarget" && c.status === "True",
-    );
-    const podDeleted = Boolean(finalPod?.metadata?.deletionTimestamp);
     const containerInfraReason =
       terminated?.reason === "Evicted" ||
       terminated?.reason === "StartError" ||
@@ -1685,18 +1718,24 @@ export const executeInKubernetesPod = async (
     // Failed Pod without an envelope must never return exit 0.
     const exitCode =
       terminated?.exitCode && terminated.exitCode !== 0 ? terminated.exitCode : 1;
-    const termNote = terminated?.reason
-      ? `[testfaf] pod terminated (${terminated.reason}${terminated.message ? `: ${terminated.message}` : ""})`
-      : finalPod?.status?.message
-        ? `[testfaf] pod ended: ${finalPod.status.message}`
-        : "";
+    const termNotes: Array<string> = [];
+    if (terminated?.reason) {
+      termNotes.push(
+        `[testfaf] pod terminated (${terminated.reason}${terminated.message ? `: ${terminated.message}` : ""})`,
+      );
+    } else if (finalPod?.status?.message) {
+      termNotes.push(`[testfaf] pod ended: ${finalPod.status.message}`);
+    }
+    if (!logsFetched) {
+      termNotes.push("[testfaf] container logs unavailable");
+    }
 
     return {
       exitCode,
       stdout: truncateOutputPreservingJunit(rawLogs, truncationMarker),
-      stderr: truncateOutputPreservingJunit(termNote, truncationMarker),
+      stderr: truncateOutputPreservingJunit(termNotes.join("\n"), truncationMarker),
       durationMs,
-      timedOut: false,
+      timedOut: exitCode === 124,
       ...(readyAt !== undefined ? { readyAt } : {}),
     };
   } finally {

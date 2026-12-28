@@ -632,6 +632,14 @@ describe("Kubernetes archive, symlink containment & wrapper utilities", () => {
     );
     expect(storybook[2]?.startsWith("--reporter=data:text/javascript,")).toBe(true);
     expect(storybook[2]).not.toContain(STORYBOOK_REPORTER);
+
+    // Local vendor/bin and Mojo .pixi host binaries rewrite to PATH names.
+    expect(rewriteShardCommandForPod([`${rootDir}/vendor/bin/phpunit`, "tests/A.php"], rootDir)).toEqual([
+      "phpunit",
+      "tests/A.php",
+    ]);
+    const mojoScript = `export CONDA_PREFIX='${rootDir}/.pixi/envs/default'; export MODULAR_HOME="$CONDA_PREFIX/share/max" PATH="$CONDA_PREFIX/bin:$PATH"\n'${rootDir}/.pixi/envs/default/bin/mojo' run test.mojo`;
+    expect(rewriteShardCommandForPod(["sh", "-c", mojoScript], rootDir)[2]).toBe("'mojo' run test.mojo");
   });
 });
 
@@ -1108,8 +1116,8 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
       mockFailedZero.server.stop(true);
     }
 
-    // 4. Admission/node-shutdown infrastructure failures (OutOfcpu without container status,
-    //    or Pod-level Terminated/Preempting with terminated container) throw backend errors.
+    // 4. Admission/drain/preemption infrastructure failures (OutOfcpu without container status,
+    //    or DisruptionTarget / deletionTimestamp) throw backend errors rather than shard failures.
     const mockOutOfCpu = startMockK8sApi({
       expectedNamespace: "testfaf-shards",
       simulateFailedPod: {
@@ -1142,6 +1150,7 @@ describe("Kubernetes backend end-to-end via HTTP API", () => {
         exitCode: 137,
         reason: "Error",
         disruptionReason: "PreemptionByScheduler",
+        deletionTimestamp: "2026-12-27T18:00:00Z",
         message: "Preempted by scheduler",
         logs: "",
       },
