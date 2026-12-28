@@ -224,6 +224,18 @@ export const SandboxBackendLive = Layer.effect(
 
     return {
       execute: (req) => {
+        if (
+          cfg.allowedIsolations.length > 0 &&
+          !cfg.allowedIsolations.includes(req.isolation)
+        ) {
+          return Effect.fail(
+            new SandboxError({
+              isolation: req.isolation,
+              message: `Isolation mode "${req.isolation}" is disabled on this server (allowed: ${cfg.allowedIsolations.join(", ")})`,
+            }),
+          );
+        }
+
         if (req.isolation === "firecracker") {
           return executeFirecracker(cfg, req);
         }

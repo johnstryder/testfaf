@@ -1,11 +1,12 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-namespace: testfaf
-
+# Each resource declares its own namespace (`testfaf` for the server, `testfaf-shards` for
+# ephemeral shard Pods) so shard RBAC and NetworkPolicy stay strictly isolated from the server.
 resources:
   - namespace.yaml
   - rbac.yaml
+  - networkpolicy.yaml
   - configmap.yaml
   - pvc.yaml
   - deployment.yaml

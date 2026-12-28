@@ -87,6 +87,7 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`namespace`** | main | `unshare --user --map-root-user --pid --mount-proc` on a scratch **ephemeral overlay** (a hardlink clone in `dataDir/shards`, on the same filesystem so no file is copied whole). |
 | **`firecracker`** | main | A KVM microVM restored from a snapshot. Needs `/dev/kvm`, the `firecracker` binary, `vmlinux` and `rootfs.ext4`. Files reach the guest over **vsock**. |
 | **`cloudflare`** | main | The shard runs in a Cloudflare Container through the Worker in `deploy/cloudflare` (§6). |
+| **`kubernetes`** | #174 | The shard runs in a locked-down ephemeral Kubernetes Pod (`src/sandbox/kubernetes.ts`) with its workspace delivered via immutable ConfigMap chunks and deployed via `deploy/kubernetes/`. |
 
 ## 6. Cloudflare deployment (`deploy/cloudflare/worker.ts`)
 

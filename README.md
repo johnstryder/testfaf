@@ -135,6 +135,7 @@ The container runs `testfaf serve` as the non-root `bun` user (UID 1000), listen
 | `TESTFAF_DATA_DIR` | `/data` | Workspaces, snapshots, shard scratch dirs, Firecracker snapshots and `testfaf.db`. |
 | `TESTFAF_MAX_CONCURRENCY` | `max(2, CPUs)` | Shards run at once. |
 | `TESTFAF_ISOLATION` | `process` | Default isolation when a request gives none: `process`, `namespace`, `firecracker`, `cloudflare`, `kubernetes`. |
+| `TESTFAF_ALLOWED_ISOLATIONS` | *(empty: all)* | Optional comma-separated allowlist of isolation modes callers may request (e.g. `kubernetes`). |
 | `TESTFAF_TIMEOUT_MS` | `60000` | Default per-shard timeout. |
 | `TESTFAF_MAX_FILE_BYTES` | `10485760` | Largest inline file accepted by `upload_test` / `modify_test`. |
 | `TESTFAF_FIRECRACKER_BIN`, `_KERNEL`, `_ROOTFS` | files under `/app/.testfaf/firecracker/` if present | Firecracker binary, `vmlinux` and `rootfs.ext4`. |
@@ -183,7 +184,7 @@ kubectl -n testfaf port-forward svc/testfaf 8787:8787
 curl http://127.0.0.1:8787/health
 ```
 
-The deployment uses least-privilege, namespace-scoped RBAC (`pods`, `pods/log`, `configmaps`) and spins up one locked-down ephemeral Pod per shard (`automountServiceAccountToken: false`, dropped capabilities, optional `runtimeClassName` for Kata/gVisor). You can also run `testfaf serve` locally with `TESTFAF_ISOLATION=kubernetes` and it will connect via `KUBECONFIG` or `~/.kube/config`. See [deploy/kubernetes/README.md](./deploy/kubernetes/README.md) for auth secrets, custom toolchain images, and all `TESTFAF_K8S_*` options.
+The deployment isolates the server (`testfaf` namespace) from shard Pods (`testfaf-shards` namespace with Restricted Pod Security, a deny-all `NetworkPolicy`, `TESTFAF_ALLOWED_ISOLATIONS=kubernetes`, and required `TESTFAF_API_TOKEN` auth). You can also run `testfaf serve` locally with `TESTFAF_ISOLATION=kubernetes` and it will connect via `KUBECONFIG` or `~/.kube/config`. See [deploy/kubernetes/README.md](./deploy/kubernetes/README.md) for setup, custom toolchain images, and all `TESTFAF_K8S_*` options.
 
 ## CI & GitHub Actions
 

@@ -8,12 +8,17 @@ metadata:
     app.kubernetes.io/component: server
 data:
   TESTFAF_ISOLATION: "kubernetes"
+  # Restrict API/MCP callers to Kubernetes Pods so tests can never run in-process inside the server Pod.
+  TESTFAF_ALLOWED_ISOLATIONS: "kubernetes"
   TESTFAF_MAX_CONCURRENCY: "16"
   TESTFAF_TIMEOUT_MS: "60000"
-  TESTFAF_K8S_NAMESPACE: "testfaf"
-  # Replace with your own extended image if your suites need Python, Go, Rust, JVM, etc.
+  TESTFAF_K8S_NAMESPACE: "testfaf-shards"
+  # Pin to a release tag or digest in production; extend with Python/Go/Rust/etc. toolchains as needed.
   TESTFAF_K8S_IMAGE: "ghcr.io/johnstryder/testfaf:latest"
   TESTFAF_K8S_IMAGE_PULL_POLICY: "IfNotPresent"
+  TESTFAF_K8S_RUN_AS_NON_ROOT: "true"
+  TESTFAF_K8S_RUN_AS_USER: "1000"
+  TESTFAF_K8S_SCRATCH_SIZE_LIMIT: "1Gi"
   TESTFAF_K8S_CPU_REQUEST: "500m"
   TESTFAF_K8S_CPU_LIMIT: "2"
   TESTFAF_K8S_MEMORY_REQUEST: "512Mi"

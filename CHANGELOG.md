@@ -24,6 +24,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - `swift-test` runner for Swift packages on Linux, covering Swift Testing and XCTest. The package is built once per revision, and every test runs in exactly one shard.
 - Multi-language benchmark harness (`bun run bench:langs`) and recorded results in `BENCHMARKS.md`.
 - `cloudflare` isolation backend and Worker (`deploy/cloudflare/`), for running shards in your own Cloudflare account.
+- `kubernetes` isolation backend (`src/sandbox/kubernetes.ts`) and hardened Kustomize manifests (`deploy/kubernetes/`), running each shard in an ephemeral Kubernetes Pod with namespace-scoped RBAC and `TESTFAF_ALLOWED_ISOLATIONS`.
 - Optional bearer auth on `/v0/*` and `/mcp` via `TESTFAF_API_TOKEN`.
 - Workspace management (`GET /v0/workspaces`, `GET /v0/workspaces/:id`, `DELETE /v0/workspaces/:id`) and workspace garbage collection.
 - An import-graph cache, and a CI workflow that type-checks and tests every push and pull request.

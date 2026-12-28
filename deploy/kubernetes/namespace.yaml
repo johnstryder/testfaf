@@ -5,3 +5,16 @@ metadata:
   labels:
     app.kubernetes.io/name: testfaf
     app.kubernetes.io/part-of: testfaf
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: testfaf-shards
+  labels:
+    app.kubernetes.io/name: testfaf
+    app.kubernetes.io/component: shard
+    app.kubernetes.io/part-of: testfaf
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted

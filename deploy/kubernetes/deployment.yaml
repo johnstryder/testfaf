@@ -8,7 +8,7 @@ metadata:
     app.kubernetes.io/component: server
 spec:
   # Single replica because /data holds a local SQLite database on a ReadWriteOnce PVC.
-  # Test shards fan out across the cluster as ephemeral Pods.
+  # Test shards fan out across the cluster as ephemeral Pods in `testfaf-shards`.
   replicas: 1
   strategy:
     type: Recreate
@@ -23,6 +23,9 @@ spec:
         app.kubernetes.io/component: server
     spec:
       serviceAccountName: testfaf
+      # Disable legacy service-link env vars so the `testfaf` Service cannot inject
+      # `TESTFAF_PORT=tcp://<cluster-ip>:8787` and override the numeric listen port.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -42,14 +45,14 @@ spec:
             - configMapRef:
                 name: testfaf-config
           env:
-            # Optional bearer auth: create Secret `testfaf-auth` with key `api-token`
-            # before exposing testfaf outside the cluster.
+            - name: TESTFAF_PORT
+              value: "8787"
+            # Required bearer auth: create Secret `testfaf-auth` with key `api-token` first.
             - name: TESTFAF_API_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: testfaf-auth
                   key: api-token
-                  optional: true
           volumeMounts:
             - name: data
               mountPath: /data
@@ -62,6 +65,7 @@ spec:
               memory: 2Gi
           securityContext:
             allowPrivilegeEscalation: false
+            runAsNonRoot: true
             capabilities:
               drop: ["ALL"]
           readinessProbe:

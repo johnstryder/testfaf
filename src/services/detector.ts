@@ -151,7 +151,7 @@ export class RunnerDetector extends Context.Service<
   RunnerDetectorService
 >()("RunnerDetector") {}
 
-const IGNORED_DIRS = new Set([
+export const IGNORED_DIRS = new Set([
   ".git",
   ".github",
   "node_modules",

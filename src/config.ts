@@ -11,6 +11,8 @@ export interface TestfafConfigData {
   readonly dataDir: string;
   readonly maxConcurrency: number;
   readonly defaultIsolation: IsolationMode;
+  /** Optional allowlist of isolation modes callers may request; empty allows all modes. */
+  readonly allowedIsolations: ReadonlyArray<IsolationMode>;
   readonly defaultTimeoutMs: number;
   readonly apiToken: string;
   /** Browser origins allowed to call /mcp besides loopback ("*" allows any). */
@@ -57,6 +59,12 @@ export interface TestfafConfigData {
   readonly kubernetesMemoryRequest: string;
   /** Memory limit for each shard container (empty omits the limit). */
   readonly kubernetesMemoryLimit: string;
+  /** Enforce runAsNonRoot (Restricted Pod Security) on shard Pods (default true). */
+  readonly kubernetesRunAsNonRoot: boolean;
+  /** Numeric UID/GID/fsGroup used for shard Pods when non-root (default 1000; empty omits). */
+  readonly kubernetesRunAsUser?: number;
+  /** Size limit for ephemeral /workspace and /tmp volumes and ephemeral-storage (empty omits). */
+  readonly kubernetesScratchSizeLimit: string;
   /** Pod status poll interval in milliseconds. */
   readonly kubernetesPollIntervalMs: number;
   readonly s3Endpoint: string;
@@ -89,6 +97,28 @@ const resolveDefaultFcRootfs = (): string => {
   return Fs.existsSync(local) ? local : "";
 };
 
+const parsePositiveIntEnv = (raw: string | undefined, fallback: number): number => {
+  if (!raw || !/^\d+$/.test(raw.trim())) return fallback;
+  const n = Number(raw.trim());
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+};
+
+const parseBoolEnv = (raw: string | undefined, fallback: boolean): boolean => {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "1" || norm === "true" || norm === "yes") return true;
+  if (norm === "0" || norm === "false" || norm === "no") return false;
+  return fallback;
+};
+
+const VALID_ISOLATIONS = new Set<IsolationMode>([
+  "process",
+  "namespace",
+  "firecracker",
+  "cloudflare",
+  "kubernetes",
+]);
+
 export const defaultTestfafConfig = (
   overrides?: Partial<TestfafConfigData>,
 ): TestfafConfigData => {
@@ -102,20 +132,45 @@ export const defaultTestfafConfig = (
     (process.env.TESTFAF_ISOLATION as IsolationMode | undefined) ??
     "process";
 
+  const allowedIsolations: ReadonlyArray<IsolationMode> =
+    overrides?.allowedIsolations ??
+    (process.env.TESTFAF_ALLOWED_ISOLATIONS ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s): s is IsolationMode => VALID_ISOLATIONS.has(s as IsolationMode));
+
+  const runAsNonRoot =
+    overrides?.kubernetesRunAsNonRoot ??
+    parseBoolEnv(process.env.TESTFAF_K8S_RUN_AS_NON_ROOT, true);
+
+  const rawRunAsUser = process.env.TESTFAF_K8S_RUN_AS_USER;
+  const kubernetesRunAsUser =
+    overrides && "kubernetesRunAsUser" in overrides
+      ? overrides.kubernetesRunAsUser
+      : rawRunAsUser === undefined
+        ? runAsNonRoot
+          ? 1000
+          : undefined
+        : rawRunAsUser.trim() === ""
+          ? undefined
+          : parsePositiveIntEnv(rawRunAsUser, 1000);
+
   return {
     host: overrides?.host ?? process.env.TESTFAF_HOST ?? "127.0.0.1",
-    port: overrides?.port ?? Number(process.env.TESTFAF_PORT ?? "8787"),
+    // Guard against Kubernetes service-link env injection (`TESTFAF_PORT=tcp://<ip>:8787`).
+    port: overrides?.port ?? parsePositiveIntEnv(process.env.TESTFAF_PORT, 8787),
     dataDir,
     maxConcurrency:
       overrides?.maxConcurrency ??
-      Number(
-        process.env.TESTFAF_MAX_CONCURRENCY ??
-          String(Math.max(2, Os.cpus().length)),
+      parsePositiveIntEnv(
+        process.env.TESTFAF_MAX_CONCURRENCY,
+        Math.max(2, Os.cpus().length),
       ),
     defaultIsolation: rawIso,
+    allowedIsolations,
     defaultTimeoutMs:
       overrides?.defaultTimeoutMs ??
-      Number(process.env.TESTFAF_TIMEOUT_MS ?? "60000"),
+      parsePositiveIntEnv(process.env.TESTFAF_TIMEOUT_MS, 60000),
     apiToken: overrides?.apiToken ?? process.env.TESTFAF_API_TOKEN ?? "",
     mcpAllowedOrigins:
       overrides?.mcpAllowedOrigins ??
@@ -125,7 +180,7 @@ export const defaultTestfafConfig = (
         .filter(Boolean),
     maxInlineFileBytes:
       overrides?.maxInlineFileBytes ??
-      Number(process.env.TESTFAF_MAX_FILE_BYTES ?? String(10 * 1024 * 1024)),
+      parsePositiveIntEnv(process.env.TESTFAF_MAX_FILE_BYTES, 10 * 1024 * 1024),
     firecrackerBin:
       overrides?.firecrackerBin ??
       process.env.TESTFAF_FIRECRACKER_BIN ??
@@ -162,9 +217,7 @@ export const defaultTestfafConfig = (
       overrides?.kubernetesCaCertPath ?? process.env.TESTFAF_K8S_CA_CERT ?? "",
     kubernetesInsecureSkipTlsVerify:
       overrides?.kubernetesInsecureSkipTlsVerify ??
-      ["1", "true", "yes"].includes(
-        (process.env.TESTFAF_K8S_INSECURE_SKIP_TLS_VERIFY ?? "").toLowerCase(),
-      ),
+      parseBoolEnv(process.env.TESTFAF_K8S_INSECURE_SKIP_TLS_VERIFY, false),
     kubernetesKubeconfig:
       overrides?.kubernetesKubeconfig ??
       process.env.TESTFAF_K8S_KUBECONFIG ??
@@ -207,9 +260,15 @@ export const defaultTestfafConfig = (
       overrides?.kubernetesMemoryLimit ??
       process.env.TESTFAF_K8S_MEMORY_LIMIT ??
       "2Gi",
+    kubernetesRunAsNonRoot: runAsNonRoot,
+    ...(kubernetesRunAsUser !== undefined ? { kubernetesRunAsUser } : {}),
+    kubernetesScratchSizeLimit:
+      overrides?.kubernetesScratchSizeLimit ??
+      process.env.TESTFAF_K8S_SCRATCH_SIZE_LIMIT ??
+      "1Gi",
     kubernetesPollIntervalMs:
       overrides?.kubernetesPollIntervalMs ??
-      Number(process.env.TESTFAF_K8S_POLL_INTERVAL_MS ?? "250"),
+      parsePositiveIntEnv(process.env.TESTFAF_K8S_POLL_INTERVAL_MS, 250),
     s3Endpoint: overrides?.s3Endpoint ?? process.env.TESTFAF_S3_ENDPOINT ?? "",
     s3Bucket: overrides?.s3Bucket ?? process.env.TESTFAF_S3_BUCKET ?? "",
   };
@@ -234,6 +293,10 @@ export const isFirecrackerAvailable = (cfg: TestfafConfigData): boolean => {
 
 export const IN_CLUSTER_SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount";
 
+/**
+ * Reports whether Kubernetes credentials/config files are present (explicit API server,
+ * kubeconfig, or in-cluster ServiceAccount). Does not probe live cluster connectivity.
+ */
 export const isKubernetesConfigured = (cfg: TestfafConfigData): boolean => {
   if (cfg.kubernetesApiServer) return true;
   if (cfg.kubernetesKubeconfig) return Fs.existsSync(cfg.kubernetesKubeconfig);

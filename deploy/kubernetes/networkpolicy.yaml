@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: testfaf-shard-deny-all
+  namespace: testfaf-shards
+  labels:
+    app.kubernetes.io/name: testfaf
+    app.kubernetes.io/component: shard
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: shard
+  policyTypes:
+    - Ingress
+    - Egress
+  # Block all ingress and egress from untrusted shard Pods by default (prevents shards from
+  # reaching the `testfaf` server Service, cluster services, or cloud metadata endpoints).
+  # If your tests require outbound internet access, add explicit DNS (UDP/TCP 53) and
+  # public ipBlock egress rules while excluding RFC1918 and 169.254.0.0/16.
+  ingress: []
+  egress: []
