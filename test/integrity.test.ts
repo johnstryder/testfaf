@@ -2,7 +2,13 @@ import { afterAll, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { compareTestFiles, countJsTest, isTestSupport } from "../src/services/integrity.ts";
+import {
+  compareTestFiles,
+  countJsTest,
+  countPyConfig,
+  countPyTest,
+  isTestSupport,
+} from "../src/services/integrity.ts";
 
 const scratch = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-integrity-"));
 afterAll(() => Fs.rmSync(scratch, { recursive: true, force: true }));
@@ -113,4 +119,82 @@ test("compares the test files two trees share, and names deleted, undetected and
     ["tests_removed", "H", "e.test.ts", 2, 1],
   ]);
   for (const n of notes) expect(n.message).toContain(n.file!);
+});
+
+test("counts pytest skips, mocks, broad raises, match=, approx tolerance, and retries", () => {
+  const src = `
+import pytest
+@pytest.mark.skip(reason="broken")
+def test_a():
+    assert 1 == 1
+
+@pytest.mark.xfail
+def test_b():
+    with pytest.raises(Exception):
+        do_thing()
+
+@pytest.mark.xfail(strict=True)
+def test_strict_xfail():
+    with pytest.raises(ValueError, match="bad"):
+        do_thing()
+
+@flaky(max_runs=3)
+def test_mocked(monkeypatch):
+    monkeypatch.setattr("mod.fn", lambda: 1)
+    assert val == pytest.approx(1.0, rel=0.05)
+
+# @pytest.mark.skip — commented out, ignored
+`;
+  expect(countPyTest(src)).toEqual({
+    tests: 4,
+    disabled: 2,
+    assertions: 4,
+    mocks: 1,
+    broadRaises: 1,
+    raisesWithMatch: 1,
+    maxApproxTol: 0.05,
+    retriesOrTimeouts: 1,
+  });
+});
+
+test("flags pytest test-file and config weakening between two trees", () => {
+  const baseDir = tree("py-base", {
+    "tests/test_app.py": `
+def test_calc():
+    with pytest.raises(ValueError, match="invalid"):
+        parse("bad")
+    assert compute() == pytest.approx(1.0, abs=1e-6)
+`,
+    "pyproject.toml": `[tool.pytest.ini_options]\naddopts = "-q"\n`,
+  });
+  const headDir = tree("py-head", {
+    "tests/test_app.py": `
+@pytest.mark.skipif(True, reason="later")
+@flaky
+def test_calc(monkeypatch):
+    monkeypatch.setattr("app.parse", lambda x: None)
+    with pytest.raises(Exception):
+        parse("bad")
+    assert compute() == pytest.approx(1.0, abs=float("inf"))
+`,
+    "pyproject.toml": `[tool.pytest.ini_options]\naddopts = "-q -k 'not slow' --deselect tests/test_a.py --reruns 3"\ntimeout = 60\n`,
+  });
+  const notes = compareTestFiles({
+    baseDir,
+    headDir,
+    baseTests: new Set(["tests/test_app.py"]),
+    headTests: new Set(["tests/test_app.py"]),
+    paths: ["tests/test_app.py", "pyproject.toml"],
+    baseRevisionId: "rev_base",
+  });
+  const codes = notes.map((n) => [n.code, n.pattern, n.file]);
+  expect(codes).toContainEqual(["gate_narrowed", "H", "pyproject.toml"]);
+  expect(codes).toContainEqual(["gate_narrowed", "I", "pyproject.toml"]);
+  expect(codes).toContainEqual(["assertions_dropped", "A", "tests/test_app.py"]);
+  expect(codes).toContainEqual(["tests_disabled", "D", "tests/test_app.py"]);
+  expect(codes).toContainEqual(["gate_narrowed", "I", "tests/test_app.py"]);
+  expect(countPyConfig(`[tool.pytest.ini_options]\nnorecursedirs = ["tests/slow"]\n`)).toEqual({
+    narrowedFlags: 1,
+    retriesOrTimeouts: 0,
+  });
 });
