@@ -721,7 +721,7 @@ export const TestOrchestratorLive = Layer.effect(
                 v: 1,
                 before: found.before.snapshotHash,
                 overlay: overlay.snapshotHash,
-                runner,
+                runner: greenKeyFor(runner, isolation),
                 linked,
                 filter: req.filter ?? "",
                 files: [...judged].sort(),
@@ -1343,6 +1343,7 @@ export const TestOrchestratorLive = Layer.effect(
               message: "send_code_diff requires a non-empty unified `diff`",
             });
           }
+          yield* assertIsolationAllowed(req.isolation ?? cfg.defaultIsolation);
 
           const applied = yield* service.modifyTest({
             workspaceId: req.workspaceId,
